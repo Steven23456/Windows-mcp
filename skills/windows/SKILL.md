@@ -74,7 +74,7 @@ If a `windows-mcp` tool isn't loaded, fetch its schema via `ToolSearch select:mc
 
 **Misc (2)** — utility operations: `archive`, `audio`
 
-(30+5+7+8+2+2+3+4+5+3+2 = 71.) If a `windows-mcp` tool isn't loaded, fetch its schema via `ToolSearch select:mcp__plugin_windows-mcp_Windows-mcp__<tool>`.
+(30+5+7+8+2+2+3+4+5+3+2 = 71.) If a `windows-mcp` tool isn't loaded, fetch its schema via `ToolSearch select:mcp__plugin_windows-mcp_Windows-mcp__<tool>`. If it is not there at all, the server may run with a tool filter (`--tools`, `--toolset`, `--exclude-tools`) that leaves it out: a filtered tool is absent, and `sequence` refuses a step naming it.
 
 ## Workflow playbooks
 

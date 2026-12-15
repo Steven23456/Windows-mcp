@@ -34,6 +34,11 @@ public static async Task<int> Main(string[] args)
 
     // 4. Command line / WINDOWSMCP_* env → ServerOptions (exit 2 + usage on a bad option; --help)
     var options = ServerOptions.Parse(args, Environment.GetEnvironmentVariable);
+
+    // 5. S-1 / E-10: with --tools / --exclude-tools / --toolset (or their env, which the command
+    //    line overrides as a unit), one "Windows-mcp: tool filter: serving N of 71 tools
+    //    (chosen by …)" line on stderr — never stdout
+    if (options.ToolFilterSummary() is { } toolFilter) Console.Error.WriteLine($"Windows-mcp: {toolFilter}");
     return options.IsHttp ? await RunHttpAsync(options) : await RunStdioAsync(args, options);
 }
 
@@ -48,6 +53,8 @@ static async Task<int> RunStdioAsync(string[] args, ServerOptions options)
     builder.AddWindowsMcp(options)      // Hosting/WindowsMcpHost: all singletons + AddMcpServer(ServerInfo, ServerInstructions)
         .WithStdioServerTransport();    //   + call-tool filter (ToolErrors; S-11's indicator bracket
                                         //   and takeover note) + WithToolsFromAssembly()
+                                        //   + (S-1, filtered only) a PostConfigure that drops every
+                                        //   unserved tool from McpServerOptions.ToolCollection
     await builder.Build().RunAsync();
     return 0;
 }
@@ -410,7 +417,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 ### `SequenceTools` — 1 tool
 `src/WindowsMcp/Tools/SequenceTools.cs` (E-6), with the pure parser `src/WindowsMcp/Tools/SequenceSteps.cs`
 
-**Injected:** `IInputService`, `IClipboardService`, `IUIAutomationService`, `IControlIndicator`. It builds one `InputTools`, one `UIAutomationTools` and one `Observation` from the first three, and every step runs through the standalone tool's own public method (reflection, `BindingFlags.DoNotWrapExceptions`), so a step has exactly the tool's defaults, refusals and result.
+**Injected:** `IInputService`, `IClipboardService`, `IUIAutomationService`, `IControlIndicator`, and optionally the `ToolFilterOptions` record (S-1: its `Served` set goes to `SequenceSteps.Parse`, which refuses a step naming an unserved tool with its index, before any step runs, and lists only served tools in its refusals; absent or null = every tool). It builds one `InputTools`, one `UIAutomationTools` and one `Observation` from the first three, and every step runs through the standalone tool's own public method (reflection, `BindingFlags.DoNotWrapExceptions`), so a step has exactly the tool's defaults, refusals and result.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -498,6 +505,7 @@ Located in `src/WindowsMcp.Abstractions/Models/` (one DTOs file per domain, 24 f
 | `IntegrityDtos.cs` | `IntegrityItem`, `IntegrityBaseline`, `IntegrityChange`, `IntegrityCheckResult` |
 | `UsnDtos.cs` | `UsnStatus`, `UsnChange`, `UsnReadResult` |
 | `WatchDtos.cs` | `WatchSession`, `WatchEvent` |
+| `ToolFilterDtos.cs` | `ToolFilterOptions` (S-1 / E-10: `Served`, the wire names this server serves as an `IReadOnlySet<string>?` — null when no filter option was given; registered by the host, read by `SequenceTools`) |
 | `ControlIndicatorDtos.cs` | `HotkeyChord` (S-11: `Modifiers` in `RegisterHotKey` flags — `ModAlt` 1, `ModControl` 2, `ModShift` 4, `ModWin` 8 — `Key` as a virtual-key code, `Display` such as `Ctrl+Alt+Shift+Backspace`; `Default`), `ControlIndicatorOptions` (`Enabled`, `Hotkey`, `Linger` — 5 s in `Default`), `TakeoverRecord` (`At`, wall-clock UTC, and `Hotkey`) |
 
 **Model pattern** — all DTOs are C# records:
@@ -654,7 +662,7 @@ A-14 — the post-capture glow, and the only signal a person at the target machi
 ### `ControlIndicator`
 
 S-11 — the "AI is in control" ring and banner, and the user's takeover by key combination. Information, never control: nothing here refuses, delays or cancels a tool call, and no physical input is blocked:
-- **Lifetime.** The call-tool filter calls `BeginAction()` before and `EndAction()` after every tool in `Hosting/DrivingTools.Names` (`click`, `drag`, `hover`, `type`, `key`, `shortcut`, `scroll`, `multi_select`, `multi_edit`, `interact_element`, `file_dialog`, `focus`, `switch_to_window`, and E-6's `sequence`, so the indicator and the hotkey stay up for a whole batch). The pure `ControlIndicatorState` refcounts the calls in flight (HTTP clients can overlap), clamps an unbalanced end at zero, and keeps the indicator visible until `Linger` (5 s) after the last end — measured on the monotonic clock, so a wall-clock step back cannot hold it up. A `BeginAction` during the fade cancels the fade
+- **Lifetime.** The call-tool filter calls `BeginAction()` before and `EndAction()` after every tool in `Hosting/DrivingTools.Names` (`click`, `drag`, `hover`, `type`, `key`, `shortcut`, `scroll`, `multi_select`, `multi_edit`, `interact_element`, `file_dialog`, `focus`, `switch_to_window`, and E-6's `sequence`, so the indicator and the hotkey stay up for a whole batch) that the server serves — under an S-1 tool filter a call naming an unserved driving tool never shows it. The pure `ControlIndicatorState` refcounts the calls in flight (HTTP clients can overlap), clamps an unbalanced end at zero, and keeps the indicator visible until `Linger` (5 s) after the last end — measured on the monotonic clock, so a wall-clock step back cannot hold it up. A `BeginAction` during the fade cancels the fade
 - **Windows.** A lazily started STA thread owns two `LayeredWindow`s of one shared class: a ring around the pointer and a pill banner centred just below the top of the work area of the pointer's monitor, both painted by the pure `ControlIndicatorArt` at that monitor's DPI. One tick — every 16 ms while shown, 100 ms otherwise — asks the state whether to show, so it is both the pointer follower and the fade; the ring is repainted only when the DPI changes and the banner only when the monitor changes. `BeginAction` runs a tick on the thread and waits at most 50 ms for it
 - **Takeover.** The combination is `RegisterHotKey`'d against the banner (with `MOD_NOREPEAT`) only while the indicator is shown and unregistered when it hides. `WM_HOTKEY` is taken off the thread's own queue (the window class is shared, so its procedure cannot know which instance it serves); a press while shown dismisses the indicator even with calls in flight and records `TakeoverRecord(At, Hotkey)`, the latest winning, and increments the takeover count; `ConsumeTakeover()` hands it out once. `TakeoverPending` and `TakeoverCount` (E-6) read the state under its lock without consuming anything, and are `false` / `0` when off or disposed; `sequence` reads them before each step and is the one caller whose input stops on a takeover. A combination that cannot be registered leaves the hint off the banner and logs one warning per instance
 - **Never in a picture.** On Windows 10 2004+ (build ≥ 19041) both windows get `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and `IsCaptureExcluded` is true, so `SuspendForCapture()` returns a no-op scope. Below that build the affinity would black-box the windows instead, so none is applied and `SuspendForCapture()` takes them down synchronously before the grab and lets them back once the last open scope is disposed; with no overlay thread yet there is nothing on screen and no thread is started

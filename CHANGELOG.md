@@ -2,6 +2,43 @@
 
 ### Added
 
+- **Serve a subset of the tools: `--tools`, `--exclude-tools` and named `--toolset`s** (S-1 and
+  E-10; still 71 tools, no new service). Every client used to receive all 71 tool descriptions,
+  and an operator could not run a screenshot-only or a no-PowerShell server. Three options, valid
+  under **both** transports, with environment fallbacks `WINDOWSMCP_TOOLS`,
+  `WINDOWSMCP_EXCLUDE_TOOLS` and `WINDOWSMCP_TOOLSET`; design note
+  `docs/design/S-1-E-10-tool-filtering.md`, README "Serve a subset of tools":
+  - **Composition.** Served = (the `--toolset` members ∪ `--tools`, or every tool when neither is
+    given) − `--exclude-tools`. Values are comma lists, trimmed, matched case-insensitively and
+    de-duplicated. An unknown tool or set name (the message lists the valid ones and, for an
+    environment value, names the variable), an empty entry (`a,,b`, a trailing comma) or a filter
+    that leaves nothing served is a startup **refusal** (exit 2 with usage), not a warning. With
+    no filter option the tool list is unchanged.
+  - **The sets** (E-10) are one table in `Hosting/Toolsets.cs`: `ui` (31), `files` (9), `admin`
+    (23) and `forensics` (17); a tool may be in several, `ui` shares nothing with `forensics`,
+    and `ToolsetsTests` fails when a tool is in no set or a set names a tool that does not exist.
+    Names are validated against `Hosting/ToolCatalog.cs`, the wire names of every
+    `[McpServerTool]` in the assembly.
+  - **The command line owns the filter as a unit.** If any of the three flags is given, all three
+    environment variables are ignored (not read, not validated); otherwise the three apply
+    together. Per-option precedence would let a User-level `WINDOWSMCP_TOOLSET=admin` — which
+    `EnvironmentRepair` restores even into a host-stripped environment — widen `--tools
+    screenshot` into a server with `powershell`.
+  - **A filtered tool is absent, not refused**: `WindowsMcpHost.AddWindowsMcp` trims the SDK's
+    tool collection in a `PostConfigure<McpServerOptions>`, so it is missing from `tools/list`
+    and a call gets the SDK's unknown-tool error on both transports. The served set reaches the
+    tool layer as the registered `ToolFilterOptions` record (`Models/ToolFilterDtos.cs`):
+    `sequence` refuses a step naming an unserved tool, with its index, before any step runs, and
+    its refusals list only the served allowlisted tools. The call-tool filter shows the S-11
+    control indicator only for a **served** driving tool. When a filter is active, `Program.cs`
+    writes one stderr line — `tool filter: serving N of 71 tools (chosen by …)` — naming each
+    option by its flag or environment variable.
+  - **Filtering is by tool name, not by capability.** Excluding `powershell` does not stop
+    `start_process`, `launch`, `scheduled_task` or `service` from running programs, and leaving
+    out `snapshot`/`screenshot` leaves `wait_for`, `assert_element`, `ocr` and `observe` able to
+    read the screen; `--help` and the README say so. The server instructions and some tool
+    descriptions still describe the whole server.
+
 - **`file_edit` — change part of a file without sending the file; `file_search` searches inside
   files** (E-9; 70 → 71 tools, no new service). On a remote host over HTTP the client's own edit
   and search tools cannot reach the disk, so changing one line of a config file meant `file_read`

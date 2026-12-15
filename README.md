@@ -92,11 +92,15 @@ $env:WINDOWSMCP_API_KEY = "<a long random secret>"
 | `--screenshot-backend <auto\|gdi\|wgc>` | `WINDOWSMCP_SCREENSHOT_BACKEND` | `auto` | Which backend reads the screen when a `screenshot` call says `auto`: `wgc` = Windows.Graphics.Capture, `gdi` = the classic screen copy; also applies to **stdio** |
 | `--control-indicator <on\|off>` | `WINDOWSMCP_CONTROL_INDICATOR` | `on` | Pointer ring and takeover banner while a tool drives the mouse or keyboard (see [When the AI drives the mouse](#when-the-ai-drives-the-mouse)); also applies to **stdio** |
 | `--control-hotkey <combo>` | `WINDOWSMCP_CONTROL_HOTKEY` | `ctrl+alt+shift+backspace` | The combination a person presses to take over; ctrl, alt or win must be written out (shift alone is refused) plus one key; also applies to **stdio** |
+| `--tools <a,b,...>` | `WINDOWSMCP_TOOLS` | — (every tool) | Serve only these tools, plus any `--toolset` members (see [Serve a subset of tools](#serve-a-subset-of-tools)); also applies to **stdio** |
+| `--toolset <set,...>` | `WINDOWSMCP_TOOLSET` | — | Serve these named sets: `ui`, `files`, `admin`, `forensics`; also applies to **stdio** |
+| `--exclude-tools <x,y,...>` | `WINDOWSMCP_EXCLUDE_TOOLS` | — | Never serve these tools; also applies to **stdio** |
 
 `WindowsMcp.exe --help` prints the same options (it lists `--screenshot-scale`,
 `--max-tree-elements`, `--flash`, `--profile-snapshot` and `--screenshot-backend` under a
-"Capture options (both transports)" heading, and `--control-indicator` and `--control-hotkey`
-under "Control indicator (both transports)", since none of them is HTTP-only). No arguments =
+"Capture options (both transports)" heading, `--control-indicator` and `--control-hotkey`
+under "Control indicator (both transports)", and `--tools`, `--toolset` and `--exclude-tools`
+under "Tool filter (both transports)", since none of them is HTTP-only). No arguments =
 stdio, unchanged.
 
 One tool behaves differently on this transport: `scrape(summarize: true)` asks *your* client's
@@ -106,7 +110,8 @@ client is never asked — `scrape` returns the page text with a `Note` naming th
 the server over stdio when you want the summary.
 
 **Security model.** Every tool — `powershell`, `file_write`, `registry_set`,
-`process kill`, … — is reachable on that port. So the server refuses to start on a
+`process kill`, … — is reachable on that port (unless a [tool filter](#serve-a-subset-of-tools)
+leaves it out, which is by name, not by capability). So the server refuses to start on a
 non-loopback address without an API key, and warns when it serves plain HTTP
 off-loopback (the key and all tool traffic would cross the network in the clear).
 Use HTTPS, and put the port behind a VPN or a firewall rule scoped to your client's
@@ -169,6 +174,47 @@ or in `.mcp.json`:
 ```
 
 The host name in the URL must match the certificate's `-DnsName`.
+
+## Serve a subset of tools
+
+By default all 71 tools are served. On either transport, `--tools`, `--toolset` and
+`--exclude-tools` (or `WINDOWSMCP_TOOLS`, `WINDOWSMCP_TOOLSET`, `WINDOWSMCP_EXCLUDE_TOOLS`)
+narrow that, which also saves every client the descriptions of the tools it will not use:
+
+```powershell
+WindowsMcp.exe --tools screenshot,ocr                       # a screenshot-only server
+WindowsMcp.exe --toolset ui                                 # the 31 UI-automation tools
+WindowsMcp.exe --toolset files,forensics --tools system_info
+WindowsMcp.exe --exclude-tools powershell,start_process,launch,scheduled_task,service
+```
+
+- **Composition.** Served = (the `--toolset` members plus `--tools`, or every tool when neither
+  is given) minus `--exclude-tools`. Lists are comma-separated; names are case-insensitive.
+- **Sets** (`Hosting/Toolsets.cs`; a tool may be in several): `ui` (31 — input, UI Automation,
+  windows, screen, clipboard, `file_dialog`, `notification`, `launch`, `audio`, `sequence`),
+  `files` (9 — the `file_*` tools and `archive`), `admin` (23 — processes, `powershell`, `job`,
+  system, services, scheduled tasks, registry, network, web, power, disk, drivers and logs) and
+  `forensics` (17 — `startup_report`, `security_audit`, `defender_status`, signatures,
+  certificates, integrity, USN, watch, logs, drivers, disk and the read-only file, process and
+  registry tools). `ui` shares no tool with `forensics`.
+- **Refusals stop startup** (exit code 2 with usage): an unknown tool or set name (the message
+  lists the valid ones), an empty entry such as `a,,b`, or a filter that leaves no tool.
+- **The command line owns the filter as a unit.** If any of the three flags is on the command
+  line, all three `WINDOWSMCP_*` filter variables are ignored, so a user-level
+  `WINDOWSMCP_TOOLSET` cannot widen `--tools screenshot`. Otherwise the three variables apply
+  together.
+- A filtered tool is **absent**: it is missing from the tool list, a call to it gets the SDK's
+  unknown-tool error, and `sequence` refuses a step naming it before any step runs. When a filter
+  is active, one stderr line says how many of the 71 tools are served and which options chose
+  them.
+
+**Filtering is by tool name, not by capability.** Excluding `powershell` does not stop
+`start_process`, `launch`, `scheduled_task` or `service` from running programs, and the `ui`
+set's `launch` plus `type`/`key` can open and drive a shell. Excluding `snapshot`/`screenshot`
+leaves `wait_for`, `assert_element`, `ocr` and the action tools' `observe` argument able to read
+the screen; excluding `click`/`type` leaves `interact_element`. A no-code-execution server must
+exclude every one. The server instructions and a few tool descriptions describe the whole server
+and may still name a tool the filter removed; the client's tool list is authoritative.
 
 ## When the AI drives the mouse
 

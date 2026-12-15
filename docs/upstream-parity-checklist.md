@@ -7,7 +7,8 @@
 [Unreleased]` carries the section-A phase-1 work (A-7, A-8, A-9, A-11, A-13), phase 2's A-1,
 phase 3's A-2/A-3/A-4, phase 4's A-6 and phase 5's A-14, A-12 (phase 1), A-10 and A-5 (phase 1),
 then all of section B and all of section C (C-7, C-4, C-2, C-3, C-1, C-6, C-5), D-10/D-11, S-11,
-E-1, E-2, E-3, E-4 (with D-20), E-5, E-6, E-7, E-8 and E-9.
+E-1, E-2, E-3, E-4 (with D-20), E-5, E-6, E-7, E-8 and E-9, then S-1 with E-10 (branch
+`feat/s1-e10-tool-filtering`).
 SDK `ModelContextProtocol` 2.2.0.
 **Status:** Living document — check items off as they ship.
 
@@ -109,7 +110,7 @@ function names are the stable anchor.
 | C-5 | `scrape`: DOM source, query, MCP sampling summary | P2 | M | A-5 · [C-5](design/C-5-scrape-dom-summary.md) | ☑ |
 | C-6 | `powershell`: per-call timeout; env rebuild from registry | P2 | S–M | [C-6](design/C-6-powershell-timeout-path.md) | ☑ |
 | C-7 | Tool annotations on all 69 tools | P2 | S | [C-7](design/C-7-tool-annotations.md) | ☑ |
-| S-1 | Tool allow/deny lists (`--tools`, `--exclude-tools`) | P2 | S | — | ☐ |
+| S-1 | Tool allow/deny lists (`--tools`, `--exclude-tools`) | P2 | S | — · [S-1](design/S-1-E-10-tool-filtering.md) | ☑ |
 | S-2 | IP allowlist (CIDR v4/v6) | P2 | S | S-8 | ☐ |
 | S-3 | CORS origins | P3 | S | — | ☐ |
 | S-4 | OAuth 2.0 + PKCE (or external IdP bearer) | P3 | L | — | ☐ |
@@ -205,7 +206,7 @@ function names are the stable anchor.
 | E-7 | Capture by window / element; OCR word positions | P2 | M | — · [E-7](design/E-7-capture-targets-ocr-words.md) | ☑ |
 | E-8 | Session state: elevation, lock, secure desktop | P2 | S–M | — · [E-8](design/E-8-session-state.md) | ☑ |
 | E-9 | `file_edit` and content search for remote hosts | P2 | M | — · [E-9](design/E-9-file-edit-content-search.md) | ☑ |
-| E-10 | Named toolsets on top of S-1 | P3 | S | S-1 | ☐ |
+| E-10 | Named toolsets on top of S-1 | P3 | S | S-1 · [E-10](design/S-1-E-10-tool-filtering.md) | ☑ |
 | E-11 | Stable element ids and a snapshot diff | P3 | L | E-5, D-11 | ☐ |
 
 **Suggested order.** **Defects D-1 … D-11 are done** (D-12 … D-18, logged 2026-11-11 by the
@@ -217,7 +218,7 @@ review round, D-20, fixed by E-4, and D-67, fixed in E-8's review round), and
 **so are sections
 A, B and C** (A-5's Firefox phase and
 D-2's `interact_element(type) clear` are the open sub-items; A-12's phase 2 is not planned). What
-is left of the parity work is section S: S-11 (the control indicator) is done (PR #32); the quick wins S-8 and S-1 can be interleaved anywhere; S-4 last.
+is left of the parity work is section S: S-11 (the control indicator) is done (PR #32) and S-1 with E-10 (2026-12-15); the quick win S-8 can be interleaved anywhere; S-4 last.
 The section-A sequencing, cross-item decisions (coordinate space, defaults, tool count, element
 ids, env vars) and per-item test seeds are in [`docs/design/A-roadmap.md`](design/A-roadmap.md).
 The section-B plan (four phases, the element-target resolver, window matcher, typing planner and
@@ -229,8 +230,8 @@ opt-in sampling and the annotation table, per-item test seeds) is in
 **Section E (added 2026-11-10) is not upstream parity.** It comes from a review of this server's
 own tool surface for how many round trips and tokens an AI client spends driving it, and the same
 review logged D-10 and D-11 (both done 2026-11-11, so E-2 and E-5 are unblocked). E-1, E-2,
-E-3, E-4 and E-5 are done (2026-11-12), and E-6, E-7, E-8 and E-9 (2026-11-13). Order for the rest:
-E-10, which waits on S-1 (tool allow/deny lists, not started). E-11 is last and conditional: measure the snapshot
+E-3, E-4 and E-5 are done (2026-11-12), and E-6, E-7, E-8 and E-9 (2026-11-13), and E-10 with S-1 (2026-12-15). Order for the rest:
+E-11 is last and conditional: measure the snapshot
 cost after E-5 (now possible) before committing to it. `todo.md` still records every UI-automation tool as never
 verified live — that sweep outranks any E item that builds on those tools.
 
@@ -3073,7 +3074,7 @@ every listed tool has explicit annotations.
 ## S — Server, transport, packaging
 
 ### S-1 — Tool allow/deny lists  `P2 · S`
-- [ ] Not started
+- [x] Done 2026-12-15, with E-10 — [design note](design/S-1-E-10-tool-filtering.md); in `CHANGELOG.md [Unreleased]`, ships with the next release (not yet merged)
 
 **Upstream.** `--tools A,B` (explicit set, overrides) / `--exclude-tools X,Y` (+ env
 `WINDOWS_MCP_TOOLS`/`_EXCLUDE_TOOLS`, `[tools] exclude=[…]` in config) filtered in
@@ -3087,6 +3088,23 @@ screenshot-only or no-PowerShell server.
 `McpServerOptions.ToolCollection` after `WithToolsFromAssembly()`; validate names against the
 discovered set; `--help` documents it; `ServerOptions` unit tests + an `HttpTransportTests`
 case listing tools with an exclusion.
+
+**As landed:** `--tools`, `--exclude-tools` and E-10's `--toolset` (env `WINDOWSMCP_TOOLS`,
+`WINDOWSMCP_EXCLUDE_TOOLS`, `WINDOWSMCP_TOOLSET`), valid for both transports, parsed in
+`Hosting/ServerOptions.cs` and validated against `Hosting/ToolCatalog.cs` (the wire names of every
+`[McpServerTool]` in the assembly); served = (toolset members ∪ `--tools`, or all when neither) −
+`--exclude-tools`. `WindowsMcpHost.AddWindowsMcp` trims `McpServerOptions.ToolCollection` in a
+`PostConfigure` and registers the served set as `ToolFilterOptions`
+(`Abstractions/Models/ToolFilterDtos.cs`). Departures from the sketch: **the command line owns the
+filter as a unit** — with any filter flag given, all three variables are ignored, so a User-level
+variable cannot widen the command line's choice; an empty entry or a filter that serves nothing is
+refused like an unknown name (exit 2); **`sequence` refuses a step naming an unserved tool**, and
+lists only served tools in its refusals; the S-11 control indicator shows only for a served
+driving tool; one stderr line names how many tools are served and which options chose them.
+Filtering is by name, not capability (`--help` and README say so). Tests:
+`ServerOptionsToolFilterTests`, `ToolsetsTests`, `ToolFilterHostTests`,
+`ToolFilterTransportTests`, `ToolFilterStdioProcessTests` and `SequenceServedTests`, plus
+additions to `ServerProcessLoggingIntegrationTests`. Not verified live.
 
 ### S-2 — IP allowlist  `P2 · S`
 - [ ] Not started
@@ -3852,7 +3870,7 @@ not carry the file's content. Not verified: no run against a real remote host, n
 FAT or OneDrive target, and ACL preservation is not tested. Neighbour gaps logged: D-74 … D-85.
 
 ### E-10 — Named toolsets on top of S-1  `P3 · S`
-- [ ] Not started
+- [x] Done 2026-12-15, with S-1 — [design note](design/S-1-E-10-tool-filtering.md); in `CHANGELOG.md [Unreleased]`, ships with the next release (not yet merged)
 
 **Ours today.** All 71 tool descriptions are sent to every client (`screenshot`'s alone is about
 2 500 characters). S-1 will let an operator list tools to keep or drop by name.
@@ -3863,6 +3881,12 @@ one table beside C-7's classification, and a test asserts every tool belongs to 
 so a new tool cannot be left out.
 
 **Done when.** `--toolset ui` serves the UI-automation tools and nothing forensic.
+
+**As landed:** with S-1 (see its "As landed"). The sets are one table in `Hosting/Toolsets.cs`:
+`ui` (31), `files` (9), `admin` (23), `forensics` (17); a tool may be in several. A comma list
+(`--toolset ui,files`) rather than a repeated flag, since the parser refuses any option given
+twice. `ToolsetsTests` asserts every tool is in at least one set, every member is a real tool,
+and `ui` shares nothing with `forensics` — the "done when" bar.
 
 ### E-11 — Stable element ids and a snapshot diff  `P3 · L`
 - [ ] Not started

@@ -82,6 +82,22 @@ internal static class WindowsMcpHost
         // and nothing ever created when the switch is off.
         services.AddSingleton(new ControlIndicatorOptions(options.ControlIndicator, options.ControlHotkey, ControlIndicatorOptions.Default.Linger));
         services.AddSingleton<IControlIndicator, ControlIndicator>();
+        // S-1 / E-10: the served set, for the tool layer (sequence refuses a step naming any other);
+        // null when unfiltered. The tool collection itself is trimmed below, after the assembly scan.
+        var served = options.IsToolFiltered ? options.ServedTools : null;
+        services.AddSingleton(new ToolFilterOptions(served));
+        if (served is not null)
+        {
+            // PostConfigure runs after the SDK's own setup has filled ToolCollection from the
+            // registered tools, and both transports build their server from these options.
+            services.PostConfigure<McpServerOptions>(o =>
+            {
+                if (o.ToolCollection is not { } tools) return;
+                foreach (var tool in tools.ToList())
+                    if (!served.Contains(tool.ProtocolTool.Name))
+                        tools.Remove(tool);
+            });
+        }
 
         services.AddSingleton<IInputService, InputService>();
         services.AddSingleton<IScreenshotService, ScreenshotService>();
@@ -143,7 +159,10 @@ internal static class WindowsMcpHost
             .WithRequestFilters(f => f.AddCallToolFilter(next => async (ctx, ct) =>
             {
                 var indicator = ctx.Services?.GetService<IControlIndicator>();
-                var driving = indicator is not null && ctx.Params?.Name is { } name && DrivingTools.Names.Contains(name);
+                // S-1 rule 10: this filter runs before the SDK looks the tool up, so an unserved
+                // driving tool (a stale tool list) must not show the indicator for a call that fails.
+                var driving = indicator is not null && ctx.Params?.Name is { } name && DrivingTools.Names.Contains(name)
+                              && (served is null || served.Contains(name));
                 CallToolResult result;
                 if (driving) Quietly(indicator!.BeginAction);
                 try
