@@ -29,6 +29,7 @@
          Flows transitively from WindowsMcp, but explicit keeps the intent visible. -->
     <PackageReference Include="ModelContextProtocol" Version="2.2.0" />
     <PackageReference Include="Moq" Version="4.*" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
     <PackageReference Include="xunit.v3" Version="4.0.4" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
       <PrivateAssets>all</PrivateAssets>

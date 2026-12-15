@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace WindowsMcp.Tests.Fixtures;
 
 /// <summary>
@@ -10,7 +12,8 @@ namespace WindowsMcp.Tests.Fixtures;
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
 public sealed class FileSymlinkFactAttribute : FactAttribute
 {
-    public FileSymlinkFactAttribute()
+    public FileSymlinkFactAttribute([CallerFilePath] string? sourceFilePath = null, [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber)
     {
         var dir = Path.Combine(Path.GetTempPath(), "wmcp-symlink-probe-" + Guid.NewGuid().ToString("N"));
         try

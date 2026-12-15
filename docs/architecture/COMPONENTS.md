@@ -832,7 +832,7 @@ C-4 — toasts in-process, no PowerShell cold start and no serialization gate:
 | `ModelContextProtocol.AspNetCore` | 2.2.0 (lockstep) | Streamable HTTP transport (`WithHttpTransport`, `MapMcp`) on Kestrel via the `Microsoft.AspNetCore.App` framework reference |
 | `FlaUI.UIA3` | 5.0.0 | Windows UI Automation API (UIA3 COM wrapper) |
 | `H.InputSimulator` | 1.* | `SendInput`-based keyboard and mouse simulation |
-| `SkiaSharp` | 4.151.1 | Screenshot capture, image encode/decode |
+| `SkiaSharp` | 4.159.0 | Screenshot capture, image encode/decode |
 | `Microsoft.Windows.CsWin32` | 0.3.* (`PrivateAssets=all`) | Source-generated P/Invoke for Win32 APIs (DPI, AUMID, `SetCursorPos`, `VkKeyScan`, etc.) |
 | `Microsoft.Extensions.Hosting` | shared framework | Generic Host, DI container, configuration (no `PackageReference`; comes with the runtime / `Microsoft.AspNetCore.App`) |
 | `ReverseMarkdown` | 6.2.1 | HTML → Markdown conversion for `Scrape` tool; its transitive `AngleSharp` parser also supplies the document title and the nesting-depth measurement `WebService` bounds the conversion with |
