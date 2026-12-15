@@ -1345,6 +1345,10 @@
 
 ### Fixed
 
+- **SkiaSharp 4.151.1 → 4.159.0** (security update). `dotnet list package --vulnerable` now
+  reports no vulnerable packages. The test project references SkiaSharp directly at the same
+  version; `WindowsMcp.Abstractions` still has no package references.
+
 - **`wait_for` no longer spins in its last millisecond** (found during E-8). `WaitLoopAsync`
   clamps each sleep to the remaining budget, and `Task.Delay` rounds a sub-millisecond wait down
   to zero, so a wait whose budget had under 1 ms left could run hundreds of back-to-back polls
