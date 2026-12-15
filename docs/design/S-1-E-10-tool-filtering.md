@@ -51,7 +51,7 @@ sets on top so the common shapes don't need a 30-name list.
 7. **`sequence` cannot reach an unserved tool.** A step naming a tool the server is not serving is
    refused with the step index and the reason (the tool is not served by this server), before any
    step runs. Its allowlist is otherwise unchanged. The served set crosses into the tool layer as a
-   registered public options record (CLAUDE.md, "Adding a tool" step 4), never read from the
+   registered public options record (CLAUDE.md, "Adding a tool" step 5), never read from the
    environment inside the tool.
 8. **Startup log.** When a filter is active, one stderr line says how many of the 71 tools are
    served and which options chose them, naming each by its source (the flag, or the environment
