@@ -146,8 +146,6 @@ stdio without touching the registered server — spawn the exe, `initialize` →
   fuller coverage. Low priority.
 - [ ] **`startup_report` — summary severity tiers.** The `summary` flagged list could rank
   untrusted-third-party vs missing-target vs MS-file-missing, instead of a flat list. Nice-to-have.
-- [ ] **Dependabot dev-dep advisories** in `tools/*` (JS). Banner 12→4 after `npm audit fix`;
-  remaining need major bumps — let Dependabot PRs handle them.
 
 - [ ] **`UIAutomationService.WaitLoopAsync` spins in its last millisecond.** The loop clamps its
   10 ms floor to the remaining budget, so the final poll interval shrinks to 0 and the loop spins

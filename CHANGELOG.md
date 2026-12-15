@@ -1404,6 +1404,14 @@
   `System.ServiceProcess.ServiceController` deliberately stay on floating `10.*` (10.0.16): 11.x
   is the .NET 11 line and the app targets `net10.0`.
 
+### Removed
+
+- **The Node dev utilities under `tools/`** (`create-dependency-graph`, `chunking-for-files`,
+  `compress-for-context`). They predate the C# rewrite, nothing in the build, tests, scripts or
+  docs used them, and their output was already removed on 2026-09-04; their three npm lockfiles
+  were the only JavaScript dependencies left in the repo. The code stays in git history
+  (last at `09c7b39`).
+
 ### Fixed
 
 - **SkiaSharp 4.151.1 → 4.159.0** (security update). `dotnet list package --vulnerable` now

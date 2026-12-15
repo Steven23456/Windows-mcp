@@ -231,8 +231,3 @@ failure modes, and each fix was scoped to the reported symptom.
 
 If `/mcp` times out at 30s on a fresh machine, add a Defender exclusion for the repo / exe path
 (heavy first-touch scanning of the self-contained exe). Re-apply after an AV reset.
-
-## Tooling under `tools/`
-
-Node-based dev utilities (`create-dependency-graph` supports C# via `--lang=csharp`,
-`chunking-for-files`, `compress-for-context`). Dependabot tracks their JS deps.
