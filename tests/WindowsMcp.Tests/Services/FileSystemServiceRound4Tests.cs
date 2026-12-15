@@ -128,8 +128,9 @@ public class FileSystemServiceRound4Tests : IDisposable
     /// A drive root of our own: <c>subst</c> maps a free letter onto a directory under
     /// <c>_tmp</c>, so "the root of a volume" is a path this test may legitimately point a copy
     /// at — and a RED run that clears it clears only our own directory. Null when every letter is
-    /// taken, in which case the caller returns (xunit 2.x has no runtime skip; the reason is in
-    /// the comment at each call site).
+    /// taken, in which case the caller returns early and reports green (the reason is in the
+    /// comment at each call site; converting those returns to <c>Assert.Skip</c> is a known
+    /// follow-up).
     /// </summary>
     private string? SubstRoot(string targetDirectory)
     {
@@ -2489,10 +2490,10 @@ public class FileSystemServiceRound4Tests : IDisposable
     // ---- R4d-6: the canary for the environment-dependent tests ---------------------------------------
 
     /// <summary>
-    /// R4d-6: every root and link test above returns silently when no drive letter is free —
-    /// xunit 2.x has no runtime skip, so a box where <c>subst</c> stopped working would report the
-    /// whole family as green. This one test fails instead, and names the reason, so the family
-    /// cannot vanish without a sound.
+    /// R4d-6: every root and link test above returns early, and reports green, when no drive
+    /// letter is free, so a box where <c>subst</c> stopped working would report the whole family
+    /// as green (converting those returns to <c>Assert.Skip</c> is a known follow-up). This one
+    /// test fails instead, and names the reason, so the family cannot vanish without a sound.
     /// </summary>
     [Fact]
     public void A_subst_drive_can_be_created_for_the_root_and_alias_tests()

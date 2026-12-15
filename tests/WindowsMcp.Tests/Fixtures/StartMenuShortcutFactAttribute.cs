@@ -1,10 +1,13 @@
+using System.Runtime.CompilerServices;
+
 namespace WindowsMcp.Tests.Fixtures;
 
 /// <summary>
 /// A <see cref="FactAttribute"/> that reports the test <b>Skipped</b>, with the reason, when
 /// neither Start Menu root holds a shortcut named <c>&lt;shortcutName&gt;.lnk</c> (searched
 /// recursively) - the same two folders <see cref="WindowsMcp.Services.AppCatalogService"/> scans.
-/// xunit 2.9 has no dynamic skip, so the decision is made in the constructor, at discovery time.
+/// The decision is made in the constructor, at discovery time, so the test is reported Skipped
+/// rather than run.
 /// <para>
 /// For a test whose subject is an app a machine may simply not have (Visual Studio Code is not on
 /// the GitHub Windows runner image). A test about an app every Windows has must fail, not skip.
@@ -13,7 +16,8 @@ namespace WindowsMcp.Tests.Fixtures;
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
 public sealed class StartMenuShortcutFactAttribute : FactAttribute
 {
-    public StartMenuShortcutFactAttribute(string shortcutName)
+    public StartMenuShortcutFactAttribute(string shortcutName, [CallerFilePath] string? sourceFilePath = null, [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber)
     {
         ShortcutName = shortcutName;
         try
