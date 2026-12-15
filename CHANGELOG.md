@@ -1018,6 +1018,79 @@
   `UIAutomationService`'s last stray `DllImport` (`GetForegroundWindow`) is retired for CsWin32
   (roadmap C9). Design note: `docs/design/A-1-window-inventory.md`.
 
+- **`--screenshot-scale <0.1-1.0>` / `WINDOWSMCP_SCREENSHOT_SCALE`** (parity A-9): a process-wide
+  multiplier on every screenshot's own `scale`, for both transports — the cheap way to shrink
+  what the model sees on a large desktop. Registered as a `ScreenshotOptions` singleton in
+  `AddWindowsMcp`, which now takes the parsed `ServerOptions`. `BuildHttpApp` gained an optional
+  `configureServices` seam (applied after `AddWindowsMcp`) so the transport tests can swap the
+  capture service for a fake and prove the screenshot surface headless.
+- **`test-agent` subagent (dev infrastructure).** `.claude/agents/test-agent.md` — an Opus-model
+  Claude Code subagent that owns `tests/WindowsMcp.Tests` and enforces test-first work. Given the
+  requirements for a change (the ask, a `docs/design` note, a parity-checklist item's "Tests." /
+  "Done when." lines, a tool `[Description]`), it writes a requirement → test matrix and the
+  failing xUnit tests **before** any production code exists, adding only the minimal
+  `Abstractions` stubs (interface members, DTO records, `NotImplementedException` bodies) that keep
+  the tree compiling. Run again after the implementation it measures coverlet coverage of the
+  changed files, closes every open matrix row, proves the tests bite with a reverted one-line
+  break, and flags mocked-only PowerShell/WMI paths that need an `Integration` sibling (the
+  `disk_inspect` lesson in `todo.md`). It never writes feature logic and never commits.
+  `CLAUDE.md` gains a "Test-first workflow" section and "Adding a tool" now starts with it.
+- **`docs-agent` subagent (dev infrastructure).** `.claude/agents/docs-agent.md` — an Opus-model
+  Claude Code subagent to run after any change. It derives the facts from the code (tool count and
+  names, tool classes, services, interfaces, DTOs, CLI flags, version lockstep, publish flags) and
+  brings README, `docs/architecture/*`, this changelog's `[Unreleased]`, the windows skill, the
+  parity checklist, design notes, and tool `[Description]` strings back in line; `CLAUDE.md` drift
+  is reported, not edited. It never changes behaviour and never commits.
+- **Background PowerShell jobs** (63 → 64 tools). `powershell` gains `background: true`: instead
+  of waiting, it starts the command as a job and returns `{Id, Pid, State}` immediately — the
+  right pattern for silent installers, DISM, and anything longer than the foreground backstop.
+  A new `job` tool manages them (`status` | `output` | `cancel` | `list`). Jobs run concurrently
+  **outside** the foreground PowerShell serialization gate (`IJobService`/`JobService`): max 8
+  running (new starts rejected when full), a 60-min per-job backstop that tree-kills runaways as
+  `timedOut`, stdout/stderr captured into bounded ~1 MB/stream buffers (`BoundedTextBuffer`,
+  oldest chars trimmed with counters surfaced), and the ~32 most recent finished jobs retained
+  before eviction. Unknown job ids answer `found:false`/`cancelled:false` rather than erroring.
+- **MCP progress heartbeats on foreground `powershell` calls.** While a command runs (or waits
+  behind the serialization gate), the tool reports an `IProgress<ProgressNotificationValue>`
+  heartbeat every 10s — spec-compliant clients that sent a `progressToken` reset their request
+  timeout on progress, so long commands no longer die to client-side timeouts. No schema change
+  (the SDK binds the parameter outside the tool's JSON schema) and a no-op sink when the client
+  sends no token.
+- `Services/PowerShellInvocation.cs` — the powershell.exe invocation builder (exe path, common
+  flags, UTF-8 encoding preamble, `-EncodedCommand` with temp-`.ps1` fallback, stdin-redirect
+  start-info) extracted from `PowerShellService` and shared with `JobService`, so background jobs
+  spawn children exactly like foreground calls.
+- **Streamable HTTP / HTTPS transport alongside stdio** (`--transport http`). The same exe now
+  listens on a TCP port — `--port` (default 8765), `--bind` (default all interfaces) — so a
+  client on another machine, e.g. Claude Code driving an RDP session host, can use it. MCP
+  endpoint at `/mcp`, stateless Streamable HTTP, HTTP/1.1. `--cert-thumbprint <sha1>` resolves a
+  certificate from `LocalMachine\My` then `CurrentUser\My` (private-key access is probed up
+  front; the error names the key-ACL fix) and makes the port **HTTPS only**. `--api-key` /
+  `WINDOWSMCP_API_KEY` gates every path with a constant-time bearer check; the server **refuses
+  to start off-loopback without a key** (every tool would otherwise be open to the network) and
+  warns when serving plain HTTP off-loopback. Every option has a `WINDOWSMCP_*` env fallback;
+  `--help` prints them. No arguments still means plain stdio, so the plugin's `.mcp.json` is
+  unchanged. README: "Run over HTTP/HTTPS (remote)".
+- `src/WindowsMcp/Hosting/` — `ServerOptions` (pure, exhaustively unit-tested parser),
+  `WindowsMcpHost` (the service/MCP wiring both transports share — registrations, identity,
+  the `ToolErrors` filter, tool discovery — plus the HTTP host factory) and `CertificateLocator`.
+  `HttpTransportTests` starts the real HTTP host in-process on an ephemeral port and drives it
+  with the SDK client: handshake + tool list, 401 on every path without / with a wrong key, HTTPS
+  with an ephemeral certificate (plaintext refused on that port), and a `confirm:true` refusal
+  surfacing verbatim — the first test to exercise the DI wiring end to end.
+- **Claude-in-Actions guard foundation (CI / dev infrastructure).** An agent-immutable
+  `claude-guard` workflow (`workflow_run`-triggered so it always runs from `main`, a PR cannot edit
+  its own gate) that checks any future automation PR against a docs-only allowlist, an `src/**`
+  capability guard, one-concern caps, and a `..`-traversal reject — posting a `claude-guard`
+  check-run (fail-closed on error). Backed by a unit-tested policy script
+  (`.github/scripts/claude-guard.sh`, 13 tests, run in CI via `guard-tests.yml`), plus `CODEOWNERS`,
+  an activation runbook, and the Phase-2 design spec/plan under `docs/superpowers/`. Pilot Claude
+  auth is `ANTHROPIC_API_KEY` (a service credential with a Console spend cap). Part of the
+  human-gated "Claude-in-Actions" doc-drift bot pilot; the bot itself (maintenance workflow +
+  digest) is pending credential provisioning. Design survived two adversarial review rounds
+  (Claude-opus + cross-model Gemini/OpenAI), which caught and fixed a workflow script-injection and
+  a rename bypass before merge.
+
 ### Changed
 
 - **`find_element` returns a page with a total, and `text` is optional** (E-4; closes parity
@@ -1404,6 +1477,44 @@
   `System.ServiceProcess.ServiceController` deliberately stay on floating `10.*` (10.0.16): 11.x
   is the .NET 11 line and the app targets `net10.0`.
 
+- **Single-file publish → `bundle/`; `dist/` retired (2026-09-04).** `scripts/build-release.ps1`
+  now runs from any directory and publishes ONE file, `bundle/WindowsMcp.exe`. It adds
+  `IncludeNativeLibrariesForSelfExtract=true` — the previously documented command left
+  `libSkiaSharp.dll` and `aspnetcorev2_inprocess.dll` loose beside the exe, so the exe alone was
+  not portable — and `DebugType=none`, then deletes the `libSkiaSharp.pdb` the SkiaSharp package
+  emits regardless of publish flags. `bundle/` is gitignored (no binaries in the repo, by
+  decision), and every `dist/` reference in README, `CLAUDE.md`, the version-bump skill,
+  `todo.md`, and the parity checklist now points at `bundle/`.
+
+- **Docs consolidated (2026-09-04).** Removed the executed `docs/superpowers/` specs and plans,
+  the Python-era `docs/plans/` testing design, the generated dependency-graph / unused-analysis
+  artifacts, and the Python-era `security-reviewer` agent. The feature backlog against the
+  upstream Python server now lives in `docs/upstream-parity-checklist.md`. README, `CLAUDE.md`
+  and `docs/architecture/*` re-aligned to the current surface (64 tools incl. `process_inspect`,
+  `integrity`, `fs_changes`, `watch`; 36 service interfaces; `Hosting/` layout; SDK 2.2.0), the
+  `CLAUDE.md` redeploy recipe rewritten around an explicit MCP registration instead of the
+  upstream maintainer's marketplace clone, `version-bump` skill rewritten for the C# release
+  flow, and the `windows` skill's obsolete temp-`.ps1` gotcha replaced (multi-line PowerShell has
+  been passed whole via `-EncodedCommand` since 0.7.1).
+- **Foreground PowerShell execution backstop 10 → 15 minutes** (`PowerShellService`). The
+  backstop still arms only after the serialization gate is acquired, so it bounds execution,
+  not queue-wait.
+- `ModelContextProtocol` 1.0.x → 1.4.x, plus `ModelContextProtocol.AspNetCore` 1.4.x and a
+  `Microsoft.AspNetCore.App` framework reference. The project SDK stays `Microsoft.NET.Sdk`
+  (no `web.config` / `wwwroot` artefacts); the publish command is unchanged. The self-contained
+  single-file exe grows from ~56 MB to ~66 MB (ASP.NET Core shared framework, compressed).
+- Logging is stderr-only in both modes; HTTP mode additionally mutes the SDK's per-request
+  server chatter to `Warning` (stateless mode builds a fresh `McpServer` per request).
+- The `## [Unreleased]` section was buried between 0.6.1 and 0.6.0; moved to the top.
+- **Target framework .NET 9 → .NET 10** (`net10.0-windows10.0.19041.0` in all three projects
+  and in `Directory.Build.props`). `global.json` now pins a .NET 10 SDK (`10.0.100`,
+  `rollForward: latestFeature`) — building requires the .NET 10 SDK; end users are unaffected
+  (self-contained exe). README / CLAUDE.md / `docs/architecture` updated to say .NET 10.
+- `Windows-mcp.sln` → `Windows-mcp.slnx` (the XML solution format). The old `.sln` is removed
+  rather than kept alongside: two solution files in the root make a bare `dotnet build` fail with
+  `MSB1011`. CI (`ci.yml`) and `ServerInfoTests.RepoRoot()` (which located the repo by the `.sln`)
+  now look for the `.slnx`.
+
 ### Removed
 
 - **The Node dev utilities under `tools/`** (`create-dependency-graph`, `chunking-for-files`,
@@ -1640,123 +1751,6 @@
   work (they threw at the time — parity item D-4, fixed above). The item counts in `todo.md` and
   the parity checklist now say 51 / eight defects after D-4…D-8 were logged. Tool counts (64
   tools, 19 classes, 36 services) were already correct everywhere and are unchanged.
-
-### Added
-
-- **`--screenshot-scale <0.1-1.0>` / `WINDOWSMCP_SCREENSHOT_SCALE`** (parity A-9): a process-wide
-  multiplier on every screenshot's own `scale`, for both transports — the cheap way to shrink
-  what the model sees on a large desktop. Registered as a `ScreenshotOptions` singleton in
-  `AddWindowsMcp`, which now takes the parsed `ServerOptions`. `BuildHttpApp` gained an optional
-  `configureServices` seam (applied after `AddWindowsMcp`) so the transport tests can swap the
-  capture service for a fake and prove the screenshot surface headless.
-- **`test-agent` subagent (dev infrastructure).** `.claude/agents/test-agent.md` — an Opus-model
-  Claude Code subagent that owns `tests/WindowsMcp.Tests` and enforces test-first work. Given the
-  requirements for a change (the ask, a `docs/design` note, a parity-checklist item's "Tests." /
-  "Done when." lines, a tool `[Description]`), it writes a requirement → test matrix and the
-  failing xUnit tests **before** any production code exists, adding only the minimal
-  `Abstractions` stubs (interface members, DTO records, `NotImplementedException` bodies) that keep
-  the tree compiling. Run again after the implementation it measures coverlet coverage of the
-  changed files, closes every open matrix row, proves the tests bite with a reverted one-line
-  break, and flags mocked-only PowerShell/WMI paths that need an `Integration` sibling (the
-  `disk_inspect` lesson in `todo.md`). It never writes feature logic and never commits.
-  `CLAUDE.md` gains a "Test-first workflow" section and "Adding a tool" now starts with it.
-- **`docs-agent` subagent (dev infrastructure).** `.claude/agents/docs-agent.md` — an Opus-model
-  Claude Code subagent to run after any change. It derives the facts from the code (tool count and
-  names, tool classes, services, interfaces, DTOs, CLI flags, version lockstep, publish flags) and
-  brings README, `docs/architecture/*`, this changelog's `[Unreleased]`, the windows skill, the
-  parity checklist, design notes, and tool `[Description]` strings back in line; `CLAUDE.md` drift
-  is reported, not edited. It never changes behaviour and never commits.
-- **Background PowerShell jobs** (63 → 64 tools). `powershell` gains `background: true`: instead
-  of waiting, it starts the command as a job and returns `{Id, Pid, State}` immediately — the
-  right pattern for silent installers, DISM, and anything longer than the foreground backstop.
-  A new `job` tool manages them (`status` | `output` | `cancel` | `list`). Jobs run concurrently
-  **outside** the foreground PowerShell serialization gate (`IJobService`/`JobService`): max 8
-  running (new starts rejected when full), a 60-min per-job backstop that tree-kills runaways as
-  `timedOut`, stdout/stderr captured into bounded ~1 MB/stream buffers (`BoundedTextBuffer`,
-  oldest chars trimmed with counters surfaced), and the ~32 most recent finished jobs retained
-  before eviction. Unknown job ids answer `found:false`/`cancelled:false` rather than erroring.
-- **MCP progress heartbeats on foreground `powershell` calls.** While a command runs (or waits
-  behind the serialization gate), the tool reports an `IProgress<ProgressNotificationValue>`
-  heartbeat every 10s — spec-compliant clients that sent a `progressToken` reset their request
-  timeout on progress, so long commands no longer die to client-side timeouts. No schema change
-  (the SDK binds the parameter outside the tool's JSON schema) and a no-op sink when the client
-  sends no token.
-- `Services/PowerShellInvocation.cs` — the powershell.exe invocation builder (exe path, common
-  flags, UTF-8 encoding preamble, `-EncodedCommand` with temp-`.ps1` fallback, stdin-redirect
-  start-info) extracted from `PowerShellService` and shared with `JobService`, so background jobs
-  spawn children exactly like foreground calls.
-- **Streamable HTTP / HTTPS transport alongside stdio** (`--transport http`). The same exe now
-  listens on a TCP port — `--port` (default 8765), `--bind` (default all interfaces) — so a
-  client on another machine, e.g. Claude Code driving an RDP session host, can use it. MCP
-  endpoint at `/mcp`, stateless Streamable HTTP, HTTP/1.1. `--cert-thumbprint <sha1>` resolves a
-  certificate from `LocalMachine\My` then `CurrentUser\My` (private-key access is probed up
-  front; the error names the key-ACL fix) and makes the port **HTTPS only**. `--api-key` /
-  `WINDOWSMCP_API_KEY` gates every path with a constant-time bearer check; the server **refuses
-  to start off-loopback without a key** (every tool would otherwise be open to the network) and
-  warns when serving plain HTTP off-loopback. Every option has a `WINDOWSMCP_*` env fallback;
-  `--help` prints them. No arguments still means plain stdio, so the plugin's `.mcp.json` is
-  unchanged. README: "Run over HTTP/HTTPS (remote)".
-- `src/WindowsMcp/Hosting/` — `ServerOptions` (pure, exhaustively unit-tested parser),
-  `WindowsMcpHost` (the service/MCP wiring both transports share — registrations, identity,
-  the `ToolErrors` filter, tool discovery — plus the HTTP host factory) and `CertificateLocator`.
-  `HttpTransportTests` starts the real HTTP host in-process on an ephemeral port and drives it
-  with the SDK client: handshake + tool list, 401 on every path without / with a wrong key, HTTPS
-  with an ephemeral certificate (plaintext refused on that port), and a `confirm:true` refusal
-  surfacing verbatim — the first test to exercise the DI wiring end to end.
-- **Claude-in-Actions guard foundation (CI / dev infrastructure).** An agent-immutable
-  `claude-guard` workflow (`workflow_run`-triggered so it always runs from `main`, a PR cannot edit
-  its own gate) that checks any future automation PR against a docs-only allowlist, an `src/**`
-  capability guard, one-concern caps, and a `..`-traversal reject — posting a `claude-guard`
-  check-run (fail-closed on error). Backed by a unit-tested policy script
-  (`.github/scripts/claude-guard.sh`, 13 tests, run in CI via `guard-tests.yml`), plus `CODEOWNERS`,
-  an activation runbook, and the Phase-2 design spec/plan under `docs/superpowers/`. Pilot Claude
-  auth is `ANTHROPIC_API_KEY` (a service credential with a Console spend cap). Part of the
-  human-gated "Claude-in-Actions" doc-drift bot pilot; the bot itself (maintenance workflow +
-  digest) is pending credential provisioning. Design survived two adversarial review rounds
-  (Claude-opus + cross-model Gemini/OpenAI), which caught and fixed a workflow script-injection and
-  a rename bypass before merge.
-
-### Changed
-
-- **Single-file publish → `bundle/`; `dist/` retired (2026-09-04).** `scripts/build-release.ps1`
-  now runs from any directory and publishes ONE file, `bundle/WindowsMcp.exe`. It adds
-  `IncludeNativeLibrariesForSelfExtract=true` — the previously documented command left
-  `libSkiaSharp.dll` and `aspnetcorev2_inprocess.dll` loose beside the exe, so the exe alone was
-  not portable — and `DebugType=none`, then deletes the `libSkiaSharp.pdb` the SkiaSharp package
-  emits regardless of publish flags. `bundle/` is gitignored (no binaries in the repo, by
-  decision), and every `dist/` reference in README, `CLAUDE.md`, the version-bump skill,
-  `todo.md`, and the parity checklist now points at `bundle/`.
-
-- **Docs consolidated (2026-09-04).** Removed the executed `docs/superpowers/` specs and plans,
-  the Python-era `docs/plans/` testing design, the generated dependency-graph / unused-analysis
-  artifacts, and the Python-era `security-reviewer` agent. The feature backlog against the
-  upstream Python server now lives in `docs/upstream-parity-checklist.md`. README, `CLAUDE.md`
-  and `docs/architecture/*` re-aligned to the current surface (64 tools incl. `process_inspect`,
-  `integrity`, `fs_changes`, `watch`; 36 service interfaces; `Hosting/` layout; SDK 2.2.0), the
-  `CLAUDE.md` redeploy recipe rewritten around an explicit MCP registration instead of the
-  upstream maintainer's marketplace clone, `version-bump` skill rewritten for the C# release
-  flow, and the `windows` skill's obsolete temp-`.ps1` gotcha replaced (multi-line PowerShell has
-  been passed whole via `-EncodedCommand` since 0.7.1).
-- **Foreground PowerShell execution backstop 10 → 15 minutes** (`PowerShellService`). The
-  backstop still arms only after the serialization gate is acquired, so it bounds execution,
-  not queue-wait.
-- `ModelContextProtocol` 1.0.x → 1.4.x, plus `ModelContextProtocol.AspNetCore` 1.4.x and a
-  `Microsoft.AspNetCore.App` framework reference. The project SDK stays `Microsoft.NET.Sdk`
-  (no `web.config` / `wwwroot` artefacts); the publish command is unchanged. The self-contained
-  single-file exe grows from ~56 MB to ~66 MB (ASP.NET Core shared framework, compressed).
-- Logging is stderr-only in both modes; HTTP mode additionally mutes the SDK's per-request
-  server chatter to `Warning` (stateless mode builds a fresh `McpServer` per request).
-- The `## [Unreleased]` section was buried between 0.6.1 and 0.6.0; moved to the top.
-- **Target framework .NET 9 → .NET 10** (`net10.0-windows10.0.19041.0` in all three projects
-  and in `Directory.Build.props`). `global.json` now pins a .NET 10 SDK (`10.0.100`,
-  `rollForward: latestFeature`) — building requires the .NET 10 SDK; end users are unaffected
-  (self-contained exe). README / CLAUDE.md / `docs/architecture` updated to say .NET 10.
-- `Windows-mcp.sln` → `Windows-mcp.slnx` (the XML solution format). The old `.sln` is removed
-  rather than kept alongside: two solution files in the root make a bare `dotnet build` fail with
-  `MSB1011`. CI (`ci.yml`) and `ServerInfoTests.RepoRoot()` (which located the repo by the `.sln`)
-  now look for the `.slnx`.
-
-### Fixed
 
 - **`powershell` no longer reports `Success:false` on healthy commands because of benign stderr
   noise.** Windows PowerShell 5.1 with redirected stderr wraps its error/warning/progress/verbose
