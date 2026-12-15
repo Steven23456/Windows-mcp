@@ -217,8 +217,8 @@ tooltip, and observing the window that opened a message box returns its question
   rows; the truncation header points at `snapshot` instead (D-42).
 - **No popups in the plain `snapshot`** — a behaviour change to the most-called tool, kept out of
   this item's scope (D-39).
-- **No diff against the previous snapshot** — that is E-11, which waits on a measurement of what
-  observations cost.
+- **No diff against the previous snapshot** — that was E-11, measured and closed unbuilt on
+  2026-12-15: an observation is already small ([decision](E-11-stable-ids-snapshot-diff.md)).
 - **No token on the five token-less tools**, and the takeover hotkey does not interrupt an
   observation (D-40, D-45).
 

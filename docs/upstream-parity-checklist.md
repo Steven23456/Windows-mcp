@@ -23,7 +23,8 @@ review round fixed, D-20, which E-4 fixed, and D-67, which E-8's review fixed; s
 phase 3 shipped A-2 with A-3 and A-4 inside it, phase 4 shipped A-6, and phase 5 shipped A-14,
 A-12 phase 1, A-10 and A-5 phase 1 — so every section-A row is ticked, with only A-5's Firefox
 phase left open and A-12's phase 2 deliberately not planned; section B is ticked too, and
-C-5/C-6 close section C — section S, D-12…D-85 (less D-20, D-31 and D-67) and section E are the work that is left; section E
+C-5/C-6 close section C — section S and D-12…D-85 (less D-20, D-31 and D-67) are the work that is left, and
+section E is resolved (E-1…E-10 shipped; E-11 closed, not built, 2026-12-15); section E
 is not upstream parity but an agent-efficiency backlog from a review of this server's own tools).
 Each item carries enough context to write a design note and an implementation plan without re-reading
 upstream from scratch: what upstream does and where, what we do today and where, an
@@ -207,7 +208,7 @@ function names are the stable anchor.
 | E-8 | Session state: elevation, lock, secure desktop | P2 | S–M | — · [E-8](design/E-8-session-state.md) | ☑ |
 | E-9 | `file_edit` and content search for remote hosts | P2 | M | — · [E-9](design/E-9-file-edit-content-search.md) | ☑ |
 | E-10 | Named toolsets on top of S-1 | P3 | S | S-1 · [E-10](design/S-1-E-10-tool-filtering.md) | ☑ |
-| E-11 | Stable element ids and a snapshot diff | P3 | L | E-5, D-11 | ☐ |
+| E-11 | Stable element ids and a snapshot diff | P3 | L | E-5, D-11 · [E-11](design/E-11-stable-ids-snapshot-diff.md) | ☑ closed, not built |
 
 **Suggested order.** **Defects D-1 … D-11 are done** (D-12 … D-18, logged 2026-11-11 by the
 D-10/D-11 review, D-19 … D-22, logged 2026-11-12 during E-1, D-23 … D-27, logged 2026-11-12
@@ -230,10 +231,10 @@ opt-in sampling and the annotation table, per-item test seeds) is in
 **Section E (added 2026-11-10) is not upstream parity.** It comes from a review of this server's
 own tool surface for how many round trips and tokens an AI client spends driving it, and the same
 review logged D-10 and D-11 (both done 2026-11-11, so E-2 and E-5 are unblocked). E-1, E-2,
-E-3, E-4 and E-5 are done (2026-11-12), and E-6, E-7, E-8 and E-9 (2026-11-13), and E-10 with S-1 (2026-12-15). Order for the rest:
-E-11 is last and conditional: measure the snapshot
-cost after E-5 (now possible) before committing to it. `todo.md` still records every UI-automation tool as never
-verified live — that sweep outranks any E item that builds on those tools.
+E-3, E-4 and E-5 are done (2026-11-12), and E-6, E-7, E-8 and E-9 (2026-11-13), and E-10 with S-1 (2026-12-15).
+E-11 was decided on 2026-12-15 from the post-E-5 snapshot measurement: closed, not built
+([note](design/E-11-stable-ids-snapshot-diff.md)). **Section E is fully resolved.** `todo.md` still records every UI-automation tool as never
+verified live — that sweep outranks any new item that builds on those tools.
 
 ---
 
@@ -3889,7 +3890,7 @@ twice. `ToolsetsTests` asserts every tool is in at least one set, every member i
 and `ui` shares nothing with `forensics` — the "done when" bar.
 
 ### E-11 — Stable element ids and a snapshot diff  `P3 · L`
-- [ ] Not started
+- [x] Decided 2026-12-15: **closed, not built** — [design note](design/E-11-stable-ids-snapshot-diff.md). Nothing shipped, so no `CHANGELOG.md` entry.
 
 **Ours today.** Ids are a counter (`el_{_nextId++}`); every `snapshot` evicts the previous
 snapshot's ids and re-describes the whole scope, so an unchanged control gets a new id each time
@@ -3903,6 +3904,16 @@ the snapshot text an agent actually pays for after E-5; if `observe` scoped to o
 small, close this item unbuilt.
 
 **Done when.** Decided from the E-5 measurement, with a design note either way.
+
+**As decided:** measured on `main` at `abe105d` against seven real windows (read-only: `snapshot`,
+plus one `observe` through a `sequence` of a single `wait`). Sampled window snapshots were about
+1 000–4 400 tokens and a measured observation about 3 250; these are samples, not a bound (the
+cap limits nodes, not text, and popups and `use_dom` were not measured). Compared directly,
+RuntimeIds survived two idle seconds in six apps; Task Manager kept 78 %, and in the ChatGPT app
+elements kept their RuntimeIds while their names or positions changed. A diff is about the size
+of the snapshot after the actions that drive a task (a dialog, a navigation). The id-contract rewrite is not worth that saving. The post-action delta was not
+measured (it needs injected input). Two smaller levers — no window list in scoped snapshots, an
+"unchanged" short-circuit — are recorded in the note, not scheduled.
 
 ---
 
