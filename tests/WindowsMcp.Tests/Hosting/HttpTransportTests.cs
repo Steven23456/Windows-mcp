@@ -144,7 +144,9 @@ public class HttpTransportTests
 
         await using var client = await ConnectAsync(server.McpEndpoint);
 
-        client.ServerInfo.Name.Should().Be("Windows-mcp");
+        // ServerInfo is nullable since SDK 2.4: a missing serverInfo in initialize is a failure here, not an NRE.
+        client.ServerInfo.Should().NotBeNull("the server sends serverInfo in its initialize result");
+        client.ServerInfo!.Name.Should().Be("Windows-mcp");
         client.ServerInfo.Version.Should().Be(Program.ServerVersion,
             "the HTTP host must report the same identity the stdio host does");
 
@@ -235,7 +237,8 @@ public class HttpTransportTests
 
         // The right key, sent the way Claude Code sends it (a static header) -> full handshake.
         await using var client = await ConnectAsync(server.McpEndpoint, ApiKey);
-        client.ServerInfo.Name.Should().Be("Windows-mcp");
+        client.ServerInfo.Should().NotBeNull("the server sends serverInfo in its initialize result");
+        client.ServerInfo!.Name.Should().Be("Windows-mcp");
     }
 
     [Fact]
@@ -252,7 +255,8 @@ public class HttpTransportTests
         using var httpsClient = new HttpClient(handler);
         await using var client = await ConnectAsync(server.McpEndpoint, httpClient: httpsClient);
 
-        client.ServerInfo.Name.Should().Be("Windows-mcp");
+        client.ServerInfo.Should().NotBeNull("the server sends serverInfo in its initialize result");
+        client.ServerInfo!.Name.Should().Be("Windows-mcp");
         (await client.ListToolsAsync()).Should().NotBeEmpty();
 
         // Plaintext on the same port: the TLS handshake fails and nothing is served in the clear.
@@ -404,6 +408,124 @@ public class HttpTransportTests
         meta.RootElement.GetProperty("coordinateScale").GetDouble().Should().Be(2.0);
         meta.RootElement.GetProperty("note").GetString().Should()
             .Be("multiply image pixel coordinates by 2 before passing them to click/drag/scroll");
+    }
+
+    // ---- explicit JSON null for optional parameters ------------------------------------------
+
+    /// <summary>
+    /// ModelContextProtocol 2.4.1: <c>McpJsonUtilities.DefaultOptions</c> now writes null members,
+    /// so a client may send <c>"window": null</c> for a nullable optional parameter instead of
+    /// leaving it out. Both must bind the same way: to the parameter's null default. The
+    /// <c>screenshot</c> target parameters are the sharpest probe: <c>region</c>, <c>display</c>,
+    /// <c>window</c>, <c>element_id</c> (<c>string?</c>) and <c>hwnd</c> (<c>long?</c>). If any of
+    /// them bound to a non-null value, the call would either be refused (two kinds of target) or
+    /// look a window/element up, and the captured rect would not be the primary monitor. The
+    /// primary is deliberately the SECOND monitor, so a display bound to anything at all ("0",
+    /// the union) shows up as a different rect.
+    /// </summary>
+    private static (Mock<IScreenshotService> Screenshot, Mock<IWindowService> Windows, Mock<IUIAutomationService> Uia) ExplicitNullMocks()
+    {
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        var screenshotService = new Mock<IScreenshotService>();
+        screenshotService
+            .Setup(s => s.CaptureAsync(It.IsAny<ScreenRegion?>(), It.IsAny<CaptureOptions?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ScreenshotResult(png, 1920, 1080, ImageFormat.Png, 1920, 1080, 1.0));
+
+        var windowService = new Mock<IWindowService>();
+        windowService
+            .Setup(w => w.EnumerateMonitorsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new MonitorInfo(0, "Monitor0", 0, 0, 1920, 1080, false),
+                new MonitorInfo(1, "Monitor1", 1920, 0, 1920, 1080, true),
+            ]);
+
+        return (screenshotService, windowService, new Mock<IUIAutomationService>(MockBehavior.Strict));
+    }
+
+    private static void VerifyWholeDesktopCaptureWithNoTargetLookup(
+        Mock<IScreenshotService> screenshot, Mock<IWindowService> windows, Mock<IUIAutomationService> uia)
+    {
+        screenshot.Verify(s => s.CaptureAsync(
+                It.Is<ScreenRegion?>(r => r != null && r.X == 1920 && r.Y == 0 && r.Width == 1920 && r.Height == 1080),
+                It.IsAny<CaptureOptions?>(), It.IsAny<CancellationToken>()),
+            Times.Once, "explicit nulls for region/display/window/hwnd/element_id mean 'no target': the primary monitor");
+        windows.Verify(w => w.ListAsync(It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never,
+            "window:null and hwnd:null must not bind to a window lookup");
+        // uia is MockBehavior.Strict: a GetElementAsync for element_id:null would have thrown inside the call.
+        uia.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Screenshot_with_explicit_null_optional_arguments_binds_them_as_absent_over_http_client()
+    {
+        var (screenshot, windows, uia) = ExplicitNullMocks();
+        await using var server = await Harness.StartAsync(configureServices: services =>
+        {
+            services.AddSingleton(screenshot.Object);
+            services.AddSingleton(windows.Object);
+            services.AddSingleton(uia.Object);
+        });
+        await using var client = await ConnectAsync(server.McpEndpoint);
+        var name = ScreenshotToolName(await client.ListToolsAsync());
+
+        var result = await client.CallToolAsync(name, new Dictionary<string, object?>
+        {
+            ["region"] = null,
+            ["display"] = null,
+            ["window"] = null,
+            ["hwnd"] = null,
+            ["element_id"] = null,
+            ["format"] = "png",
+        });
+
+        result.IsError.Should().NotBe(true,
+            "explicit nulls are the same as omitted optional arguments; the server said: {0}",
+            string.Join(" | ", result.Content.OfType<TextContentBlock>().Select(t => t.Text)));
+        using var meta = JsonDocument.Parse(result.Content.OfType<TextContentBlock>().Should().ContainSingle().Subject.Text);
+        meta.RootElement.TryGetProperty("target", out _).Should().BeFalse("no window or element target was given");
+        VerifyWholeDesktopCaptureWithNoTargetLookup(screenshot, windows, uia);
+    }
+
+    /// <summary>
+    /// The same contract below the SDK client: the raw JSON-RPC <c>tools/call</c> body carries
+    /// literal <c>null</c> members (what a non-.NET client, or any client serializing with null
+    /// members written, puts on the wire). Stateless Streamable HTTP answers a lone request.
+    /// </summary>
+    [Fact]
+    public async Task Raw_tools_call_with_literal_json_nulls_for_optional_parameters_succeeds()
+    {
+        var (screenshot, windows, uia) = ExplicitNullMocks();
+        await using var server = await Harness.StartAsync(configureServices: services =>
+        {
+            services.AddSingleton(screenshot.Object);
+            services.AddSingleton(windows.Object);
+            services.AddSingleton(uia.Object);
+        });
+        string name;
+        await using (var client = await ConnectAsync(server.McpEndpoint))
+            name = ScreenshotToolName(await client.ListToolsAsync());
+
+        using var http = new HttpClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, server.McpEndpoint)
+        {
+            Content = new StringContent(
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"" + name + "\",\"arguments\":"
+                + "{\"region\":null,\"display\":null,\"window\":null,\"hwnd\":null,\"element_id\":null,\"format\":\"png\"}}}",
+                Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Accept.ParseAdd("application/json");
+        request.Headers.Accept.ParseAdd("text/event-stream");
+
+        using var response = await http.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+        response.StatusCode.Should().Be(HttpStatusCode.OK, "the server said: {0}", body);
+
+        using var doc = JsonDocument.Parse(JsonRpcPayload(body, response.Content.Headers.ContentType?.MediaType));
+        doc.RootElement.TryGetProperty("error", out _).Should().BeFalse("a JSON-RPC error means the arguments did not bind: {0}", body);
+        var result = doc.RootElement.GetProperty("result");
+        (result.TryGetProperty("isError", out var isError) && isError.GetBoolean()).Should().BeFalse(
+            "literal nulls for nullable optional parameters must bind to their defaults: {0}", body);
+        VerifyWholeDesktopCaptureWithNoTargetLookup(screenshot, windows, uia);
     }
 
     // ---- A-8 ------------------------------------------------------------------------------
