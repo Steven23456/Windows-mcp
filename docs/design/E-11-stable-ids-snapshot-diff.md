@@ -151,8 +151,13 @@ These are not scheduled. Each is far smaller than E-11.
   most-called tool's output.
 - **An "unchanged" short-circuit.** When an observation is identical to the previous snapshot of the same
   scope (ids masked), return one line saying so, and keep the previous ids valid instead of re-issuing them.
-  That needs no RuntimeId, no diff format and no id-contract change. It covers the idle case measured above,
-  but not the post-action case.
+  It needs no diff format. It covers the idle case measured above, but not the post-action case.
+  - **Caveat:** identical text does not mean the same elements. Each `el_N` holds a cached UIA element, and
+    a control recreated with the same name, type and bounds (Task Manager's rows, a re-rendered list)
+    prints the same line while the old id points at a dead or different element. So keeping the old ids
+    valid would extend the snapshot-lifetime contract ("ids are valid until the next snapshot"). It would
+    need at least a RuntimeId match per kept id, and a review of that contract, before it is safe. Without
+    that, the short-circuit could only say "nothing changed" and still issue fresh ids, which saves less.
 
 Revisit E-11 itself only if real transcripts show observations dominating context, for example long runs on
 data-grid-heavy apps where a small edit re-sends hundreds of rows. The trigger would be a measurement after
