@@ -881,13 +881,15 @@ public class InputToolsKeyRepeatHoldTests
 /// <summary>
 /// A <see cref="FactAttribute"/> that reports the test <b>Skipped</b>, with the reason, when the
 /// active keyboard layout produces '+' with no modifier (German, for one), so there is no implied
-/// Shift for a hold of <c>plus</c> to refuse. xunit 2.9 has no dynamic skip, so the probe runs in
-/// the constructor at discovery time (the <see cref="Fixtures.JunctionFactAttribute"/> pattern).
+/// Shift for a hold of <c>plus</c> to refuse. The probe runs in the constructor, at discovery
+/// time, so the test is reported Skipped rather than run (the
+/// <see cref="Fixtures.JunctionFactAttribute"/> pattern).
 /// </summary>
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
 internal sealed class PlusNeedsShiftFactAttribute : FactAttribute
 {
-    public PlusNeedsShiftFactAttribute()
+    public PlusNeedsShiftFactAttribute([System.Runtime.CompilerServices.CallerFilePath] string? sourceFilePath = null, [System.Runtime.CompilerServices.CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber)
     {
         if (ShortcutParser.ResolveKey("plus").ImpliedModifiers.Length == 0)
             Skip = "On the active keyboard layout '+' needs no modifier, so a hold of 'plus' has no implied Shift to refuse.";

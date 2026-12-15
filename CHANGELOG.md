@@ -1257,6 +1257,16 @@
   and RTL text are untouched. `assert_element state=value` compares the sanitised value, so a
   value read back from `find_element`/`get_text` matches. `get_table` columns without a header
   element are now `""` instead of null. Design note: `docs/design/A-13-unicode-hygiene.md`.
+- **The test project moves from xunit 2.9.3 to xunit.v3 4.0.4** (test-only; no server change).
+  xunit 2.x is deprecated; `xunit.runner.visualstudio` goes 4.0.0 → 4.0.2 with it. The suite
+  stays on VSTest for both `dotnet test` and Test Explorer: `IsTestingPlatformApplication=false`
+  in `tests/WindowsMcp.Tests/WindowsMcp.Tests.csproj`, because xunit.v3's Microsoft.Testing.Platform
+  default makes the .NET 10 SDK refuse the VSTest target. The v3 analyzer rule `xUnit1051` (pass
+  `TestContext.Current.CancellationToken`) is suppressed for that project only — adopting it would
+  change which token every awaited call observes, a behaviour change rather than a migration. The
+  custom skip attributes (`JunctionFact`, `StartMenuShortcutFact`, `Windows10_2004Fact`,
+  `PlusNeedsShiftFact`) forward `[CallerFilePath]` / `[CallerLineNumber]` to v3's `FactAttribute`
+  constructor, and `SequenceStepsTests` reads `TheoryData` rows through `.Data`.
 
 ### Fixed
 

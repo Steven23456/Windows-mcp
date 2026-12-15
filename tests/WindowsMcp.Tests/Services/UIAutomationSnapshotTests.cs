@@ -943,9 +943,10 @@ public class UIAutomationSnapshotDesktopTests : IClassFixture<NotepadFixture>
 
         var snap = await svc.SnapshotAsync(new SnapshotRequest(SnapshotScope.Desktop));
 
-        // NOTE: vacuous when nothing on the desktop exposes a moving ScrollPattern (xunit v2 has
-        // no dynamic skip - see the report). The desktop scope makes that unlikely rather than
-        // impossible; the strict assertion is the invariant when there IS one.
+        // NOTE: vacuous when nothing on the desktop exposes a moving ScrollPattern: the test then
+        // reports green having checked nothing (converting that case to Assert.Skip is a known
+        // follow-up). The desktop scope makes that unlikely rather than impossible; the strict
+        // assertion is the invariant when there IS one.
         snap.Scrollable.Should().OnlyContain(
             s => s.Scroll.VerticalPercent >= 0 && s.Scroll.VerticalPercent <= 100
               && s.Scroll.HorizontalPercent >= 0 && s.Scroll.HorizontalPercent <= 100);

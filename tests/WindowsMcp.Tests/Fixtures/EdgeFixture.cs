@@ -19,8 +19,9 @@ namespace WindowsMcp.Tests.Fixtures;
 /// </para>
 /// <para>
 /// When msedge.exe is not installed the fixture comes up with <see cref="Available"/> false
-/// instead of throwing, and each test returns early: a machine without Edge is a machine that
-/// cannot run this bracket, not a failure. (xunit 2.9 has no dynamic skip.)
+/// instead of throwing, and each test returns early and reports green: a machine without Edge is
+/// a machine that cannot run this bracket, not a failure. Converting that early return to
+/// <c>Assert.Skip</c>, so the run reports Skipped instead, is a known follow-up.
 /// </para>
 /// </remarks>
 public sealed class EdgeFixture : IDisposable
