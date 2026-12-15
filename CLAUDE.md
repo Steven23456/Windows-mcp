@@ -22,7 +22,9 @@ MCP protocol  →  Tool classes  →  Service abstractions  →  Service impleme
   the MCP server over stdio (default) or HTTP. `Hosting/WindowsMcpHost.cs` registers every
   service as a singleton and holds the MCP wiring both transports share (`AddWindowsMcp`) plus
   the Kestrel host factory (`BuildHttpApp`); `Hosting/CertificateLocator.cs` resolves
-  `--cert-thumbprint`; `Hosting/EnvironmentRepair.cs` runs first in `Main` and repairs a
+  `--cert-thumbprint`; `Hosting/ToolCatalog.cs` (every tool's wire name) and `Hosting/Toolsets.cs`
+  (E-10's named sets) back the S-1 tool filter, which `AddWindowsMcp` applies by trimming
+  `McpServerOptions.ToolCollection` in a `PostConfigure`; `Hosting/EnvironmentRepair.cs` runs first in `Main` and repairs a
   host-stripped environment (`PATHEXT`, `ProgramData`, a missing `Path` — or, since C-6, one
   set without a `System32` entry, which gets the registry's machine then user `Path` appended by
   the pure `Hosting/PathMerge.cs`, never reordered or trimmed) before anything spawns a child. `Tools/*.cs` are the tool surface; `Services/*.cs` are the implementations.
@@ -65,6 +67,9 @@ bundle/WindowsMcp.exe --flash off --profile-snapshot on   # or $env:WINDOWSMCP_F
 
 # Which backend reads the screen when a screenshot call says auto (both transports):
 bundle/WindowsMcp.exe --screenshot-backend wgc    # auto (default: wgc, else gdi) | gdi | wgc; or $env:WINDOWSMCP_SCREENSHOT_BACKEND
+
+# Serve a subset of the tools (both transports; the command line owns all three as a unit):
+bundle/WindowsMcp.exe --toolset ui --exclude-tools launch   # or $env:WINDOWSMCP_TOOLSET / WINDOWSMCP_TOOLS / WINDOWSMCP_EXCLUDE_TOOLS
 ```
 
 - **`[Trait("Category","UIAutomation")]` tests need an interactive desktop** with the target
@@ -175,14 +180,17 @@ failure modes, and each fix was scoped to the reported symptom.
    interfaces, add `[McpServerTool(Title = "…", ReadOnly = …, Destructive = …, Idempotent = …,
    OpenWorld = …), Description("…")]` methods (all five arguments are required — see
    `docs/design/C-7-tool-annotations.md`).
-3. Put real logic behind an `IXxxService` in `Abstractions` + impl in `Services/` (keeps the
+3. Put the new tool in at least one set in `Hosting/Toolsets.cs`, and in the copy of the table in
+   `tests/WindowsMcp.Tests/Hosting/ToolsetsTests.cs` (`DesignSets`) and
+   `docs/design/S-1-E-10-tool-filtering.md` "Sets" — `ToolsetsTests` fails otherwise.
+4. Put real logic behind an `IXxxService` in `Abstractions` + impl in `Services/` (keeps the
    tool thin and the logic unit-testable with Moq).
-4. Register any **new** service singleton in `Hosting/WindowsMcpHost.AddWindowsMcp` (tools
+5. Register any **new** service singleton in `Hosting/WindowsMcpHost.AddWindowsMcp` (tools
    auto-register; both transports pick it up from there). A process-level option from
    `ServerOptions` crosses into the tool layer as a registered public options record (see
    `ScreenshotOptions`, `UiTreeOptions`, `TransportOptions`), never read from the environment
    inside a service.
-5. `test-agent` again for the coverage close-out, `review-agent` on the diff, then `docs-agent`
+6. `test-agent` again for the coverage close-out, `review-agent` on the diff, then `docs-agent`
    for `docs/architecture/*` counts and `CHANGELOG.md` under `## [Unreleased]`.
 
 ## Key technical notes (still true in C#)
