@@ -70,6 +70,10 @@ internal static class Program
             return 0;
         }
 
+        // S-1 rule 8: one stderr line when a tool filter is active (stdout is JSON-RPC in stdio mode).
+        if (options.ToolFilterSummary() is { } toolFilter)
+            Console.Error.WriteLine($"Windows-mcp: {toolFilter}");
+
         return options.IsHttp
             ? await RunHttpAsync(options)
             : await RunStdioAsync(args, options);

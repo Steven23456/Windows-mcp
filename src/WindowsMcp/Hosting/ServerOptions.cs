@@ -55,6 +55,103 @@ internal sealed record ServerOptions(
     // a record parameter's default must be a constant.
     public HotkeyChord ControlHotkey { get; init; } = HotkeyChord.Default;
 
+    // S-1: --tools / WINDOWSMCP_TOOLS, canonical (wire name, lower-case) and de-duplicated; null when not given.
+    public IReadOnlyList<string>? Tools { get; init; }
+
+    // S-1: --exclude-tools / WINDOWSMCP_EXCLUDE_TOOLS, canonical and de-duplicated; null when not given.
+    public IReadOnlyList<string>? ExcludeTools { get; init; }
+
+    // E-10: --toolset / WINDOWSMCP_TOOLSET set names, canonical and de-duplicated; null when not given.
+    public IReadOnlyList<string>? Toolsets { get; init; }
+
+    /// <summary>
+    /// S-1 review F1: true when the filter came from the <c>WINDOWSMCP_*</c> variables. The command
+    /// line owns the filter as a unit, so all three options share one source.
+    /// </summary>
+    public bool ToolFilterFromEnvironment { get; init; }
+
+    /// <summary>True when any of the three filter options was given.</summary>
+    public bool IsToolFiltered => Tools is not null || ExcludeTools is not null || Toolsets is not null;
+
+    /// <summary>
+    /// S-1/E-10: the wire names this server serves - every tool when no filter option was given,
+    /// else (members of --toolset ∪ --tools, or every tool when neither) − --exclude-tools.
+    /// Computed, not stored, so record equality with <see cref="Stdio"/> still holds.
+    /// </summary>
+    public IReadOnlySet<string> ServedTools => ComputeServed(Tools, Toolsets, ExcludeTools);
+
+    /// <summary>
+    /// S-1 rule 8: the one stderr line logged when a filter is active - how many of the tools are
+    /// served and which options chose them; null when no filter option was given.
+    /// </summary>
+    public string? ToolFilterSummary()
+    {
+        if (!IsToolFiltered) return null;
+        return $"tool filter: serving {ServedTools.Count} of {ToolCatalog.AllNames.Count} tools " +
+               $"(chosen by {string.Join(", ", FilterOptionNames(Tools, Toolsets, ExcludeTools, ToolFilterFromEnvironment))}).";
+    }
+
+    private static HashSet<string> ComputeServed(
+        IReadOnlyList<string>? tools, IReadOnlyList<string>? toolsets, IReadOnlyList<string>? exclude)
+    {
+        var served = tools is null && toolsets is null
+            ? new HashSet<string>(ToolCatalog.AllNames, StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+        foreach (var set in toolsets ?? [])
+            served.UnionWith(Hosting.Toolsets.Sets[set]);
+        served.UnionWith(tools ?? []);
+        served.ExceptWith(exclude ?? []);
+        return served;
+    }
+
+    private static IEnumerable<string> FilterOptionNames(
+        IReadOnlyList<string>? tools, IReadOnlyList<string>? toolsets, IReadOnlyList<string>? exclude, bool fromEnvironment)
+    {
+        if (tools is not null) yield return SourceLabel("tools", fromEnvironment);
+        if (toolsets is not null) yield return SourceLabel("toolset", fromEnvironment);
+        if (exclude is not null) yield return SourceLabel("exclude-tools", fromEnvironment);
+    }
+
+    /// <summary>How a refusal or the summary names an option: its flag, or its environment variable.</summary>
+    private static string SourceLabel(string option, bool fromEnvironment) =>
+        fromEnvironment ? EnvPrefix + option.ToUpperInvariant().Replace('-', '_') : "--" + option;
+
+    /// <summary>
+    /// A comma list: entries trimmed, matched case-insensitively against <paramref name="valid"/>
+    /// and stored canonical (lower-case), a repeat kept once. Null (unset) stays null.
+    /// </summary>
+    /// <exception cref="OptionsException">An empty entry, or any name not in <paramref name="valid"/>.</exception>
+    private static IReadOnlyList<string>? ParseNameList(string? raw, string label, IEnumerable<string> valid, string validKind)
+    {
+        if (raw is null) return null;
+
+        var validSet = valid.ToHashSet(StringComparer.Ordinal);
+        var names = new List<string>();
+        var unknown = new List<string>();
+        foreach (var entry in raw.Split(','))
+        {
+            var name = entry.Trim();
+            if (name.Length == 0)
+                throw new OptionsException(
+                    $"Invalid {label} '{raw}': it has an empty entry (a doubled, leading or trailing comma, or a blank name).");
+            var canonical = name.ToLowerInvariant();
+            if (!validSet.Contains(canonical))
+            {
+                if (!unknown.Contains(name, StringComparer.OrdinalIgnoreCase)) unknown.Add(name);
+            }
+            else if (!names.Contains(canonical))
+            {
+                names.Add(canonical);
+            }
+        }
+
+        if (unknown.Count > 0)
+            throw new OptionsException(
+                $"Unknown {validKind} in {label}: {string.Join(", ", unknown)}. " +
+                $"Valid {validKind}s: {string.Join(", ", validSet.Order(StringComparer.Ordinal))}.");
+        return names;
+    }
+
     public const int DefaultPort = 8765;
     public const string DefaultBind = "0.0.0.0";
     public const int MinApiKeyLength = 16;
@@ -73,7 +170,8 @@ internal sealed record ServerOptions(
     private static readonly string[] HttpOnlyOptions = ["port", "bind", "cert-thumbprint", "api-key"];
     private static readonly HashSet<string> KnownOptions =
         new(["transport", "screenshot-scale", "max-tree-elements", "flash", "profile-snapshot", "screenshot-backend",
-             "control-indicator", "control-hotkey", .. HttpOnlyOptions], StringComparer.OrdinalIgnoreCase);
+             "control-indicator", "control-hotkey", "tools", "exclude-tools", "toolset", .. HttpOnlyOptions],
+            StringComparer.OrdinalIgnoreCase);
 
     public static string Usage => $"""
         Usage: WindowsMcp.exe [--transport stdio|http] [options]
@@ -127,11 +225,26 @@ internal sealed record ServerOptions(
                                     tool result tells the agent. Needs ctrl, alt or win written out
                                     (shift may be added) plus one key.
 
+        Tool filter (both transports; comma lists, names case-insensitive):
+          --tools <a,b,...>         Serve these tools (added to any --toolset).
+          --toolset <set,...>       Serve these named sets: {string.Join(", ", Hosting.Toolsets.Sets.Keys)}.
+          --exclude-tools <x,y,...> Never serve these tools.
+                                    Served = (--toolset members + --tools, or every tool when
+                                    neither is given) minus --exclude-tools. An unknown name, or a
+                                    filter that leaves no tool, stops startup. A filtered tool is
+                                    absent from the tool list, and sequence refuses a step naming it.
+                                    The command line owns the filter: with any of these three flags
+                                    given, {EnvPrefix}TOOLS, {EnvPrefix}EXCLUDE_TOOLS and
+                                    {EnvPrefix}TOOLSET are all ignored.
+                                    Filtering is by tool name, not by capability: with powershell
+                                    excluded, start_process, launch, scheduled_task and service can
+                                    still run programs, so exclude every one for a no-code server.
+
         Environment fallbacks (a flag on the command line wins): {EnvPrefix}TRANSPORT,
         {EnvPrefix}PORT, {EnvPrefix}BIND, {EnvPrefix}CERT_THUMBPRINT, {EnvPrefix}API_KEY,
         {EnvPrefix}SCREENSHOT_SCALE, {EnvPrefix}MAX_TREE_ELEMENTS, {EnvPrefix}FLASH,
         {EnvPrefix}PROFILE_SNAPSHOT, {EnvPrefix}SCREENSHOT_BACKEND, {EnvPrefix}CONTROL_INDICATOR,
-        {EnvPrefix}CONTROL_HOTKEY.
+        {EnvPrefix}CONTROL_HOTKEY, {EnvPrefix}TOOLS, {EnvPrefix}EXCLUDE_TOOLS, {EnvPrefix}TOOLSET.
         Prefer {EnvPrefix}API_KEY over --api-key: it stays out of process command lines.
 
         Examples:
@@ -228,6 +341,25 @@ internal sealed record ServerOptions(
             ? HotkeyParser.Parse(hotkeyRaw, "control-hotkey")
             : HotkeyChord.Default;
 
+        // S-1 / E-10: valid under both transports, so parsed before the stdio early return.
+        // Review F1: the command line owns the filter as a unit. With any filter flag given, the three
+        // WINDOWSMCP_* filter variables are not read at all, so a User-level variable (which
+        // EnvironmentRepair restores) can neither widen nor narrow what the command line chose.
+        string[] filterOptions = ["tools", "exclude-tools", "toolset"];
+        var filterFromEnv = !filterOptions.Any(cli.ContainsKey);
+        string? GetFilter(string option, string envSuffix) =>
+            filterFromEnv ? Get(option, envSuffix) : cli.GetValueOrDefault(option);
+        var tools = ParseNameList(GetFilter("tools", "TOOLS"), SourceLabel("tools", filterFromEnv), ToolCatalog.AllNames, "tool name");
+        var excludeTools = ParseNameList(GetFilter("exclude-tools", "EXCLUDE_TOOLS"), SourceLabel("exclude-tools", filterFromEnv),
+            ToolCatalog.AllNames, "tool name");
+        var toolsets = ParseNameList(GetFilter("toolset", "TOOLSET"), SourceLabel("toolset", filterFromEnv),
+            Hosting.Toolsets.Sets.Keys, "toolset");
+        var filtered = tools is not null || toolsets is not null || excludeTools is not null;
+        if (filtered && ComputeServed(tools, toolsets, excludeTools).Count == 0)
+            throw new OptionsException(
+                $"The tool filter ({string.Join(", ", FilterOptionNames(tools, toolsets, excludeTools, filterFromEnv))}) leaves no tools to serve.");
+        var toolFilterFromEnv = filtered && filterFromEnv;
+
         if (transport == TransportKind.Stdio)
         {
             var stray = HttpOnlyOptions.FirstOrDefault(cli.ContainsKey);
@@ -242,6 +374,10 @@ internal sealed record ServerOptions(
                 ScreenshotBackend = screenshotBackend,
                 ControlIndicator = controlIndicator,
                 ControlHotkey = controlHotkey,
+                Tools = tools,
+                ExcludeTools = excludeTools,
+                Toolsets = toolsets,
+                ToolFilterFromEnvironment = toolFilterFromEnv,
             };
         }
 
@@ -284,6 +420,10 @@ internal sealed record ServerOptions(
             ControlIndicator: controlIndicator)
         {
             ControlHotkey = controlHotkey,
+            Tools = tools,
+            ExcludeTools = excludeTools,
+            Toolsets = toolsets,
+            ToolFilterFromEnvironment = toolFilterFromEnv,
         };
     }
 

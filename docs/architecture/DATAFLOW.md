@@ -42,6 +42,12 @@ Between the transport and the tool method sits one call-tool filter
 `BeginAction`/`EndAction` and appends a pending takeover note to the result (see "Control
 Indicator Flow").
 
+With a tool filter (S-1 / E-10: `--tools`, `--exclude-tools`, `--toolset`) the SDK never routes
+to an unserved tool: `AddWindowsMcp` removed it from `McpServerOptions.ToolCollection` in a
+`PostConfigure` at startup, so it is missing from `tools/list` and a `tools/call` naming it gets
+the SDK's unknown-tool error. The call-tool filter runs before that lookup, so it brackets only a
+*served* driving tool with the indicator.
+
 All tool methods follow the same shape:
 ```csharp
 [McpServerTool, Description("...")]
@@ -791,7 +797,7 @@ call-tool filter (WindowsMcpHost.AddWindowsMcp)
         │
   name in DrivingTools.Names?  (click, drag, hover, type, key, shortcut, scroll, multi_select,
         │                       multi_edit, interact_element, file_dialog, focus, switch_to_window,
-        │                       sequence)
+        │                       sequence) — and served? (S-1: always, unless a tool filter is on)
   ┌─────┴────────────────────────────┐
   │ yes                              │ no
   ▼                                  │
@@ -839,7 +845,9 @@ no-op and nothing is created or registered.
 sequence(steps_json, observe, settle_ms)            ← inside the filter's BeginAction/EndAction
   │
   ▼
-SequenceSteps.Parse(steps_json)  — parse (or unwrap a JSON string), 1..20 steps, allowlist,
+SequenceSteps.Parse(steps_json, served)  — parse (or unwrap a JSON string), 1..20 steps, allowlist,
+  │                                S-1: a step naming a tool outside ToolFilterOptions.Served
+  │                                is refused with its index (refusals list served tools only),
   │                                bind each step's args to the tool method's parameters with
   │                                its defaults; any refusal → ArgumentException, nothing run
   ▼
@@ -959,11 +967,13 @@ builder.Services.AddSingleton<IInputService, InputService>()
        UiTreeOptions record from --max-tree-elements and --profile-snapshot,
        the TransportOptions record from --transport: Stateless over HTTP,
        which is how WebTools knows sampling cannot reach the client there,
-       and the ControlIndicatorOptions record from --control-indicator and
-       --control-hotkey)
+       the ControlIndicatorOptions record from --control-indicator and
+       --control-hotkey, and the ToolFilterOptions record from --tools,
+       --exclude-tools and --toolset: the served set, or null for all)
         │
         ▼
 builder.AddWindowsMcp(options)    ← Hosting/WindowsMcpHost: AddMcpServer(...) + filter + WithToolsFromAssembly()
+                                     + (filtered only) PostConfigure<McpServerOptions>: drop unserved tools
     .WithStdioServerTransport()   ← or .WithHttpTransport(stateless) + MapMcp("/mcp") with --transport http
         │
         ▼

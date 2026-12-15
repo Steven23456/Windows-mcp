@@ -66,13 +66,25 @@ public class ServerProcessLoggingIntegrationTests
         || ScrubbedConfigPrefixes.Any(p => name.Replace("__", ":", StringComparison.Ordinal).StartsWith(p, StringComparison.OrdinalIgnoreCase))
         || ScrubbedNames.Contains(name, StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// S-1 / E-10 (review F6, decision D7): the three tool-filter variables. Restored from the registry
+    /// into a child started without a filter flag, one would filter that server (an extra summary line,
+    /// a narrower tool list) or, with a bad value, refuse to start it with exit code 2.
+    /// </summary>
+    internal static bool IsToolFilterVariable(string name) =>
+        name.Equals(ServerOptions.EnvPrefix + "TOOLS", StringComparison.OrdinalIgnoreCase)
+        || name.Equals(ServerOptions.EnvPrefix + "EXCLUDE_TOOLS", StringComparison.OrdinalIgnoreCase)
+        || name.Equals(ServerOptions.EnvPrefix + "TOOLSET", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>A scrubbed name whose registry value would change these results once restored.</summary>
-    private static bool MattersIfRestored(string name)
+    internal static bool MattersIfRestored(string name)
     {
         // WINDOWSMCP_*: transport/bind/port are passed as flags (which win), API_KEY is set
-        // explicitly for HTTP and ignored by stdio; a certificate would turn the listener into HTTPS.
+        // explicitly for HTTP and ignored by stdio; a certificate would turn the listener into HTTPS;
+        // a tool-filter variable would filter (or refuse) every child started without a filter flag.
         if (name.StartsWith(ServerOptions.EnvPrefix, StringComparison.OrdinalIgnoreCase))
-            return name.Equals(ServerOptions.EnvPrefix + "CERT_THUMBPRINT", StringComparison.OrdinalIgnoreCase);
+            return name.Equals(ServerOptions.EnvPrefix + "CERT_THUMBPRINT", StringComparison.OrdinalIgnoreCase)
+                   || IsToolFilterVariable(name);
         // Forced colour codes are stripped before any assertion.
         if (name.Equals("DOTNET_SYSTEM_CONSOLE_ALLOW_ANSI_COLOR_REDIRECTION", StringComparison.OrdinalIgnoreCase))
             return false;
@@ -87,14 +99,34 @@ public class ServerProcessLoggingIntegrationTests
     /// </summary>
     private static void ShouldHaveNoScrubbedVariableInTheRegistry()
     {
-        var restorable = new[] { EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine }
-            .SelectMany(t => Environment.GetEnvironmentVariables(t).Keys.Cast<string>().Select(name => $"{t}:{name}"))
-            .Where(entry => MattersIfRestored(entry[(entry.IndexOf(':') + 1)..]))
-            .ToList();
+        var entries = new[] { EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine }
+            .SelectMany(t => Environment.GetEnvironmentVariables(t).Keys.Cast<string>().Select(name => $"{t}:{name}"));
 
-        restorable.Should().BeEmpty(
-            "EnvironmentRepair restores registry-defined variables the child lacks, so scrubbing cannot keep these out - "
-            + "unset them in the user/machine environment to run this test ({0})", string.Join(", ", restorable));
+        var problem = RegistryHermeticityProblem(entries);
+        problem.Should().BeNull("{0}", problem);
+    }
+
+    /// <summary>
+    /// Why the registry entries (<c>Target:NAME</c>) make these tests non-hermetic, or null when they do not.
+    /// A tool-filter variable gets its own explanation, checked first. Names only, never values.
+    /// </summary>
+    internal static string? RegistryHermeticityProblem(IEnumerable<string> entries)
+    {
+        static string NameOf(string entry) => entry[(entry.IndexOf(':') + 1)..];
+        var list = entries.ToList();
+
+        var filter = list.Where(e => IsToolFilterVariable(NameOf(e))).ToList();
+        if (filter.Count > 0)
+            return "a tool filter is defined in the user/machine environment, and EnvironmentRepair restores it into every "
+                   + "server these tests start: a child given no --tools/--exclude-tools/--toolset flag would serve a filtered tool "
+                   + "list and log a filter line, or refuse to start (exit code 2) on a bad value - unset it there to run this test "
+                   + $"({string.Join(", ", filter)})";
+
+        var restorable = list.Where(e => MattersIfRestored(NameOf(e))).ToList();
+        return restorable.Count == 0
+            ? null
+            : "EnvironmentRepair restores registry-defined variables the child lacks, so scrubbing cannot keep these out - "
+              + $"unset them in the user/machine environment to run this test ({string.Join(", ", restorable)})";
     }
 
     /// <param name="ExitCode">Set when the server exited on its own; null when the test killed it.</param>
@@ -366,5 +398,128 @@ public class ServerProcessLoggingIntegrationTests
             .And.Contain("unencrypted")
             .And.Contain("--cert-thumbprint");
         stderr.Should().NotContain(l => l.Contains(apiKey, StringComparison.Ordinal), "the API key is never written");
+    }
+
+    // ---- S-1 / E-10: the tool filter at startup ------------------------------------------------------
+    // Rule 8: a filter logs one stderr line naming how many of the 71 tools are served and which
+    // options chose them, and nothing on stdout. Rule 2: an unknown name is a startup refusal - exit 2
+    // with the message and the usage, like any OptionsException.
+
+    /// <summary>The stderr lines that name <paramref name="option"/>, 71, and the served count as a whole number.</summary>
+    private static List<string> FilterSummaryLines(IEnumerable<string> plainStderr, string option, int served) =>
+        plainStderr.Where(l => l.Contains(option, StringComparison.Ordinal)
+                               && Regex.IsMatch(l, @"\b71\b")
+                               && Regex.IsMatch(l, $@"\b{served}\b")).ToList();
+
+    [Fact]
+    public async Task Stdio_server_process_with_a_filter_logs_one_summary_line_on_stderr_and_nothing_on_stdout()
+    {
+        var run = await RunUntilAsync("--transport stdio --exclude-tools powershell", "Application started");
+
+        run.Stdout.Should().BeEmpty("stdout is the JSON-RPC channel; the filter summary is a log line");
+        FilterSummaryLines(Plain(run.Stderr), "--exclude-tools", 70).Should().ContainSingle(
+            "one line says 70 of the 71 tools are served because of --exclude-tools; stderr was:\n{0}", string.Join("\n", run.Stderr));
+    }
+
+    [Fact]
+    public async Task Http_server_process_with_a_toolset_logs_one_summary_line_on_stderr()
+    {
+        var apiKey = NewApiKey();
+        var run = await RunUntilAsync(
+            $"--transport http --bind 127.0.0.1 --port {FreeLoopbackPort()} --toolset files", "listening at", apiKey);
+
+        run.Stdout.Should().BeEmpty();
+        FilterSummaryLines(Plain(run.Stderr), "--toolset", 9).Should().ContainSingle(
+            "one line says 9 of the 71 tools are served because of --toolset; stderr was:\n{0}", string.Join("\n", run.Stderr));
+    }
+
+    [Fact]
+    public async Task Unfiltered_stdio_server_process_logs_no_filter_summary()
+    {
+        var run = await RunUntilAsync("--transport stdio", "Application started");
+
+        Plain(run.Stderr).Should().NotContain(l => Regex.IsMatch(l, @"\b71\b")
+                                                   || l.Contains("--exclude-tools", StringComparison.Ordinal)
+                                                   || l.Contains("--toolset", StringComparison.Ordinal),
+            "no filter option was given, so there is no filter line (rule 5: today's behaviour)");
+    }
+
+    [Fact]
+    public async Task Server_process_refuses_an_unknown_tool_name_with_exit_code_2_naming_it()
+    {
+        var run = await RunToExitAsync("--tools screenshot,no_such_tool", NewApiKey());
+
+        run.ExitCode.Should().Be(2, "an unknown name is an OptionsException: a startup refusal, not a warning");
+        run.Stdout.Should().BeEmpty();
+        var stderr = string.Join("\n", Plain(run.Stderr));
+        stderr.Should().Contain("no_such_tool").And.Contain("registry_delete", "the message lists the valid names")
+            .And.Contain("Usage:");
+        stderr.Should().NotContain("Unknown option");
+    }
+
+    [Fact]
+    public async Task Server_process_refuses_an_unknown_toolset_with_exit_code_2_naming_it()
+    {
+        var run = await RunToExitAsync("--toolset ui,nope_set", NewApiKey());
+
+        run.ExitCode.Should().Be(2);
+        var stderr = string.Join("\n", Plain(run.Stderr));
+        stderr.Should().Contain("nope_set").And.Contain("forensics").And.Contain("Usage:");
+        stderr.Should().NotContain("Unknown option");
+    }
+}
+
+/// <summary>
+/// D7: the hermeticity guard of <see cref="ServerProcessLoggingIntegrationTests"/>, as a pure function of
+/// the registry entry names - so it is pinned without depending on what this machine's environment holds.
+/// </summary>
+[Trait("Category", "Unit")]
+public class ServerProcessHermeticityGuardTests
+{
+    [Theory]
+    [InlineData("User:WINDOWSMCP_TOOLS")]
+    [InlineData("User:WINDOWSMCP_EXCLUDE_TOOLS")]
+    [InlineData("Machine:WINDOWSMCP_TOOLSET")]
+    [InlineData("Machine:windowsmcp_toolset")]   // environment names are case-insensitive on Windows
+    public void A_tool_filter_variable_in_the_registry_fails_the_guard_with_its_own_explanation(string entry)
+    {
+        var problem = ServerProcessLoggingIntegrationTests.RegistryHermeticityProblem([entry]);
+
+        problem.Should().NotBeNull("{0} would be restored into the child and filter or refuse it", entry);
+        problem.Should().Contain(entry, "the guard names what to unset").And.ContainEquivalentOf("tool filter");
+        ServerProcessLoggingIntegrationTests.MattersIfRestored(entry[(entry.IndexOf(':') + 1)..]).Should().BeTrue();
+    }
+
+    [Fact]
+    public void A_tool_filter_variable_is_explained_as_a_filter_even_beside_another_restorable_variable()
+    {
+        var problem = ServerProcessLoggingIntegrationTests.RegistryHermeticityProblem(
+            ["User:WINDOWSMCP_CERT_THUMBPRINT", "User:WINDOWSMCP_TOOLSET"]);
+
+        problem.Should().ContainEquivalentOf("tool filter").And.Contain("User:WINDOWSMCP_TOOLSET");
+    }
+
+    [Fact]
+    public void Another_restorable_variable_keeps_the_generic_explanation()
+    {
+        var problem = ServerProcessLoggingIntegrationTests.RegistryHermeticityProblem(["Machine:WINDOWSMCP_CERT_THUMBPRINT"]);
+
+        problem.Should().NotBeNull().And.Contain("Machine:WINDOWSMCP_CERT_THUMBPRINT").And.NotContainEquivalentOf("tool filter");
+    }
+
+    [Theory]
+    [InlineData("User:WINDOWSMCP_TRANSPORT")]       // passed as a flag in every run, which wins
+    [InlineData("User:WINDOWSMCP_API_KEY")]
+    [InlineData("User:WINDOWSMCP_TOOLS_EXTRA")]     // not a filter variable, only a prefix match
+    [InlineData("User:PATH")]
+    public void Harmless_registry_variables_pass_the_guard(string entry)
+    {
+        ServerProcessLoggingIntegrationTests.RegistryHermeticityProblem([entry]).Should().BeNull();
+    }
+
+    [Fact]
+    public void An_empty_registry_passes_the_guard()
+    {
+        ServerProcessLoggingIntegrationTests.RegistryHermeticityProblem([]).Should().BeNull();
     }
 }

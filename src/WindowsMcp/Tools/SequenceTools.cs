@@ -14,13 +14,20 @@ namespace WindowsMcp.Tools;
 [McpServerToolType]
 public sealed class SequenceTools
 {
-    public SequenceTools(IInputService input, IClipboardService clipboard, IUIAutomationService uia, IControlIndicator indicator)
+    // S-1: 'filter' is the host's served set (null or absent = every tool); SequenceSteps.Parse
+    // refuses a step naming a tool outside it. Optional so direct construction stays unchanged.
+    public SequenceTools(IInputService input, IClipboardService clipboard, IUIAutomationService uia, IControlIndicator indicator,
+        WindowsMcp.Abstractions.Models.ToolFilterOptions? filter = null)
     {
         InputTools = new InputTools(input, clipboard, uia);
         UIAutomationTools = new UIAutomationTools(uia);
         Observation = new Observation(uia);
         Indicator = indicator;
+        Served = filter?.Served;
     }
+
+    /// <summary>S-1: the tools this server serves; null = every tool.</summary>
+    internal IReadOnlySet<string>? Served { get; }
 
     /// <summary>The one InputTools every input step runs through (tests reach its Delay seam).</summary>
     internal InputTools InputTools { get; }
@@ -61,7 +68,7 @@ public sealed class SequenceTools
         CancellationToken ct = default)
     {
         // Every refusal first: nothing below this line can refuse the batch as a whole.
-        var steps = SequenceSteps.Parse(steps_json);
+        var steps = SequenceSteps.Parse(steps_json, Served);
         return await Observation.AroundAsync(observe, settle_ms, elementId: null, ct, () => RunAsync(steps, ct));
     }
 

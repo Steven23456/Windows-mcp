@@ -48,13 +48,29 @@ internal static class SequenceSteps
     /// <summary>The allowlisted wire names, comma-separated, for refusals and the tool description.</summary>
     internal static string AllowedNames { get; } = string.Join(", ", Allowed.Select(a => a.Name));
 
+    /// <summary>
+    /// S-1 rule 11: the allowlisted names a refusal offers - only those this server serves when a
+    /// served set is given, so a refusal never points at a tool the client cannot use.
+    /// </summary>
+    private static string AllowedFor(IReadOnlySet<string>? served)
+    {
+        if (served is null) return AllowedNames;
+        var names = Allowed.Select(a => a.Name).Where(served.Contains).ToList();
+        return names.Count == 0 ? "none (this server serves no sequence step tool)" : string.Join(", ", names);
+    }
+
     /// <summary>The observation belongs to the sequence, so a step may not carry these.</summary>
     private static readonly string[] SequenceOwned = ["observe", "settle_ms"];
 
     private static MethodInfo Tool<T>(string method) =>
         typeof(T).GetMethod(method) ?? throw new InvalidOperationException($"{typeof(T).Name}.{method} is not a public method.");
 
-    internal static IReadOnlyList<SequenceStep> Parse(string stepsJson)
+    /// <summary>
+    /// Validates the whole batch before anything runs. S-1: <paramref name="served"/> is the set of
+    /// tools this server serves (null = every tool); a step naming an allowlisted tool outside it is
+    /// refused with its index, before its arguments are bound, so a filter cannot be bypassed here.
+    /// </summary>
+    internal static IReadOnlyList<SequenceStep> Parse(string stepsJson, IReadOnlySet<string>? served = null)
     {
         if (string.IsNullOrWhiteSpace(stepsJson))
             throw Refuse("steps_json is empty; expected a JSON array of {\"tool\": name, \"args\": {...}} steps.");
@@ -68,9 +84,9 @@ internal static class SequenceSteps
             if (string.IsNullOrWhiteSpace(inner))
                 throw Refuse("steps_json is empty; expected a JSON array of {\"tool\": name, \"args\": {...}} steps.");
             using var innerDocument = ParseDocument(inner, "steps_json is a string that does not hold valid JSON");
-            return ParseArray(innerDocument.RootElement);
+            return ParseArray(innerDocument.RootElement, served);
         }
-        return ParseArray(root);
+        return ParseArray(root, served);
     }
 
     private static JsonDocument ParseDocument(string json, string what)
@@ -79,7 +95,7 @@ internal static class SequenceSteps
         catch (JsonException ex) { throw Refuse($"{what}: {ex.Message}"); }
     }
 
-    private static IReadOnlyList<SequenceStep> ParseArray(JsonElement array)
+    private static IReadOnlyList<SequenceStep> ParseArray(JsonElement array, IReadOnlySet<string>? served)
     {
         if (array.ValueKind != JsonValueKind.Array)
             throw Refuse($"steps_json must be a JSON array of steps, got {Kind(array)}.");
@@ -93,13 +109,13 @@ internal static class SequenceSteps
         int index = 0;
         foreach (var element in array.EnumerateArray())
         {
-            steps.Add(ParseStep(element, index));
+            steps.Add(ParseStep(element, index, served));
             index++;
         }
         return steps;
     }
 
-    private static SequenceStep ParseStep(JsonElement step, int index)
+    private static SequenceStep ParseStep(JsonElement step, int index, IReadOnlySet<string>? served)
     {
         if (step.ValueKind != JsonValueKind.Object)
             throw RefuseAt(index, $"a step must be an object {{\"tool\": name, \"args\": {{...}}}}, got {Kind(step)}.");
@@ -120,9 +136,9 @@ internal static class SequenceSteps
         }
 
         if (toolElement is not { } tool)
-            throw RefuseAt(index, $"the step has no 'tool'; expected one of {AllowedNames}.");
+            throw RefuseAt(index, $"the step has no 'tool'; expected one of {AllowedFor(served)}.");
         if (tool.ValueKind != JsonValueKind.String)
-            throw RefuseAt(index, $"'tool' must be a string, got {Kind(tool)}; expected one of {AllowedNames}.");
+            throw RefuseAt(index, $"'tool' must be a string, got {Kind(tool)}; expected one of {AllowedFor(served)}.");
         var name = Text(tool, index)!;
         MethodInfo? method = null;
         foreach (var allowed in Allowed)
@@ -130,7 +146,9 @@ internal static class SequenceSteps
             if (string.Equals(allowed.Name, name, StringComparison.Ordinal)) method = allowed.Method;
         }
         if (method is null)
-            throw RefuseAt(index, $"tool '{UiRefusals.Clip(name)}' cannot run in a sequence; allowed (exact, lower-case): {AllowedNames}.");
+            throw RefuseAt(index, $"tool '{UiRefusals.Clip(name)}' cannot run in a sequence; allowed (exact, lower-case): {AllowedFor(served)}.");
+        if (served is not null && !served.Contains(name))
+            throw RefuseAt(index, $"tool '{name}' is not served by this server (its tool filter), so a sequence cannot run it either.");
 
         if (argsElement is { ValueKind: not JsonValueKind.Object } notObject)
             throw RefuseAt(index, $"'args' must be an object of {name}'s arguments, got {Kind(notObject)}.");

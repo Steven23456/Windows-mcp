@@ -17,7 +17,7 @@ Windows-MCP follows a four-layer architecture built on .NET 10 with dependency i
 │                 (20 [McpServerToolType] classes, 71 tools)                   │
 │  ┌────────────┐ ┌────────────┐ ┌────────────┐ ┌────────────┐ ┌────────────┐  │
 │  │InputTools  │ │UIAutoTools │ │ FileTools  │ │SystemTools │ │WindowTools │  │
-│  │ 11 tools   │ │  9 tools   │ │  9 tools   │ │  9 tools   │ │  5 tools   │  │
+│  │ 11 tools   │ │  9 tools   │ │ 10 tools   │ │  9 tools   │ │  5 tools   │  │
 │  └────────────┘ └────────────┘ └────────────┘ └────────────┘ └────────────┘  │
 │  ┌────────────┐ ┌────────────┐ ┌────────────┐ ┌────────────┐ ┌────────────┐  │
 │  │ProcessTools│ │ScreenTools │ │  WebTools  │ │RegistryTls │ │NetworkTls  │  │
@@ -84,7 +84,8 @@ The MCP SDK (`ModelContextProtocol.Server`) handles all protocol concerns:
 - **Server Instructions (E-1)**: `ServerInstructions = ServerInstructions.Text` (`Hosting/ServerInstructions.cs`) — sent in the `initialize` result on both transports, so a client that never loads `skills/windows/SKILL.md` still gets the snapshot → act → confirm loop and the safety rails. At most 2 000 characters of printable ASCII with `\n` breaks; every sentence is a claim `ServerInstructionsTests` pins against the code (tool names, parameters, the never-ask list = every `Destructive` tool with no `confirm` parameter, the takeover note, what evicts snapshot ids)
 - **Shared wiring**: `WindowsMcpHost.AddWindowsMcp(options)` holds the service registrations, server identity and instructions, caller-facing error filter and tool discovery, so both transports are configured identically; only the transport call differs.
 - **Caller-facing errors**: the call-tool filter returns `ToolErrors.MessageFor(ex)` — the exception's own message, capped at 2 000 characters — for `ArgumentException`, `InvalidOperationException`, `KeyNotFoundException`, `IOException`, `UnauthorizedAccessException` and `TimeoutException` (`ToolErrors.IsCallerFacing`), the deliberate answers a caller must be able to read. Everything else keeps the SDK's `"An error occurred invoking '<tool>'."` masking, so a refusal a library or the OS raises in another type (FlaUI's exceptions, `Win32Exception`, `SecurityException`, an HRESULT) is translated where it is called (D-10: `UiRefusals`, `ProcessStartErrors`, `RegistryErrors`, `PowerService`), and `ToolErrorsTests` scans the server's IL for any construction that is neither caller-facing nor on its site-keyed `MaskedOnPurpose` list. See `DATAFLOW.md` → "Which exception the caller sees".
-- **Control indicator (S-11)**: the same filter runs a *driving* tool — one of the 14 names in `Hosting/DrivingTools.Names` (`click`, `type`, `shortcut`, `focus`, `switch_to_window`, `sequence`, …) — between `IControlIndicator.BeginAction()` and `EndAction()`, and appends a pending takeover to the next result of **any** tool as one extra, last text block (`WindowsMcpHost.TakeoverNote`). It never refuses, delays or cancels a call, and a fault in the indicator is swallowed rather than failing the tool. A cancelled call, or a fault the SDK masks, leaves the takeover pending for the next result. The one place a takeover stops input is inside E-6's `sequence`: before each step it reads `IControlIndicator.TakeoverPending` / `TakeoverCount` (neither consumes the record) and runs no further step after a takeover. See `DATAFLOW.md` → "Control Indicator Flow".
+- **Tool filter (S-1 / E-10)**: `--tools`, `--exclude-tools` and `--toolset` (env `WINDOWSMCP_TOOLS` / `_EXCLUDE_TOOLS` / `_TOOLSET`; the command line owns all three as a unit) are parsed by `ServerOptions` against `Hosting/ToolCatalog.AllNames` (every `[McpServerTool]` wire name in the assembly) and `Hosting/Toolsets.Sets` (`ui`, `files`, `admin`, `forensics`). When any is given, `AddWindowsMcp` registers the served set as the `ToolFilterOptions` record and removes every other tool from `McpServerOptions.ToolCollection` in a `PostConfigure` — after `WithToolsFromAssembly()` has filled it, so both transports serve the trimmed list and a call to a removed tool gets the SDK's unknown-tool error. `sequence` reads `ToolFilterOptions` and refuses a step naming an unserved tool. Filtering is by name, not capability. With no filter option, `ToolFilterOptions.Served` is null and nothing is removed.
+- **Control indicator (S-11)**: the same filter runs a *served* *driving* tool — one of the 14 names in `Hosting/DrivingTools.Names` (`click`, `type`, `shortcut`, `focus`, `switch_to_window`, `sequence`, …) — between `IControlIndicator.BeginAction()` and `EndAction()`, and appends a pending takeover to the next result of **any** tool as one extra, last text block (`WindowsMcpHost.TakeoverNote`). It never refuses, delays or cancels a call, and a fault in the indicator is swallowed rather than failing the tool. A cancelled call, or a fault the SDK masks, leaves the takeover pending for the next result. The one place a takeover stops input is inside E-6's `sequence`: before each step it reads `IControlIndicator.TakeoverPending` / `TakeoverCount` (neither consumes the record) and runs no further step after a takeover. See `DATAFLOW.md` → "Control Indicator Flow".
 
 **Critical startup requirements** (handled in `Program.cs` before host build):
 ```csharp
@@ -161,7 +162,7 @@ public sealed class InputTools
 | `IntegrityTools` | 1 | `IIntegrityService` |
 | `UsnTools` | 1 | `IUsnService` |
 | `WatchTools` | 1 | `IWatchService` |
-| `SequenceTools` | 1 | `IInputService`, `IClipboardService`, `IUIAutomationService`, `IControlIndicator` (E-6: builds its own `InputTools`, `UIAutomationTools` and `Observation` from the first three and runs each step through the real tool method; reads the indicator's takeover state between steps) |
+| `SequenceTools` | 1 | `IInputService`, `IClipboardService`, `IUIAutomationService`, `IControlIndicator`, optional `ToolFilterOptions` (E-6: builds its own `InputTools`, `UIAutomationTools` and `Observation` from the first three and runs each step through the real tool method; reads the indicator's takeover state between steps; S-1: refuses a step naming a tool the server does not serve) |
 
 ---
 
@@ -198,7 +199,7 @@ public interface IInputService
 
 ### 4. Service Implementation Layer
 
-All 41 services are registered as **singletons** in `Hosting/WindowsMcpHost.AddWindowsMcp(ServerOptions)`, which both transports call; the parsed options enter the container alongside them as four options records — `ScreenshotOptions` (read by the screen tools), `UiTreeOptions` (injected into `UIAutomationService`), `TransportOptions` (read by `WebTools`, which cannot sample the client over the stateless HTTP transport) and `ControlIndicatorOptions` (S-11, injected into `ControlIndicator`):
+All 41 services are registered as **singletons** in `Hosting/WindowsMcpHost.AddWindowsMcp(ServerOptions)`, which both transports call; the parsed options enter the container alongside them as five options records — `ScreenshotOptions` (read by the screen tools), `UiTreeOptions` (injected into `UIAutomationService`), `TransportOptions` (read by `WebTools`, which cannot sample the client over the stateless HTTP transport), `ControlIndicatorOptions` (S-11, injected into `ControlIndicator`) and `ToolFilterOptions` (S-1 / E-10, read by `SequenceTools`; `Served` is null when no filter option was given):
 
 ```csharp
 // --screenshot-scale, --flash, --profile-snapshot, --screenshot-backend
@@ -213,6 +214,11 @@ services.AddSingleton<IFlashOverlay, FlashOverlay>();   // always registered; th
 services.AddSingleton(new ControlIndicatorOptions(options.ControlIndicator, options.ControlHotkey,
     ControlIndicatorOptions.Default.Linger));
 services.AddSingleton<IControlIndicator, ControlIndicator>();
+// S-1 / E-10: --tools, --exclude-tools, --toolset; null = every tool served
+var served = options.IsToolFiltered ? options.ServedTools : null;
+services.AddSingleton(new ToolFilterOptions(served));
+if (served is not null)   // runs after the SDK filled ToolCollection from the assembly scan
+    services.PostConfigure<McpServerOptions>(o => /* remove every tool not in served */);
 services.AddSingleton<IInputService, InputService>();
 services.AddSingleton<IScreenshotService, ScreenshotService>();   // takes IControlIndicator (optional ctor arg)
 // ... (41 registrations; the last is E-8's ISessionService)
@@ -307,7 +313,9 @@ Windows-mcp.slnx
 │   │   │                                   EnvironmentRepair + PathMerge — C-6's pure Path merge;
 │   │   │                                   HotkeyParser and DrivingTools — S-11's --control-hotkey
 │   │   │                                   parser and the driving-tool names;
-│   │   │                                   ServerInstructions — E-1's initialize text)
+│   │   │                                   ServerInstructions — E-1's initialize text;
+│   │   │                                   ToolCatalog and Toolsets — S-1's tool names and
+│   │   │                                   E-10's named sets)
 │   │   ├── Tools/                         (20 tool classes)
 │   │   │   ├── InputTools.cs
 │   │   │   ├── UIAutomationTools.cs
@@ -385,7 +393,7 @@ Windows-mcp.slnx
 │       ├── IInputService.cs
 │       ├── IUIAutomationService.cs
 │       ├── ... (41 interfaces)
-│       └── Models/                        (25 DTO files)
+│       └── Models/                        (26 DTO files)
 │           ├── InputDtos.cs
 │           └── ...
 ├── tests/WindowsMcp.Tests/                (xUnit + Moq + FluentAssertions)
@@ -402,13 +410,13 @@ Windows-mcp.slnx
 dotnet run --project src/WindowsMcp
 ```
 
-The `Program.cs` static `Main` returns `Task<int>`. It parses `ServerOptions` first (exit code 2 with usage on a bad option; `--help` prints usage). In **stdio** mode the host runs until the MCP client closes the stdin pipe (EOF), at which point `RunAsync()` returns and the process exits with code 0. In **HTTP** mode (`--transport http`) Kestrel runs until Ctrl+C / SIGTERM; startup is refused (exit 2) when binding off-loopback without an API key, or when the `--cert-thumbprint` certificate cannot be found or its private key opened.
+The `Program.cs` static `Main` returns `Task<int>`. It parses `ServerOptions` first (exit code 2 with usage on a bad option, including an unknown tool or set name and a tool filter that serves nothing; `--help` prints usage), and when a tool filter is active writes one `Windows-mcp: tool filter: serving N of 71 tools (chosen by …)` line to stderr. In **stdio** mode the host runs until the MCP client closes the stdin pipe (EOF), at which point `RunAsync()` returns and the process exits with code 0. In **HTTP** mode (`--transport http`) Kestrel runs until Ctrl+C / SIGTERM; startup is refused (exit 2) when binding off-loopback without an API key, or when the `--cert-thumbprint` certificate cannot be found or its private key opened.
 
 ---
 
 ## Security Considerations
 
-1. **Transport exposure** — by default (stdio) no network port is opened; only the MCP client process can communicate. `--transport http` deliberately opens one, and every tool is reachable through it, so: the server refuses to start on a non-loopback bind without `--api-key`/`WINDOWSMCP_API_KEY` (constant-time bearer check applied to every path, 401 otherwise); `--cert-thumbprint` makes the port HTTPS-only; plain HTTP off-loopback is allowed but warned about at startup. Kestrel endpoints are configured explicitly, so `ASPNETCORE_URLS` cannot add an unauthenticated listener.
+1. **Transport exposure** — by default (stdio) no network port is opened; only the MCP client process can communicate. `--transport http` deliberately opens one, and every tool is reachable through it, so: the server refuses to start on a non-loopback bind without `--api-key`/`WINDOWSMCP_API_KEY` (constant-time bearer check applied to every path, 401 otherwise); `--cert-thumbprint` makes the port HTTPS-only; plain HTTP off-loopback is allowed but warned about at startup. Kestrel endpoints are configured explicitly, so `ASPNETCORE_URLS` cannot add an unauthenticated listener. `--tools` / `--exclude-tools` / `--toolset` shrink the reachable set on either transport, but by tool name, not by capability: excluding `powershell` leaves `start_process`, `launch`, `scheduled_task` and `service` able to run programs (README "Serve a subset of tools").
 2. **PowerShell execution guards** — there is no command blocklist. `PowerShellService` serializes foreground calls through a gate, kills the process tree at the earlier of the caller's `timeout_seconds` (C-6, 1–900 s) and the 15-minute execution backstop, bounds each captured stream at 1 000 000 characters, redirects and closes stdin, and passes scripts whole via `-EncodedCommand`. Destructive *tools* are gated by `confirm:true` (README "Safety rails"); `scrape`/`http_request` fetch http/https only and reject private address ranges.
 3. **DPI-aware coordinates** — `SetProcessDpiAwarenessContext` ensures coordinates are in physical pixels, preventing misclicks on HiDPI displays
 4. **Concurrency** — services are singletons shared across concurrent tool calls; the ones that hold state (`UIAutomationService` STA queue, `PowerShellService` gate, `JobService`/`WatchService` registries) synchronize internally
