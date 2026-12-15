@@ -23,9 +23,14 @@ If that is small, close E-11 unbuilt.
 - **Size:** the text an agent receives, in characters. Tokens are estimated at 4 characters per token.
 - **Repeat:** each snapshot was taken twice, 1 s apart, with nothing touched. Lines were compared with the
   `el_N` ids masked, which shows how much a diff would remove when nothing changed.
-- **RuntimeId stability:** a separate read-only UIA walk (up to 600 elements per window) ran twice, 2 s
-  apart. Each element was keyed by its path, control type, AutomationId and name, and its RuntimeId was
-  compared between the walks.
+- **Observation:** a real E-5 observation was taken three times, 2 s apart, as `sequence` with one
+  `wait` step (0.05 s, which injects nothing) and `observe:"foreground"`. That returns exactly the text an
+  action tool appends.
+- **RuntimeId stability:** a separate read-only UIA walk ran twice per window, 2 s apart, in two forms.
+  - **Keyed by structure:** each element keyed by path, control type, AutomationId and name (up to 600
+    elements), comparing each key's RuntimeId between the walks.
+  - **By RuntimeId set:** the set of RuntimeIds from each walk (up to 2 000 elements), compared directly.
+    This form does not depend on names, so a label change cannot hide a surviving element.
 
 What this did **not** measure: the delta after a real action. Producing one needs injected input on a live
 desktop, which the project never does unattended. The post-action reasoning below is an inference, not a
@@ -55,9 +60,21 @@ measurement.
 - **The default cap does its job.** Without it, the whole desktop is four to five times larger (about
   15 700 tokens at 2 000 walked elements).
 
-An E-5 observation is a `scope:foreground` (or `window`) snapshot plus a popup section. So on these apps it
-costs **about 1 000–4 400 tokens per action**, and about 3 600 tokens in the worst case, a busy Chromium
-page that hits the cap.
+The table measures `snapshot`, not `observe`. An E-5 observation differs in two ways: it walks the target's
+popups (owned windows) too, and it appends a popup-text section of at most 50 lines of at most about 280
+characters each.
+
+- **Measured observation:** on this desktop (Chrome foreground, YouTube, no popup open) it was 12 851–13 002
+  characters, about 3 250 tokens, with an empty popup section. That is in line with the `scope:foreground`
+  snapshot above.
+- **These are samples, not bounds.** Across the windows measured, a snapshot ranged from about 1 000 to
+  4 400 tokens. Nothing measured here bounds a window outside that set.
+  - The element cap limits how many nodes are walked, not how much text they produce. Values are clipped to
+    80 characters, but element names are not, so an app with long names (a mail list, a document outline)
+    costs more per element than the 80-character average here.
+  - An open popup adds its own elements plus up to roughly 14 000 characters of popup text in the worst
+    case. No popup was open in these samples.
+  - `use_dom` adds page text and was not measured.
 
 ### What a diff would remove
 
@@ -71,29 +88,37 @@ page that hits the cap.
 
 ### RuntimeId stability
 
-| App (framework) | Walked | Keys in both walks | Same RuntimeId |
-|---|---:|---:|---:|
-| Chrome (Chromium) | 289 | 289 | 100 % |
-| Edge (Chromium) | 310 | 310 | 100 % |
-| Claude (Electron) | 441 | 441 | 100 % |
-| File Explorer | 197 | 197 | 100 % |
-| RDCMan (WinForms) | 42 | 42 | 100 % |
-| Task Manager (WinUI) | 49 | 40 | 100 % |
-| ChatGPT | 344 / 186 | 11 | 100 % |
+| App (framework) | Structural keys in both walks | Same RuntimeId per key | RuntimeIds, walk 1 / walk 2 | RuntimeIds in both |
+|---|---:|---:|---:|---:|
+| Chrome (Chromium) | 289 of 289 | 100 % | 558 / 558 | 100 % |
+| Edge (Chromium) | 310 of 310 | 100 % | 299 / 299 | 100 % |
+| Claude (Electron) | 441 of 441 | 100 % | 551 / 551 | 100 % |
+| File Explorer | 197 of 197 | 100 % | 198 / 198 | 100 % |
+| RDCMan (WinForms) | 42 of 42 | 100 % | 43 / 43 | 100 % |
+| Task Manager (WinUI) | 40 of 49 | 100 % | 49 / 49 | 78 % |
+| ChatGPT | 11 of 344 | 100 % | 320 / 320 | 100 % |
 
-- **RuntimeIds held wherever an element survived**, in every framework present here.
-- **ChatGPT rebuilt most of its tree between the two walks** with nothing touched: only 11 elements were in
-  both walks. For an app like that, "stable" ids would mostly be new ids, and a diff would mostly be
-  remove-all, add-all.
+(The two forms ran at different times, so the walk sizes differ slightly.)
+
+- **Idle, RuntimeIds held.** By the direct set comparison, every RuntimeId survived two seconds of idle in
+  six of the seven apps.
+  - Task Manager kept 78 %: its live process rows were recreated.
+  - ChatGPT matched only 11 structural keys in the first form, but all 320 RuntimeIds in the second. Its
+    elements survived; their names or positions changed, which broke the name-based keys. An earlier draft
+    of this note read that as a tree rebuild, and the direct comparison shows it was not.
+- **The structural keys are themselves a finding.** In ChatGPT, almost no element kept the same path, type,
+  AutomationId and name for two seconds. That is the identity a person or an agent would use to say "the
+  same control", so a RuntimeId-keyed id there would be stable while the thing it labels keeps changing.
 - **Idle stability says nothing about re-rendering.** Chromium and XAML virtualisation recreate elements
-  after scrolling or a re-render, and a recreated element gets a new RuntimeId. That was not exercised here
-  (no input).
+  after scrolling or a re-render, and a recreated element gets a new RuntimeId, as Task Manager's rows show.
+  That was not exercised here (no input).
 
 ## Decision: close E-11 unbuilt
 
-1. **The observation is already small.**
-   - About 1 000–4 400 tokens per action on real apps.
-   - Bounded by the default cap, so about 3 600 tokens on the busiest page.
+1. **The observation is already small on typical apps.**
+   - A measured observation was about 3 250 tokens, and window snapshots on seven common apps ranged from
+     about 1 000 to 4 400 tokens. These are samples, not a bound: long element names, open popups and
+     `use_dom` page text can make one larger.
    - Far below an uncapped full-desktop walk (about 15 700 tokens at 2 000 elements).
    - E-5's `observe` scoped to the foreground window is what made it small, which is the outcome the
      checklist named for closing this item.
@@ -105,9 +130,11 @@ page that hits the cap.
 3. **The cost and risk are high.**
    - Every element-taking tool's id contract changes, and so do the element cache, D-11's eviction and
      every `el_N` test.
-   - RuntimeIds are stable only while an element lives, and apps like the ChatGPT client rebuild their tree
-     constantly. A wrong reuse would let `click el_7` hit a different control than the agent saw. That is
-     worse than the token saving is good.
+   - RuntimeIds are stable only while an element lives. Lists recreate their rows (Task Manager lost 22 % of
+     its RuntimeIds in two idle seconds), and in apps like the ChatGPT client a surviving element's name and
+     position change under its RuntimeId. Either way an id can outlive what the agent saw, and `click el_7`
+     could act on a control that is no longer the one it read. That is worse than the token saving is
+     good.
 4. **Cheaper levers already exist:**
    - `scope:"window"` and `foreground`;
    - `max_elements` and the server-wide `--max-tree-elements`;

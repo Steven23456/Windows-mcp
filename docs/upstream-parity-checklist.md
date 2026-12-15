@@ -3905,11 +3905,13 @@ small, close this item unbuilt.
 
 **Done when.** Decided from the E-5 measurement, with a design note either way.
 
-**As decided:** measured on `main` at `abe105d` against seven real windows (read-only, `snapshot`
-only). A scoped observation costs about 1 000–4 400 tokens, bounded by the default 500-element
-cap; RuntimeIds held wherever an element survived, but one app rebuilt most of its tree while
-idle, and a diff is about the size of the snapshot after the actions that drive a task (a dialog,
-a navigation). The id-contract rewrite is not worth that saving. The post-action delta was not
+**As decided:** measured on `main` at `abe105d` against seven real windows (read-only: `snapshot`,
+plus one `observe` through a `sequence` of a single `wait`). Sampled window snapshots were about
+1 000–4 400 tokens and a measured observation about 3 250; these are samples, not a bound (the
+cap limits nodes, not text, and popups and `use_dom` were not measured). Compared directly,
+RuntimeIds survived two idle seconds in six apps; Task Manager kept 78 %, and in the ChatGPT app
+elements kept their RuntimeIds while their names or positions changed. A diff is about the size
+of the snapshot after the actions that drive a task (a dialog, a navigation). The id-contract rewrite is not worth that saving. The post-action delta was not
 measured (it needs injected input). Two smaller levers — no window list in scoped snapshots, an
 "unchanged" short-circuit — are recorded in the note, not scheduled.
 
