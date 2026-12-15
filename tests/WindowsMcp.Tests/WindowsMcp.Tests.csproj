@@ -3,6 +3,18 @@
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <IsPackable>false</IsPackable>
+    <!-- Stay on VSTest (Microsoft.NET.Test.Sdk + xunit.runner.visualstudio) for both `dotnet test`
+         and Test Explorer. xunit.v3 pulls in xunit.v3.core.mtp-v2, whose props default this to
+         true; with it true, Microsoft.Testing.Platform.MSBuild fails the VSTest target on the
+         .NET 10 SDK ("Testing with VSTest target is no longer supported ..."). xunit.v3 still
+         sets OutputType=Exe and generates its own entry point either way. -->
+    <IsTestingPlatformApplication>false</IsTestingPlatformApplication>
+    <!-- xUnit1051 (xunit.v3 analyzer, advisory): "pass TestContext.Current.CancellationToken to
+         methods that accept a CancellationToken". The v2 -> v3 migration surfaced ~1,500 call
+         sites across ~118 files; rewriting them would change which token every awaited call
+         observes (a v3 test timeout or run cancellation would start cancelling them), which is a
+         behaviour change, not a migration. Scoped to this project only. -->
+    <NoWarn>$(NoWarn);xUnit1051</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -18,8 +30,8 @@
     <PackageReference Include="ModelContextProtocol" Version="2.2.0" />
     <PackageReference Include="Moq" Version="4.*" />
     <PackageReference Include="SkiaSharp" Version="4.159.0" />
-    <PackageReference Include="xunit" Version="2.9.3" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.0">
+    <PackageReference Include="xunit.v3" Version="4.0.4" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>

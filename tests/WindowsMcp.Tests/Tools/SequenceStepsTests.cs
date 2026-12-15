@@ -486,7 +486,7 @@ public sealed class SequenceStepsTests
     {
         // Pinned against ParameterInfo, so a default changed on the standalone tool is the default in
         // a sequence too: "with the same defaults".
-        foreach (var (tool, args) in EveryAllowedTool.Select(r => ((string)r[0], (string)r[1])))
+        foreach (var (tool, args) in EveryAllowedTool.Select(r => r.Data))
         {
             var step = SequenceSteps.Parse($$$"""[{"tool":"{{{tool}}}","args":{{{args}}}}]""").Single();
             foreach (var p in step.Method.GetParameters().Where(p => p.ParameterType != typeof(CancellationToken) && p.HasDefaultValue))

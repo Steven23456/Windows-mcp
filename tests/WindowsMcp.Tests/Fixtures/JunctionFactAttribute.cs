@@ -1,18 +1,20 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace WindowsMcp.Tests.Fixtures;
 
 /// <summary>
 /// A <see cref="FactAttribute"/> that reports the test <b>Skipped</b>, with the reason, when this
 /// machine cannot make a directory junction under the temp folder with <c>cmd /c mklink /J</c>
-/// (no admin needed, but a locked-down profile or a non-NTFS temp volume can refuse). xunit 2.9
-/// has no dynamic skip, so the probe runs in the constructor, at discovery time, and cleans up
-/// after itself.
+/// (no admin needed, but a locked-down profile or a non-NTFS temp volume can refuse). The probe
+/// runs in the constructor, at discovery time, so the test is reported Skipped rather than run;
+/// it cleans up after itself.
 /// </summary>
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
 public sealed class JunctionFactAttribute : FactAttribute
 {
-    public JunctionFactAttribute()
+    public JunctionFactAttribute([CallerFilePath] string? sourceFilePath = null, [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber)
     {
         var dir = Path.Combine(Path.GetTempPath(), "wmcp-junction-probe-" + Guid.NewGuid().ToString("N"));
         var target = Path.Combine(dir, "target");

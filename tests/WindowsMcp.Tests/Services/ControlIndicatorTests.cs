@@ -1014,11 +1014,13 @@ public class ControlIndicatorTests
 /// <summary>
 /// A <see cref="FactAttribute"/> reported as SKIPPED - not as a silent pass - below Windows 10 2004
 /// (build 19041), where <c>WDA_EXCLUDEFROMCAPTURE</c> behaves as <c>WDA_MONITOR</c>. Static on
-/// purpose: xunit 2 has no dynamic skip, and an early <c>return</c> reads as green.
+/// purpose: the decision is made in the constructor, at discovery time, so the test is reported
+/// Skipped rather than run, where an early <c>return</c> would read as green.
 /// </summary>
 internal sealed class Windows10_2004FactAttribute : FactAttribute
 {
-    public Windows10_2004FactAttribute()
+    public Windows10_2004FactAttribute([System.Runtime.CompilerServices.CallerFilePath] string? sourceFilePath = null, [System.Runtime.CompilerServices.CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber)
     {
         if (Environment.OSVersion.Version.Build < 19041)
             Skip = "Needs Windows 10 2004 (build 19041) or later: before it WDA_EXCLUDEFROMCAPTURE acts as WDA_MONITOR.";
