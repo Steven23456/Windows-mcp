@@ -9,7 +9,7 @@ phase 3's A-2/A-3/A-4, phase 4's A-6 and phase 5's A-14, A-12 (phase 1), A-10 an
 then all of section B and all of section C (C-7, C-4, C-2, C-3, C-1, C-6, C-5), D-10/D-11, S-11,
 E-1, E-2, E-3, E-4 (with D-20), E-5, E-6, E-7, E-8 and E-9, then S-1 with E-10 (branch
 `feat/s1-e10-tool-filtering`).
-SDK `ModelContextProtocol` 2.2.0.
+SDK `ModelContextProtocol` 2.4.1.
 **Status:** Living document — check items off as they ship.
 
 This is the working list of everything upstream can do that this server cannot (plus eighty-five

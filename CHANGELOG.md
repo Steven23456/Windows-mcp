@@ -1389,6 +1389,20 @@
   custom skip attributes (`JunctionFact`, `StartMenuShortcutFact`, `Windows10_2004Fact`,
   `PlusNeedsShiftFact`) forward `[CallerFilePath]` / `[CallerLineNumber]` to v3's `FactAttribute`
   constructor, and `SequenceStepsTests` reads `TheoryData` rows through `.Data`.
+- **NuGet upgrades: `ModelContextProtocol` + `ModelContextProtocol.AspNetCore` 2.2.0 → 2.4.1
+  (lockstep), `ReverseMarkdown` 6.2.1 → 6.4.1** in `src/WindowsMcp/WindowsMcp.csproj`; the test
+  project's `ModelContextProtocol` 2.2.0 → 2.4.1, `coverlet.collector` 10.0.1 → 10.1.1,
+  `FluentAssertions` 8.10.0 → 8.11.0 and `Microsoft.NET.Test.Sdk` 18.9.0 → 18.13.0. No server
+  code changed. SDK 2.3.0's streamable HTTP waits for the first protocol message before sending
+  headers (`HttpTransportTests` pass unchanged); SDK 2.4 made `McpClient.ServerInfo` nullable, so
+  those tests assert it non-null first; SDK 2.4.1 serializes null members through
+  `McpJsonUtilities.DefaultOptions`, so two new `Integration` tests in `HttpTransportTests` prove
+  explicit JSON nulls for `screenshot`'s optional nullable parameters still bind as absent.
+  ReverseMarkdown 6.3.1 no longer runs block texts together inside a link and drops empty `[]()`
+  links, so `scrape` output can differ slightly (for the better); 6.3–6.4.1 are faster and use
+  less memory. `System.Drawing.Common`, `System.Management` and
+  `System.ServiceProcess.ServiceController` deliberately stay on floating `10.*` (10.0.16): 11.x
+  is the .NET 11 line and the app targets `net10.0`.
 
 ### Fixed
 
