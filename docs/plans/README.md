@@ -83,8 +83,8 @@ Run these from the repo root. Build first, once per change:
 
 | Name | Command | When |
 |---|---|---|
-| **step** | `dotnet test tests/WindowsMcp.Tests --no-build -nologo -v q --filter "<the step's classes>"` | After every implementation step. Only the test classes the step added or touched. Each plan gives its filter. |
-| **plan** | `dotnet test tests/WindowsMcp.Tests --no-build -nologo -v q --filter "<the plan's classes>"` | After the last step, before REVIEW, and again after review fixes. |
+| **step** | `dotnet test tests/WindowsMcp.Tests --no-build -nologo -v q --filter "(<the step's classes>)&Category!=UIAutomation&FullyQualifiedName!~DesktopTests&FullyQualifiedName!~LiveTests"` | After every implementation step. Only the test classes the step added or touched. Each plan gives the class part; the headless exclusions are **always** appended, because class filters such as `InputService` also match tests that click and type. |
+| **plan** | `dotnet test tests/WindowsMcp.Tests --no-build -nologo -v q --filter "(<the plan's classes>)&Category!=UIAutomation&FullyQualifiedName!~DesktopTests&FullyQualifiedName!~LiveTests"` | After the last step, before REVIEW, and again after review fixes. Same exclusions. |
 | **headless** | `dotnet test tests/WindowsMcp.Tests --no-build -nologo -v q --filter "Category!=UIAutomation&FullyQualifiedName!~DesktopTests&FullyQualifiedName!~LiveTests"` | Once per plan, at its end. This includes `PowerShellServiceTests`, which take minutes under Defender (see `CLAUDE.md`). |
 | **attended** | `dotnet test tests/WindowsMcp.Tests --no-build -nologo -v q --filter "Category=UIAutomation"` | Only with Steve at the desktop, Notepad fixture in front. Only P4 and P8 need it. Never run unattended. |
 | **live** | `.\scripts\build-release.ps1`, then `node scripts/e2e/mcp-stdio.mjs --exe bundle/WindowsMcp.exe --call <tool> '<json>'` | At each plan's end, for the plan's own e2e rows. It talks to the fresh exe directly, so the registered server is not touched. |

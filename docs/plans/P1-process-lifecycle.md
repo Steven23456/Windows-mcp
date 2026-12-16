@@ -45,8 +45,8 @@ still holds the redirected pipe, should the server detach it or kill it?
 An agent running `npm run dev &` or `dotnet build` (MSBuild node reuse) does not want those
 killed. On timeout or cancel, the tree is always killed, as today.
 
-The rest of the plan assumes detach. Under kill, step 4 changes, and so does the Win32 job-object
-breakaway setting in step 2.
+The rest of the plan assumes detach. Under kill, step 2 would simply keep `KILL_ON_JOB_CLOSE` set
+when a call returns with leftovers.
 
 ## Step 0 · Experiments (scratchpad, not committed)
 
@@ -59,7 +59,7 @@ Each experiment is a ~30-line console program. Record each result in this file u
 | **P1-X2** | Does `Process.Kill(entireProcessTree:true)` on an exited parent reach that orphaned `ping`? | Same setup, call `Kill(true)` after the parent exits, check whether `ping` is alive. | If not (expected), only a job object owns orphans. That confirms step 2. |
 | **P1-X3** | Does cancelling or abandoning a pending `StreamReader.ReadAsync` on `Process.StandardOutput` release it, and does disposing the `Process` while a read is pending unblock it or hang? | Hold the pipe as in X1. (a) `ReadAsync(buffer, ct)` with ct cancelled at 1 s; (b) `WaitAsync(1 s)` and then `Dispose()`; measure. | Decides how step 1's drain stops a reader: cancellation, closing our handle, or abandoning the task. |
 | **P1-X4** | Does the MCP SDK run two `tools/call` requests over **stdio** concurrently? | Send two `wait` calls (`{"seconds":2}`; the existing tool honours cancellation, so no new code is needed) back to back through `scripts/e2e/raw.mjs` (it writes lines without waiting and timestamps every reply; `mcp-stdio.mjs` awaits each response before sending the next, so it cannot show overlap), then compare timestamps. | Says whether WMCP-01 is reachable over stdio or only over HTTP. Does not change the fix. |
-| **P1-X5** | With the server process in no job, does a child assigned to a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` die when the server is killed (`taskkill /F`)? Does a grandchild started with ShellExecute escape it unless `BREAKAWAY_OK` is set? | Two runs, check with `Get-CimInstance Win32_Process`. | Sets the job-object flags in step 2. |
+| **P1-X5** | With the server process in no job, does a child assigned to a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` die when the server is killed (`taskkill /F`)? Does a grandchild started with ShellExecute escape it unless `BREAKAWAY_OK` is set? If the flag is cleared with `SetInformationJobObject` and the handle then closed, does the child survive, and does it survive a later server kill? | Three runs, check with `Get-CimInstance Win32_Process`. | Confirms step 2's detach sequence (clear the flag, then close). |
 
 ## Step 1 · One bounded output pump (WMCP-03, both services)
 
@@ -137,11 +137,18 @@ beyond that.
      It is out of scope.
 3. **Timeout, cancel and backstop** call `TerminateJobObject`. That replaces `Kill(entireProcessTree)`
    and also reaches the orphans.
-4. **`KILL_ON_JOB_CLOSE`** is set per P1-X5 and the step 0 decision.
-   - **Under detach (recommended):** not set. Disposing a finished call's job must not kill a
-     process the decision says to leave running.
-   - **Server exit:** a process-lifetime `ProcessJob` (step 4) handles children that are still
-     attached.
+4. **`KILL_ON_JOB_CLOSE` is set on every per-call job** from creation. The server holds the only
+   handle, so if the server dies at any point while the call is active, including a hard kill,
+   Windows closes the handle and kills the whole tree.
+   - **Deliberate detach (the decision):** when a call returns with `outputIncomplete`, the server
+     first clears the flag (`SetInformationJobObject` with the limit removed), then closes the
+     handle. The leftover processes stay in the now-handleless job and keep running; a later
+     server exit does not touch them.
+   - **Why not "move them out":** Windows cannot remove a process from a job it already belongs
+     to, and breakaway only applies when a child is created. Clearing the flag is the only way to
+     let an associated process outlive the handle.
+   - **Normal exit with nothing left over:** the handle is closed with the flag still set, which
+     is harmless because the tree is empty.
 
 **Fallback.** If job creation fails (for example, the server already runs inside a job that forbids
 nesting before Windows 8; Windows 10+ nests), log once to stderr and fall back to
@@ -195,11 +202,10 @@ lets a test hold the first start inside the window.
   `InvalidOperationException("The server is shutting down; the job was not started.")`, which is
   caller-facing.
 - `Dispose` then terminates every snapshotted job's `ProcessJob` and disposes the backstops.
-- **Server lifetime:** a process-wide `ProcessJob` with `KILL_ON_JOB_CLOSE` holds every
-  still-attached child. When the server dies, including a hard kill, Windows kills them. Under
-  detach, a call that ended with `OutputIncomplete` moves its leftover processes out of the
-  lifetime job, or they never entered it, depending on P1-X5. The rule: **a process the server
-  reported as left running is not killed by the server's exit; everything else is.**
+- **Server lifetime:** no separate process-wide job is needed. Each active call's `ProcessJob`
+  (step 2) has `KILL_ON_JOB_CLOSE` set until the call ends, so a server death kills every
+  still-attached tree. A call that detached has already cleared the flag. The rule: **a process
+  the server reported as left running is not killed by the server's exit; everything else is.**
 - `_disposed` becomes `volatile` for the early, unlocked check at entry.
 
 | Test row | Level | Name |
@@ -208,7 +214,9 @@ lets a test hold the first start inside the window.
 | `Dispose` with registered running jobs terminates all of them within 5 s | Integration | `JobServiceTests.Dispose_terminates_running_jobs` |
 | `StartAsync` after `Dispose` throws without reserving | Unit | `JobServiceTests.Start_after_dispose_is_refused` |
 | A `powershell` call in flight during host shutdown ends and releases the gate (`Dispose` of `PowerShellService` waits up to 5 s for it) | Integration | `PowerShellServiceTests.Dispose_waits_for_an_in_flight_call` |
-| The server killed hard (`Process.Kill` of a child `WindowsMcp.exe` started by the test over stdio, with a job running) leaves no job process alive | Live-style integration, Category=Integration, about 10 s | `HostLifetimeTests.Killed_server_takes_its_attached_children_with_it` |
+| The server killed hard (`Process.Kill` of a child `WindowsMcp.exe` started by the test over stdio) **while** a background job's tree is still attached leaves no process from that tree alive | Live-style integration, Category=Integration, about 10 s | `HostLifetimeTests.Killed_server_takes_its_attached_children_with_it` |
+| The server killed hard **after** a call returned with `outputIncomplete:true` leaves that detached child alive (the test kills it by PID in teardown) | Live-style integration, Category=Integration | `HostLifetimeTests.Killed_server_leaves_a_detached_child_running` |
+| Clearing the flag on detach and then disposing the job does not kill the leftover process | Integration (real job object) | `ProcessJobTests.Detach_clears_kill_on_close_before_closing` |
 
 **Step test:** `FullyQualifiedName~JobService|FullyQualifiedName~PowerShellService|FullyQualifiedName~HostLifetime`
 
@@ -228,8 +236,8 @@ lets a test hold the first start inside the window.
 2. **Live:** `powershell` running `dotnet build` on a small project in a temp directory returns in
    under (build time + 3 s), with `outputIncomplete:true` if MSBuild nodes linger. A second
    `powershell` call right after it starts within 1 s.
-3. **Live:** `job start` with a child that holds the pipe reaches `completed`, and `job list` shows
-   the slot freed.
+3. **Live:** a background job (`powershell` with `background:true`) whose child holds the pipe
+   reaches `completed`, and `job list` shows the slot freed.
 4. **Live:** killing the server mid-`job` (`Stop-Process` on `WindowsMcp.exe`) leaves no process
    from that job (checked with `Get-CimInstance Win32_Process`, by the PIDs recorded before the
    kill).

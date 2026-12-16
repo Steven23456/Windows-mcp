@@ -41,30 +41,46 @@ implements:
   text. It is read while the clipboard is open, through `EnumClipboardFormats`;
 - `bool IsEmpty()`.
 
+**Atomicity.** Separate calls are not enough: another application can copy between any two of
+them (between the format check and the save, between setting our text and reading the sequence
+number, between the sequence check and the restore). While this process holds the clipboard open
+(`OpenClipboard`), no other application can write to it. So the work is done in **two
+clipboard-open sessions**, and the clipboard is released in between so the target application can
+read it for Ctrl+V. The three members above are building blocks used inside those sessions; the
+service exposes the two sessions as `BorrowForPaste(text)` and `ReturnAfterPaste(lease)`,
+implemented on Win32 directly (`OpenClipboard`, `EnumClipboardFormats`, `GetClipboardData`,
+`EmptyClipboard`, `SetClipboardData`, `CloseClipboard`), since TextCopy offers no such session.
+
 `PasteAsync` becomes:
 
-1. **If `!HoldsOnlyText()`:** do not borrow the clipboard. Type the text key by key, the existing
-   fallback, and report `clipboardRestored: null` with `clipboardNote: "clipboard held non-text
-   content; typed instead of pasting"`.
-2. **Save the state.** Save `previous` text, or remember that the clipboard was empty.
-3. **Set our text** and record `ours = SequenceNumber()` right after.
-4. **Send Ctrl+V, then settle.** Pasting reads the clipboard but does not change its sequence
+1. **Borrow, in one open session:**
+   - **If it does not hold only text:** close and do not borrow. Type the text key by key, the
+     existing fallback, and report `clipboardRestored: null` with `clipboardNote: "clipboard held
+     non-text content; typed instead of pasting"`.
+   - Save `previous` text, or remember that the clipboard was empty.
+   - `EmptyClipboard`, set our text, read `ours = GetClipboardSequenceNumber()`, then close.
+     Nobody can write between the set and the read.
+2. **Send Ctrl+V, then settle.** Pasting reads the clipboard but does not change its sequence
    number.
-5. **Clean up in a `finally`, with `CancellationToken.None`,** so cancellation still cleans up:
-   - **`SequenceNumber() != ours`:** someone else wrote to the clipboard. Do **not** restore.
-     Report `clipboardRestored:false`, `clipboardNote: "the clipboard changed during the paste;
-     left as is"`.
-   - **Else, if the clipboard was empty before:** clear it (`EmptyClipboard`). Report
-     `clipboardRestored:true`.
-   - **Else:** restore `previous`, then check `SequenceNumber()` moved, which shows our write
-     landed. Report `true`, or `false` with the error on failure.
+3. **Return, in one open session, in a `finally` with `CancellationToken.None`,** so cancellation
+   still cleans up:
+   - **`GetClipboardSequenceNumber() != ours`:** someone else wrote to the clipboard. Do **not**
+     restore. Report `clipboardRestored:false`, `clipboardNote: "the clipboard changed during the
+     paste; left as is"`.
+   - **Else, if the clipboard was empty before:** `EmptyClipboard`. Report `clipboardRestored:true`.
+   - **Else:** restore `previous`. Report `true`, or `false` with the error on failure.
+   - The compare and the restore happen under the same open, so nothing can land between them.
+   - If `OpenClipboard` fails (another application holds it), retry briefly (as TextCopy does
+     today), then report `clipboardRestored:false` with the reason. Never restore outside an
+     open session.
 
 `clipboardRestored` stops meaning both "was empty" and "failed", which today both read `false`.
 `TypeResult` gains `ClipboardNote`, which is optional.
 
 **Overlapping pastes:** two `type` calls are serialized by the input layer already if a lock
 exists. If not, add one `SemaphoreSlim` in `InputService` around `PasteAsync`. Keystrokes from two
-interleaved calls are meaningless anyway. Step 2's tests pin which applies.
+interleaved calls are meaningless anyway. Step 2's tests pin which applies. This lock protects only
+MCP callers; other applications are excluded by the clipboard-open sessions above, not by it.
 
 | Test row | Level | Name |
 |---|---|---|
@@ -73,11 +89,14 @@ interleaved calls are meaningless anyway. Step 2's tests pin which applies.
 | Clipboard was empty: after the paste it is empty again, `clipboardRestored:true` | Unit | `..._Empty_clipboard_is_left_empty` |
 | Cancellation during the settle delay still restores (`finally` with `None`) | Unit | `..._Cancelled_paste_still_restores` |
 | Restore throws: `clipboardRestored:false` with the error note, as today | Unit | existing `..._reports_a_clipboard_it_could_not_put_back` |
+| Another application copies **between borrowing and returning** (the fake writes after the borrow session closes, before the return session opens): no restore, `clipboardRestored:false` | Unit (fake clipboard modelling open sessions: a write attempted while the server holds it open fails, as on Windows) | `..._External_copy_between_sessions_is_kept` |
+| Another application tries to copy **inside** each session (the fake attempts a write while the borrow session and then the return session are open): the write is refused by the fake as `OpenClipboard` would be, our set/sequence pair and our compare/restore pair are never split, and the result is consistent | Unit (same fake) | `..._Writes_cannot_split_a_clipboard_session` |
 | Two concurrent long `type` calls do not interleave their paste and restore. The second sees the first's restore completed. | Unit | `..._Overlapping_pastes_serialize` |
 | The real clipboard: `HoldsOnlyText()` is true after `SetText`, false after setting a bitmap, and `SequenceNumber` increments on each set | Category=UIAutomation (touches the real clipboard; attended) | `ClipboardServiceTests.Formats_and_sequence_on_the_real_clipboard` |
 
-**Step test:** `FullyQualifiedName~InputServiceType|FullyQualifiedName~ClipboardService` (the last
-row runs only in P8's attended pass).
+**Step test:** `FullyQualifiedName~InputServiceType|FullyQualifiedName~ClipboardService`, run as
+the index's **step** command, which appends the headless exclusions. The last row is
+`UIAutomation`, so it is excluded here and runs only in the attended pass.
 
 ## Step 2 · Cancellation through every input tool (WMCP-08)
 
@@ -90,8 +109,10 @@ row runs only in P8's attended pass).
   - takes a `CancellationToken`;
   - types one character at a time;
   - checks the token before each character;
-  - keeps `Thread.Sleep(PaceMs)` between characters. A pace is at most tens of milliseconds, so
-    cancellation latency is at most one pace.
+  - waits between characters with an **interruptible** wait, `ct.WaitHandle.WaitOne(PaceMs)`, in
+    place of `Thread.Sleep(PaceMs)`. `pace_ms` has no upper bound (only negatives are refused), so
+    a plain sleep would ignore cancellation for a whole pace, five seconds at `pace_ms:5000`. After
+    the wait returns, the token is checked again before the next character.
   - The sink stays synchronous. It runs on the thread `TypeAsync` already uses.
 - **`HoverAsync`:** its dwell becomes `Task.Delay(duration, ct)`.
 - **`ScrollAsync`:** checks the token between wheel notches.
@@ -104,6 +125,7 @@ row runs only in P8's attended pass).
 | Test row | Level | Name |
 |---|---|---|
 | `type` of 500 characters key by key, cancelled after the 50th recorded character: at most one more character is recorded, and the call throws `OperationCanceledException` | Unit (recording sink, token cancelled by the sink on char 50) | `InputServiceTypeTests.Cancel_mid_text_stops_within_one_character` |
+| With `pace_ms:5000`, cancelling 100 ms into a pace wait ends the call within 200 ms, and no further character is typed | Unit (`SimulatorKeyboardSink` with a recording `SendInput` seam) | `SimulatorKeyboardSinkTests.Cancel_during_a_long_pace_is_prompt` |
 | `type` with a held modifier (`shift+…` sequence) cancelled mid-way: the modifier's key-up is recorded | Unit | `..._Cancel_releases_held_modifiers` |
 | `drag` with steps, cancelled at step 3 of 10: the button-up is recorded, and no further moves | Unit (recording mouse sink) | `InputServiceDragTests.Cancel_mid_drag_releases_the_button` |
 | `scroll` of 20 notches cancelled at 5: at most one more notch, and Shift released for horizontal | Unit | `InputServiceScrollTests.Cancel_mid_scroll_stops_and_releases_shift` |
@@ -111,7 +133,9 @@ row runs only in P8's attended pass).
 | Each tool passes its token to the service (tool-level, mocked service records the token it got, and it is not `None`) | Unit | `InputToolsTests.Every_input_tool_passes_its_cancellation_token` (theory over the five tools) |
 | A cancelled `shortcut` releases every key it pressed | Unit | `InputServiceShortcutTests.Cancel_releases_every_key` |
 
-**Step test:** `FullyQualifiedName~InputService|FullyQualifiedName~InputTools`
+**Step test:** `FullyQualifiedName~InputService|FullyQualifiedName~InputTools`, as the index's
+**step** command with the headless exclusions appended. Those classes contain tests that really
+click and type; the exclusions keep them out of unattended runs.
 
 ## Compatibility
 
@@ -135,8 +159,8 @@ row runs only in P8's attended pass).
 
 ## Plan verification (once, at the end)
 
-1. **plan:** `FullyQualifiedName~InputService|FullyQualifiedName~InputTools|FullyQualifiedName~ClipboardService`
-   (headless part).
+1. **plan:** `FullyQualifiedName~InputService|FullyQualifiedName~InputTools|FullyQualifiedName~ClipboardService`,
+   as the index's **plan** command (headless exclusions appended).
 2. **headless**, once.
 3. **attended** (P8 slot, or here if Steve is present): the UIAutomation suite plus acceptance 2
    to 3. Record them as rows TYPE-xx, DRAG-xx and CLIPBOARD-xx in the e2e plan.

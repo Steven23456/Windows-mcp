@@ -67,10 +67,20 @@ The separate section keeps the services list, and anything that reads it, unchan
 
 **Change.** `RestartAsync`:
 
-- **Stop fails:** report as step 1. Nothing changed.
-- **Stop succeeds and start fails:** throw `InvalidOperationException`: "Service 'X' was stopped
-  but could not be started again: <reason>. It is now Stopped; start it with `service start` once
-  the cause is fixed." The inner exception is kept.
+A wait timeout does not undo the control request already sent: a stop that times out may leave
+the service `StopPending` (or reach `Stopped` later), and a start that times out may leave it
+`StartPending` (or reach `Running` later). So no restart message asserts a state it did not read.
+Every failure message ends with the **refreshed** status (`sc.Refresh()` then `Status`), or "its
+current state could not be read" if that query fails too.
+
+- **Stop is refused** (access denied, dependants, and so on, before any state change): report as
+  step 1, with the refreshed status. Start is not attempted.
+- **Stop times out:** `TimeoutException` naming the refreshed status (for example `StopPending`).
+  Start is not attempted.
+- **Stop succeeds and start fails or times out:** throw `InvalidOperationException` (or
+  `TimeoutException` for the timeout): "Service 'X' was stopped but could not be started again:
+  <reason>. It is now <refreshed status>; start it with `service start` once the cause is fixed."
+  The inner exception is kept.
 - **Cancelled between stop and start:** the cancel is honoured, but only after one start attempt
   is made with `CancellationToken.None` and its own 15 s deadline. A restart must not be
   half-done because the client went away. Its result goes to stderr if the client is gone.
@@ -81,6 +91,9 @@ The separate section keeps the services list, and anything that reads it, unchan
 | Stop succeeds, start throws access denied: the message says "was stopped but could not be started" and names the reason | Unit (seam) | `ServiceControlServiceWaitTests.Restart_reports_a_service_left_stopped` |
 | Cancelled after stop: start is still attempted. The seam records a start call. | Unit | `..._Restart_cancelled_after_stop_still_starts` |
 | Stop fails: start is never attempted | Unit | `..._Restart_does_not_start_when_stop_failed` |
+| Stop times out with the service left `StopPending`: a `TimeoutException` naming `StopPending`, start never attempted | Unit (seam) | `..._Restart_stop_timeout_reports_the_refreshed_state` |
+| Stop succeeds, start times out with the service `StartPending`: the message says it was stopped and is now `StartPending` (not "Stopped") | Unit (seam) | `..._Restart_start_timeout_reports_the_refreshed_state` |
+| The refreshed status query itself fails: the message says the state could not be read | Unit (seam) | `..._Restart_reports_an_unreadable_state` |
 
 **Step test:** `FullyQualifiedName~ServiceControlServiceWait`
 
@@ -138,7 +151,7 @@ follows:
 
 - **Changed (error text only):**
   - `service start`/`stop` timeouts and denials now read as caller-facing messages.
-  - A failed restart says the service was left stopped.
+  - A failed restart reports the service's refreshed state (or that it could not be read).
 - **Added:** the `startup_report` `drivers` section and summary lines.
 
 ## Acceptance criteria

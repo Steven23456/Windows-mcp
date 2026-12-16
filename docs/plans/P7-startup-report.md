@@ -12,12 +12,14 @@ Runs after [P5](P5-service-control.md), whose `drivers` section must be ranked t
 
 ## Files
 
+- `src/WindowsMcp/Services/TaskSchedulerService.cs` (action extraction: today only `ExecAction`)
+- `src/WindowsMcp.Abstractions/Models/FileSystemDtos.cs` (`ScheduledTaskDetailDto`)
 - `src/WindowsMcp/Services/StartupReportService.cs` (task building, a new CLSID resolver)
 - `src/WindowsMcp/Startup/StartupReportRenderer.cs` (summary)
 - `src/WindowsMcp.Abstractions/Models/StartupReportDtos.cs` (`StartupTaskEntry`)
 - `src/WindowsMcp/Tools/StartupTools.cs` (`[Description]`)
 - Tests: `tests/WindowsMcp.Tests/Services/StartupReportServiceTests.cs`,
-  `Startup/StartupHelpersTests.cs`
+  `Startup/StartupHelpersTests.cs`, `Services/TaskSchedulerServiceTests.cs`
 
 ## Decision: the tiers (decided 2026-12-16: adopted as written)
 
@@ -36,25 +38,35 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 ## Step 1 · Resolve COM-handler tasks (SR-1)
 
 **Change.**
-- For a task whose action is a `ComHandler`, read the `ClassId` from the task definition. The
-  current task enumeration already has it; it is unused today.
+- **First, carry the handler through.** `StartupReportService` never sees the task definition: it
+  receives `ScheduledTaskDetailDto`, and `TaskSchedulerService` (`:38-44`) extracts only the first
+  `ExecAction`. So:
+  1. `TaskSchedulerService` also reads the first `ComHandlerAction` when there is no
+     `ExecAction`, taking its `ClassId` (and `Data`).
+  2. `ScheduledTaskDetailDto` gains `ActionKind` (`exec` / `comHandler` / `other` / null) and
+     `ComClassId`. Additive, so `scheduled_task list` output only grows.
+  3. `StartupReportService` passes them into the task entry. Only then does the resolver run.
 - Resolve `HKLM\SOFTWARE\Classes\CLSID\{id}\InprocServer32` (default value), falling back to
   `LocalServer32` and then the `WOW6432Node` view. Expand environment strings.
 - Set `ActionPath` to the DLL or exe, and `ActionArguments` to `"(COM handler {id})"`.
 - Check the signature like any other target.
 - An unresolvable CLSID gives `ActionPath:null` and the tag `[UNREADABLE]`. It is no longer
   silently skipped.
-- The renderer's "skip tasks with no exec action" rule (`StartupReportRenderer.cs`) becomes "flag
-  COM handlers only when resolved and untrusted or missing".
+- The renderer's "skip tasks with no exec action" rule (`StartupReportRenderer.cs`) becomes: flag a
+  COM handler when it is resolved and untrusted or missing, **and also when it is unresolved**
+  (`ActionPath:null` with a `ComClassId`), as `[UNREADABLE]`. Only tasks with no action at all
+  stay skipped.
 
 | Test row | Level | Name |
 |---|---|---|
+| `TaskSchedulerService` returns `ActionKind:"comHandler"` and the `ComClassId` for a COM-handler task, and `ActionKind:"exec"` with the path for an exec task | Integration (real scheduler, read-only; a built-in COM-handler task) | `TaskSchedulerServiceTests.Com_handler_tasks_carry_their_class_id` |
+| The class id reaches the startup report's task entry (mocked `ITaskSchedulerService` returning a COM-handler DTO) | Unit | `StartupReportServiceTests.Com_handler_class_id_reaches_the_entry` |
 | A CLSID with `InprocServer32 = %SystemRoot%\System32\x.dll` resolves to the expanded path (registry mocked) | Unit | `StartupReportServiceTests.Com_handler_task_resolves_to_its_dll` |
 | `LocalServer32` and the `WOW6432Node` fallbacks resolve | Unit | `..._Com_handler_fallbacks_resolve` (theory) |
 | An unknown CLSID gives null path and `[UNREADABLE]` in the summary | Unit | `..._Unresolvable_com_handler_is_unreadable` |
 | On the real machine, at least one built-in COM-handler task resolves to a trusted Microsoft DLL | Integration | `StartupReportServiceTests.Real_com_handler_tasks_resolve` |
 
-**Step test:** `FullyQualifiedName~StartupReportService`
+**Step test:** `FullyQualifiedName~StartupReportService|FullyQualifiedName~TaskSchedulerService`
 
 ## Step 2 · Rank the summary (SR-2)
 
@@ -90,7 +102,7 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 
 ## Plan verification (once, at the end)
 
-1. **plan:** `FullyQualifiedName~StartupReport|FullyQualifiedName~StartupHelpers`
+1. **plan:** `FullyQualifiedName~StartupReport|FullyQualifiedName~StartupHelpers|FullyQualifiedName~TaskSchedulerService`
 2. **headless**, once.
 3. **live:** acceptance 2 to 3, as rows STARTUP_REPORT-xx.
 4. `review-agent` → `docs-agent` (tool description, COMPONENTS row) → PR.

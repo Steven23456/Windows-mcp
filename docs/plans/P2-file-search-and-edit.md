@@ -52,14 +52,20 @@ Conventions: [index](README.md).
 
 ## Step 1 · One traversal policy for both searches (WMCP-09)
 
-**Change.** Extract the content search's walk (`FileSystemService.cs:1130-1160`) into one internal
-`EnumerateCandidates(root, pattern, ct)` used by both modes. It keeps:
+**Change.** Extract the content search's walk (`FileSystemService.cs:1128-1180`) into one internal
+`EnumerateCandidates(root, pattern, ct)` used by both modes. It keeps the existing rules exactly,
+including what they deliberately do **not** skip:
 
 - `EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }`;
-- `ShouldRecursePredicate`, which skips directory reparse points and counts them as `links`;
+- `ShouldRecursePredicate`, which skips only directory **links** (a junction or directory
+  symlink, `IsDirectoryLink`) and counts them as `links`. A reparse directory that is not a link,
+  such as a OneDrive folder, is walked as an ordinary folder, as today;
 - `ShouldIncludePredicate`, which checks cancellation on every entry, and the per-file skip that
-  today runs in the loop (`:1173`): file reparse points (`links`) and cloud-only files (`RecallOnDataAccess` or `RecallOnOpen` or `Offline`, counted as
-  `cloudOnly`);
+  today runs in the loop (`:1173`). Two separate checks, as today:
+  - a file that is a **link** (`ReparsePoint` and `IsLink`) is counted as `links`. Other file
+    reparse points (hydrated cloud files, deduplicated files) are kept;
+  - a file that is **not on disk** (`NotOnDisk`: `Offline`, `RecallOnOpen` or
+    `RecallOnDataAccess`) is counted as `cloudOnly`, whether or not it is a reparse point;
 - a count of the inaccessible directories `IgnoreInaccessible` swallows. Enumerate with a custom
   `FileSystemEnumerable` whose `ShouldRecursePredicate` probes access, or count the entries whose
   transform throws. Pick whichever the step-0 tree shows is reliable.
@@ -108,8 +114,11 @@ pattern, ct)`, which uses the same walk and holds no hit list in memory. They st
 - No offset: interpret the value in `zone` per the decision (recommended: local), with
   `TimeZoneInfo.ConvertTimeToUtc`.
   - **Invalid local time** (inside the spring-forward gap): `ArgumentException` naming the gap.
-  - **Ambiguous local time** (the fall-back hour): use the **earlier** instant, the standard
-    offset, and say so in the `[Description]`.
+  - **Ambiguous local time** (the fall-back hour): use the **earlier** UTC instant, which is the
+    one with the **daylight** offset (for Eastern, `01:30` → `-04:00` → `05:30Z`, not `06:30Z`).
+    Do not rely on `ConvertTimeToUtc`, whose default for an ambiguous time is the standard offset:
+    take `zone.GetAmbiguousTimeOffsets(local)`, convert with each, and pick the smaller UTC value.
+    Say so in the `[Description]`.
 - The tool passes `TimeZoneInfo.Local`, and tests pass `"Eastern Standard Time"`.
 
 The result is a `DateTime` with `Kind=Utc`. The service asserts that kind: `ArgumentException` if
@@ -151,13 +160,21 @@ Pin it.
    - **Backup hash matches:** nobody wrote between check and replace. Delete the backup (today's
      path).
    - **Backup hash differs:** another writer won the gap. Do not delete it.
-     1. Move our edited file aside as `<name>.wmcp-edit-<hex><ext>`.
-     2. Restore the backup over the target with `File.Replace(backup, target, null)`.
-     3. Throw `IOException`: "`<path>` was changed by another program while it was being edited.
-        Its content is kept as it was; your edit is saved as `<aside>`. Re-read the file and
-        re-apply." This is caller-facing.
-   - **The restore itself fails:** leave both files and name both paths in the message. Never
-     delete either.
+     1. Move our edited file aside to a **short sibling name independent of the target's
+        basename**, like the existing temp and backup names (`~wmcp-<16 hex>.edit`, built as at
+        `FileSystemService.cs:890-894`), so a 250-character file name cannot push it past the
+        limit.
+     2. Restore the other writer's content with a **non-overwriting** move:
+        `File.Move(backup, target, overwrite: false)`. The target path is empty after step 1, so
+        this needs no `File.Replace` (which requires an existing destination).
+     3. If the move fails because the target has **reappeared** (a third writer recreated it),
+        do not overwrite it. Keep the backup under its `~wmcp-` name as a second recovery file.
+     4. Throw `IOException`: "`<path>` was changed by another program while it was being edited.
+        Its content is kept; your edit is saved as `<aside>`" plus, in case 3, "the other
+        program's earlier version is saved as `<backup>`". Re-read the file and re-apply. This is
+        caller-facing.
+   - **Any step fails:** leave every file where it is and name every path in the message. Never
+     delete or overwrite a recovery file.
 5. The existing hard-link refusal, the retry and `RecoverFromFailedEdit` stay.
 
 The `[Description]` of `file_edit` gains one sentence on the conflict behaviour.
@@ -168,7 +185,9 @@ The `[Description]` of `file_edit` gains one sentence on the conflict behaviour.
 | The same change made during a sharing-violation retry is refused | Integration | `..._Same_length_change_during_retry_is_refused` |
 | The file is replaced by a different file with the same length, mtime and content hash (rename-over), which a file-ID check catches | Integration | `..._Replaced_file_is_refused_by_identity` |
 | **The gap after the check:** a new stage `Stage.BeforeReplace` writes same-length content. The edit restores the other writer's content, keeps our result as the `.wmcp-edit-` file, and throws the conflict message naming both. | Integration | `..._Write_in_the_check_replace_gap_is_recovered` |
-| The restore fails (seam: `ReplaceFile` throws on the restore): both files are kept and both paths named | Unit seam + temp dir | `..._Failed_conflict_restore_keeps_both_files` |
+| The restore fails (seam: the restoring move throws): both files are kept and both paths named | Unit seam + temp dir | `..._Failed_conflict_restore_keeps_both_files` |
+| The target is recreated between moving our edit aside and restoring (seam stage): nothing is overwritten, three files remain (the new target, our edit, the earlier version), and the message names both recovery files | Integration | `..._Recreated_target_during_restore_is_not_overwritten` |
+| A 250-character target name still gets a valid recovery file name | Integration | `..._Recovery_name_fits_a_long_target_name` |
 | Two concurrent `EditTextAsync` calls on the same file through different spellings (`C:\x\A.txt` and `c:\X\a.TXT`) serialize, and both edits land in order | Integration | `..._Concurrent_edits_of_one_file_serialize` |
 | Edits to two different files run in parallel (the second is not blocked by the first's held StageHook) | Integration | `..._Edits_of_different_files_do_not_block` |
 | The lock dictionary is empty after 100 sequential edits of distinct files | Unit (internal count) | `..._Edit_locks_are_released` |
