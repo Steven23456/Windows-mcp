@@ -130,7 +130,7 @@ inject no input.
 
 | Plan | Status | PR |
 |---|---|---|
-| P6 | Not started | |
+| P6 | Done (PR pending) | |
 | P1 | Not started | |
 | P2 | Not started | |
 | P3 | Not started | |

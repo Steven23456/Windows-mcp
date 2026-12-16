@@ -21,7 +21,7 @@ MCP protocol  →  Tool classes  →  Service abstractions  →  Service impleme
 - **`src/WindowsMcp/`** — the server exe. `Program.cs` parses `Hosting/ServerOptions` and starts
   the MCP server over stdio (default) or HTTP. `Hosting/WindowsMcpHost.cs` registers every
   service as a singleton and holds the MCP wiring both transports share (`AddWindowsMcp`) plus
-  the Kestrel host factory (`BuildHttpApp`); `Hosting/CertificateLocator.cs` resolves
+  the two host factories, `BuildStdioHost` (generic host, no args) and the Kestrel `BuildHttpApp`; `Hosting/CertificateLocator.cs` resolves
   `--cert-thumbprint`; `Hosting/ToolCatalog.cs` (every tool's wire name) and `Hosting/Toolsets.cs`
   (E-10's named sets) back the S-1 tool filter, which `AddWindowsMcp` applies by trimming
   `McpServerOptions.ToolCollection` in a `PostConfigure`; `Hosting/EnvironmentRepair.cs` runs first in `Main` and repairs a
@@ -44,11 +44,17 @@ dotnet build                      # debug build (first build ~3 min cold; increm
 dotnet test                       # full suite
 dotnet test --filter "Category!=UIAutomation"   # headless-safe subset
 
+# Reproducibility check (WMCP-11): every package is pinned and each project has a committed
+# packages.lock.json. A package update is a deliberate PR that moves the pin AND the lock file.
+# Directory.Build.props gives the src projects one lock shape (win-x64 + the single-file analyzer)
+# for a plain build and the release publish alike; build-release.ps1 restores in locked mode too.
+dotnet restore Windows-mcp.slnx --locked-mode
+
 # Publish the single-file exe (end users need no .NET runtime) — ONE file, bundle/WindowsMcp.exe:
 .\scripts\build-release.ps1
 # = dotnet publish src/WindowsMcp -c Release -o bundle -r win-x64 --self-contained `
 #     -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
-#     -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none
+#     -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:RestoreLockedMode=true
 #   then deletes the stray libSkiaSharp.pdb. bundle/ is gitignored — never commit binaries.
 
 # Serve over HTTP instead of stdio (remote clients; README "Run over HTTP/HTTPS"):
@@ -116,8 +122,8 @@ The repo-root `.mcp.json` is the **plugin** manifest: it launches
 a Claude Code plugin **and** a locally built `bundle/WindowsMcp.exe` exists. `bundle/` is
 gitignored by decision (2026-09-04): **no binaries in the repo**, so a fresh clone has no bundle
 and the plugin entry shows as disconnected — expected, not a bug. Register `bundle/WindowsMcp.exe`
-directly (README "Register with Claude Code"); plugin delivery from a clone still needs either a
-build step before install or a changed manifest (see `todo.md`).
+directly (README "Register with Claude Code"). Plugin delivery from a clone is documented, not
+automated (decision 10): README "From a clone" says to run `build-release.ps1` before installing.
 
 ## Test-first workflow (`test-agent`, `review-agent`)
 
