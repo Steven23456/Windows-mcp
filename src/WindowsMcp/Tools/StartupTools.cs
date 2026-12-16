@@ -16,7 +16,8 @@ public sealed class StartupTools
     [McpServerTool(Title = "Startup report", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description(
         "Generate a HiJackThis-style boot/persistence report (read-only): Run/RunOnce keys " +
         "(all hives incl. per-user SIDs, with effective enabled state), Startup folders, " +
-        "startup-relevant scheduled tasks, auto-start services, hosts file, DNS servers, " +
+        "startup-relevant scheduled tasks, auto-start services (and any whose start type is " +
+        "unreadable), hosts file, DNS servers, " +
         "Winsock LSP providers, shell extensions, Control Panel applets, accessibility-AT " +
         "hooks, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, " +
         "browser proxy and trusted-zone sites. Every file-backed entry carries a catalog-aware " +

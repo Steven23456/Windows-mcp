@@ -105,6 +105,78 @@ public class StartupReportServiceTests
         report.Services.Single().Trusted.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("Automatic")]
+    [InlineData("Boot")]
+    [InlineData("System")]
+    [InlineData("Unknown")]
+    public async Task Services_includes_autostart_and_unclassifiable_start_types(string startType)
+    {
+        // A security report must not silently drop a service it cannot classify: "Unknown" (start
+        // type unreadable from both the SCM and the registry) is listed alongside the autostarts.
+        var f = new Fakes();
+        f.Services.Setup(x => x.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new[]
+        {
+            new ServiceDto("TargetSvc", "Target Service", "Running", startType),
+            new ServiceDto("ManualSvc", "Manual Service", "Stopped", "Manual"),
+        });
+
+        var report = await f.Build().BuildAsync();
+
+        report.Services.Should().ContainSingle();
+        var entry = report.Services.Single();
+        entry.Name.Should().Be("TargetSvc");
+        entry.DisplayName.Should().Be("Target Service");
+        entry.Status.Should().Be("Running");
+        entry.StartType.Should().Be(startType);
+        report.Errors.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Services_unknown_start_type_entry_is_kept_with_or_without_a_readable_ImagePath()
+    {
+        // A service whose config the caller cannot read often has an unreadable Services key too:
+        // the entry must stay in the report with a null BinaryPath, not vanish or fail the section.
+        const string svcKey = "SYSTEM\\CurrentControlSet\\Services\\";
+        var f = new Fakes();
+        f.Services.Setup(x => x.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new[]
+        {
+            new ServiceDto("Readable", "Readable Service", "Running", "Unknown"),
+            new ServiceDto("Locked", "Locked Service", "Running", "Unknown"),
+        });
+        f.Registry.Setup(x => x.GetAsync("HKLM", svcKey + "Readable", "ImagePath", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RegistryValueDto(svcKey + "Readable", "ImagePath", @"C:\wmcp-nope\readable.exe", "String"));
+        f.Registry.Setup(x => x.GetAsync("HKLM", svcKey + "Locked", "ImagePath", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new UnauthorizedAccessException("Access to the registry key is denied."));
+
+        var report = await f.Build().BuildAsync();
+
+        report.Services.Select(s => s.Name).Should().BeEquivalentTo("Readable", "Locked");
+        report.Services.Single(s => s.Name == "Readable").BinaryPath.Should().Be(@"C:\wmcp-nope\readable.exe");
+        var locked = report.Services.Single(s => s.Name == "Locked");
+        locked.BinaryPath.Should().BeNull();
+        locked.StartType.Should().Be("Unknown");
+        report.Errors.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("Manual")]
+    [InlineData("Disabled")]
+    public async Task Services_excludes_manual_and_disabled_start_types(string startType)
+    {
+        var f = new Fakes();
+        f.Services.Setup(x => x.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new[]
+        {
+            new ServiceDto("OffSvc", "Off Service", "Stopped", startType),
+            new ServiceDto("AutoSvc", "Auto Service", "Running", "Automatic"),
+        });
+
+        var report = await f.Build().BuildAsync();
+
+        report.Services.Should().NotContain(s => s.Name == "OffSvc");
+        report.Services.Should().ContainSingle(s => s.Name == "AutoSvc");
+    }
+
     [Fact]
     public async Task Tasks_includes_logon_or_missing_target_and_excludes_the_rest()
     {

@@ -199,7 +199,7 @@ public sealed class ProcessTools
         return JsonSerializer.Serialize(new { pid, executable = command, args = args ?? [], cwd = spec.Cwd });
     }
 
-    [McpServerTool(Title = "Windows service", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Manage Windows services. action: list|status|start|stop|restart. stop and restart require confirm:true.")]
+    [McpServerTool(Title = "Windows service", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Manage Windows services. action: list|status|start|stop|restart. stop and restart require confirm:true. list/status rows carry StartType: Boot|System|Automatic|Manual|Disabled, or Unknown when neither the SCM nor the registry will say.")]
     public async Task<string> Service(
         [Description("Action: list, status, start, stop, restart")] string action,
         [Description("Service name (required for status/start/stop/restart)")] string? name = null,
