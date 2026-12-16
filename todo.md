@@ -1,8 +1,8 @@
 # Windows-mcp — todo
 
 Cross-session task tracker. Shipped work is recorded in `CHANGELOG.md`. The feature backlog
-against the upstream Python server, plus the agent-efficiency backlog in its section E (73
-prioritized items with implementation sketches), is
+against the upstream Python server, plus the agent-efficiency backlog in its section E (11
+items, all resolved: ten shipped, E-11 closed unbuilt), is
 `docs/upstream-parity-checklist.md` — new capability work starts there, not here.
 
 ## 🧪 Live e2e coverage sweep — ACTIVE (20/71 tools ever exercised against a live server)
@@ -121,36 +121,15 @@ stdio without touching the registered server — spawn the exe, `initialize` →
   installed as a plugin until either a build step precedes install or the manifest points at
   another delivery mechanism (release asset, remote host). Meanwhile register
   `bundle/WindowsMcp.exe` directly (README "Register with Claude Code").
-- [ ] **A redirect can still reach a private address (`scrape`, `http_request`).** The
-  private-address check runs on the URL as given and `HttpClient` follows redirects, so a public
-  host that answers `302 → http://192.168.1.1/` is fetched anyway: the SSRF guard is one hop deep.
-  Both web tools share it (recorded by C-5's review round, 2026-09-08, as pre-existing). The fix
-  is re-checking every hop — a redirect handler, or `AllowAutoRedirect:false` plus a checked loop.
-- [ ] **`SnapshotRequest` has no `Hwnd`, so `scrape(source:"dom")` resolves the window twice.**
-  The tool picks the frontmost Chromium window out of the A-1 inventory and then names it to
-  `SnapshotAsync` by *title*, which re-resolves it (exact, then substring) against an inventory
-  that also holds minimised windows. Two windows with the same exact title, or a `window:`
-  substring that matches a non-browser walked first, can yield the wrong page or an element budget
-  spent before the browser is reached (C-5 review, F3). The fix is a snapshot contract change —
-  an `Hwnd` on `SnapshotRequest` — and belongs to its own item.
 - [ ] **`.claude/settings.json` hooks are Python-era.** The `PostToolUse` hook runs `ruff` on every
   Edit/Write; it is a silent no-op on `.cs` files but spawns a process each time. Replace with
   `dotnet format` on `*.cs`, or drop it.
-- [ ] **Decide the fate of the `claude-guard` CI set** (`.github/workflows/claude-guard.yml`,
-  `guard-tests.yml`, `CODEOWNERS`, `claude-guard.env`, `.github/scripts/claude-guard.*`). It gates
-  PRs from a `claude-bot[bot]` GitHub App that only the upstream maintainer provisioned; its design
-  docs were removed on 2026-09-04. Keep only if a bot will be set up for this fork.
 - [ ] **`startup_report` — scheduled-task COM-handler resolution.** ComHandler tasks (NGEN,
   CertificateServicesClient, …) expose a CLSID, not an exec path; currently reported with no
   action path (and excluded from summary flags). Could resolve the CLSID → handler DLL for
   fuller coverage. Low priority.
 - [ ] **`startup_report` — summary severity tiers.** The `summary` flagged list could rank
   untrusted-third-party vs missing-target vs MS-file-missing, instead of a flat list. Nice-to-have.
-
-- [ ] **`UIAutomationService.WaitLoopAsync` spins in its last millisecond.** The loop clamps its
-  10 ms floor to the remaining budget, so the final poll interval shrinks to 0 and the loop spins
-  until the deadline; `WaitForServiceTests.Wait_loop_floors_a_zero_interval_at_ten_milliseconds`
-  flakes on it. Floor the interval at 10 ms regardless of what remains (found in PR #26).
 
 ## ⚪ Deliberately out of scope (decisions, not todos)
 

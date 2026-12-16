@@ -602,7 +602,12 @@ Pass `include_secrets: true` to opt out.
 `scrape` and `http_request` fetch **http and https only** — any other scheme (`ftp:`, `file:`,
 `data:`, `ws:`, `javascript:`) is refused by name before anything is resolved — and they reject
 private IP ranges (RFC1918, link-local, loopback, IPv6 `fc00::/7` + `fe80::/10`) including via
-DNS rebinding: public URLs only by default.
+DNS rebinding: public URLs only by default. The check runs again on every redirect hop before it
+is requested, so a public page cannot redirect the fetch onto a private address; at most 10
+redirects are followed. A redirect from https down to http, or to another scheme, is refused by
+`scrape` and returned unfollowed (the 3xx and its `Location`) by `http_request`, which also never
+re-sends `Authorization`/`Proxy-Authorization` on a redirect or a `Cookie` to another origin.
+One 100 s budget covers a whole fetch, every hop and the body included.
 
 ## Performance notes
 

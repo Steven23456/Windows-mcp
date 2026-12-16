@@ -117,6 +117,83 @@ public class WebServiceTests
             .Should().Contain("ftp");
     }
 
+    // ---- Redirect SSRF GREEN: the production policy is what the public constructors wire -------
+
+    /// <summary>
+    /// The constructors were rewired onto a predicate seam (null = allow everything). Each one the
+    /// server or a caller can reach with the guard ON must still refuse a private URL, for both
+    /// tools. The target is a loopback port nothing listens on, so a constructor that lost the
+    /// policy fails fast with "could not be fetched" instead of "private IP" — and is caught.
+    /// </summary>
+    [Theory]
+    [InlineData("WebService()", "scrape")]
+    [InlineData("WebService()", "request")]
+    [InlineData("WebService(allowPrivateIps: false)", "scrape")]
+    [InlineData("WebService(allowPrivateIps: false)", "request")]
+    [InlineData("WebService(allowPrivateIps: false, httpTimeout)", "scrape")]
+    [InlineData("WebService(allowPrivateIps: false, httpTimeout)", "request")]
+    public async Task Production_constructors_refuse_a_private_url_before_requesting_it(string ctor, string tool)
+    {
+        var svc = ctor switch
+        {
+            "WebService()" => new WebService(),
+            "WebService(allowPrivateIps: false)" => new WebService(allowPrivateIps: false),
+            _ => new WebService(allowPrivateIps: false, httpTimeout: TimeSpan.FromSeconds(5)),
+        };
+        var url = $"http://127.0.0.1:{UnusedLoopbackPort()}/secret";
+
+        Func<Task> act = tool == "scrape"
+            ? () => svc.ScrapeAsync(url)
+            : () => svc.RequestAsync(url, "GET", null, null);
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message
+            .Should().Contain("private IP").And.Contain("127.0.0.1");
+    }
+
+    /// <summary>
+    /// The IdnHost fix: <c>Uri.Host</c> of an IPv6 literal keeps its brackets (<c>[::1]</c>), which
+    /// is neither an address <c>IPAddress.TryParse</c> reads nor a name DNS resolves — the
+    /// resolution failure used to be swallowed as "let the HTTP client fail naturally", so the
+    /// literal walked past the guard. Each of these must be refused by the production policy, by
+    /// the address it is, before anything is requested.
+    /// </summary>
+    [Theory]
+    [InlineData("http://[::1]/", "::1")]
+    [InlineData("http://[::1]:8080/x", "::1")]
+    [InlineData("http://[0:0:0:0:0:0:0:1]/", "::1")]
+    [InlineData("http://[::ffff:127.0.0.1]/", "127.0.0.1")]
+    [InlineData("http://[::ffff:7f00:1]/", "127.0.0.1")]
+    [InlineData("https://[fd00::1]/", "fd00::1")]
+    [InlineData("http://[fe80::1]/", "fe80::1")]
+    public async Task ScrapeAsync_refuses_a_private_ipv6_literal_with_the_production_policy(string url, string address)
+    {
+        Func<Task> act = () => new WebService().ScrapeAsync(url);
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message
+            .Should().Contain("private IP").And.Contain(address);
+    }
+
+    [Theory]
+    [InlineData("http://[::1]/", "::1")]
+    [InlineData("http://[::ffff:127.0.0.1]/", "127.0.0.1")]
+    [InlineData("https://[fd00::1]/", "fd00::1")]
+    public async Task RequestAsync_refuses_a_private_ipv6_literal_with_the_production_policy(string url, string address)
+    {
+        Func<Task> act = () => new WebService().RequestAsync(url, "POST", null, "{}");
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message
+            .Should().Contain("private IP").And.Contain(address);
+    }
+
+    private static int UnusedLoopbackPort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
     // ---- C-5 (R8): the title the scrape result carries -----------------------------------------
 
     [Fact]
