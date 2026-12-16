@@ -41,7 +41,7 @@ also run in parallel. Each plan names its files.
 ## Decisions (decided 2026-12-16)
 
 Steve decided 1 to 11 on 2026-12-16. Each plan keeps the options it weighed. Decisions 12 and 13
-came out of Astra's plan review and are proposed, not yet decided.
+came out of Astra's plan review; Steve confirmed both as proposed on 2026-12-16.
 
 | # | Plan | Question | Decision |
 |---|---|---|---|
@@ -56,8 +56,8 @@ came out of Astra's plan review and are proposed, not yet decided.
 | 9 | P6 | Tracked binaries in `scripts/dist/` | **Untrack** them and ignore the folder. History is not rewritten. |
 | 10 | P6 | Plugin delivery from a clone | **Document only:** the README says to run `build-release.ps1` first. No release assets. |
 | 11 | P6 | The Python `ruff` PostToolUse hook | **Remove** it, and trim the guard pattern |
-| 12 | P4 | Desktop ownership held **across** tool calls (from P4-A) | **Proposed, Steve to confirm:** not supported. The stateless HTTP transport has no client identity; dependent steps go in one `sequence`. |
-| 13 | P7 | A COM handler whose effective registration cannot be established (from P7-A) | **Proposed, Steve to confirm:** tagged `[UNVERIFIED]`, ranked Low, no trust verdict; flagged at its normal tier only when the machine path is itself untrusted or missing. |
+| 12 | P4 | Desktop ownership held **across** tool calls (from P4-A) | **Not supported.** The stateless HTTP transport has no client identity; dependent steps go in one `sequence`. |
+| 13 | P7 | A COM handler whose effective registration cannot be established (from P7-A) | **Tagged `[UNVERIFIED]`**, ranked Low, no trust verdict; flagged at its normal tier only when the machine path is itself untrusted or missing. |
 
 ## How every plan is executed
 
