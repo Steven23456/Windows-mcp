@@ -98,7 +98,7 @@ The review asked for a longer concurrent run. It targets the shared-state paths 
 
 | Client | Loop | Checks every iteration |
 |---|---|---|
-| A, jobs | Background jobs started through `powershell` with `background:true` (the `job` tool has no start action), running commands that each spawn a child holding the pipe (P1-X1 fixture, which prints the child's PID); then `job list`, `job output`, and `job cancel` on every third. `maxRunning` respected. | Running count never exceeds the limit. Every job reaches a final state within its deadline + 3 s. Every detached fixture child's PID is recorded for teardown. |
+| A, jobs | Background jobs started through `powershell` with `background:true` (the `job` tool has no start action), running commands that each spawn a child holding the pipe (P1-X1 fixture, which prints the child's PID); then `job list`, `job output`, and `job cancel` on every third. `maxRunning` respected. | Running count never exceeds the limit. Every job reaches a final state within its deadline + 3 s. Every detached fixture child's PID and creation time are recorded for teardown. |
 | B, foreground shell | `powershell` calls alternating quick commands with child-holding ones | **Execution** is bounded from gate acquisition, not from submission: each call's run time (gate acquired → returned, from the server's per-call stderr timing; P1 step 1 adds that debug line if it is missing) is within its timeout + 3 s. **Queue** time is recorded separately and only checked against the sum of the timeouts of the calls ahead of it. The timeout deliberately starts after the gate (`CLAUDE.md`); this check must not push it back before the gate. |
 | C, files | Two clients' worth of `file_edit` on the **same** scratch file, with external writes from a side loop, plus `file_search` over a tree with an inaccessible folder and a junction | No lost update: the final file content equals the replayed log of accepted edits plus external writes. Every conflict error names a retained file that exists. Searches never throw. |
 | D, watch and web | `watch start`/`poll`/`stop` cycling up to the cap, bursts that overflow, `http_request` against the local fixture's large and stalling endpoints | The cap holds. Overflow is reported. Web calls stay within their byte and time budgets. |
@@ -114,9 +114,12 @@ The review asked for a longer concurrent run. It targets the shared-state paths 
   1. **Automatic cleanup:** 10 s after the driver stops, no process from the run is alive
      **except** the detached fixture children the driver recorded. P1 leaves a normal-exit child
      running by design, and cancelling a finished job cannot reach it.
-  2. **Teardown:** the driver then terminates every recorded detached child by PID and checks
-     that none remains. A recorded PID that is already gone is fine; an unrecorded survivor is a
-     failure.
+  2. **Teardown:** the driver records each detached child as **PID plus creation time** (the
+     fixture prints both). Over two hours an exited child's PID can be reused by an unrelated
+     process, so the driver kills only through `process kill` with its `startTime` guard (or the
+     equivalent `Win32_Process.CreationDate` match), never by bare PID, per the e2e plan's §3.3
+     rule 5. A record whose PID is gone or now belongs to a different process is skipped and
+     logged; an unrecorded survivor from the run is a failure.
 - **Failures:** zero masked errors. Zero invariant violations in the driver's log.
 
 Then **kill the server mid-run** (`Stop-Process`) and verify that no attached job child survives,

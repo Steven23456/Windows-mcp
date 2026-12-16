@@ -175,6 +175,11 @@ Pin it.
         caller-facing.
    - **Any step fails:** leave every file where it is and name every path in the message. Never
      delete or overwrite a recovery file.
+   - **This path never calls `RecoverFromFailedEdit`.** That cleanup (`FileSystemService.cs:997-999`)
+     deletes the backup when the target holds the originally read bytes, which is right for a
+     replace that failed, but wrong here: if a third writer puts the original bytes back during
+     conflict recovery, the backup is the only copy of the intervening writer's change. Post-replace
+     conflict recovery deletes nothing.
 5. The existing hard-link refusal, the retry and `RecoverFromFailedEdit` stay.
 
 The `[Description]` of `file_edit` gains one sentence on the conflict behaviour.
@@ -187,6 +192,7 @@ The `[Description]` of `file_edit` gains one sentence on the conflict behaviour.
 | **The gap after the check:** a new stage `Stage.BeforeReplace` writes same-length content. The edit restores the other writer's content, keeps our result as the `.wmcp-edit-` file, and throws the conflict message naming both. | Integration | `..._Write_in_the_check_replace_gap_is_recovered` |
 | The restore fails (seam: the restoring move throws): both files are kept and both paths named | Unit seam + temp dir | `..._Failed_conflict_restore_keeps_both_files` |
 | The target is recreated between moving our edit aside and restoring (seam stage): nothing is overwritten, three files remain (the new target, our edit, the earlier version), and the message names both recovery files | Integration | `..._Recreated_target_during_restore_is_not_overwritten` |
+| During conflict recovery, a third writer recreates the target with the **originally read** bytes (seam stage): the backup holding the intervening writer's change is kept and named, and nothing is deleted | Integration | `..._Original_bytes_recreated_during_recovery_keep_the_backup` |
 | A 250-character target name still gets a valid recovery file name | Integration | `..._Recovery_name_fits_a_long_target_name` |
 | Two concurrent `EditTextAsync` calls on the same file through different spellings (`C:\x\A.txt` and `c:\X\a.TXT`) serialize, and both edits land in order | Integration | `..._Concurrent_edits_of_one_file_serialize` |
 | Edits to two different files run in parallel (the second is not blocked by the first's held StageHook) | Integration | `..._Edits_of_different_files_do_not_block` |

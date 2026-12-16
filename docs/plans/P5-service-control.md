@@ -81,15 +81,24 @@ current state could not be read" if that query fails too.
   `TimeoutException` for the timeout): "Service 'X' was stopped but could not be started again:
   <reason>. It is now <refreshed status>; start it with `service start` once the cause is fixed."
   The inner exception is kept.
-- **Cancelled between stop and start:** the cancel is honoured, but only after one start attempt
-  is made with `CancellationToken.None` and its own 15 s deadline. A restart must not be
-  half-done because the client went away. Its result goes to stderr if the client is gone.
-  Document this in the `[Description]`.
+- **Cancelled once the stop request is accepted:** from the moment `Stop()` returns (the request
+  is accepted and the service may already be `StopPending`), the rest of the restart no longer
+  observes the request token. Cancellation **during the stop wait** would otherwise throw out of
+  the stop polling before the start step is reached, and the accepted stop would still finish,
+  leaving the service stopped. So, once the stop is accepted:
+  1. the stop wait runs with `CancellationToken.None` and its own 15 s deadline;
+  2. then one start attempt runs with `CancellationToken.None` and its own 15 s deadline;
+  3. only then is a pending cancellation honoured (`OperationCanceledException`). The total
+     extra time is bounded at 30 s.
+  Cancellation **before** `Stop()` is called still cancels at once, with nothing changed. The
+  outcome goes to stderr if the client is gone. Document this in the `[Description]`.
 
 | Test row | Level | Name |
 |---|---|---|
 | Stop succeeds, start throws access denied: the message says "was stopped but could not be started" and names the reason | Unit (seam) | `ServiceControlServiceWaitTests.Restart_reports_a_service_left_stopped` |
 | Cancelled after stop: start is still attempted. The seam records a start call. | Unit | `..._Restart_cancelled_after_stop_still_starts` |
+| Cancelled **while `StopPending`** (the seam keeps the status `StopPending` for 2 s, the token is cancelled at 0.5 s): the stop wait continues, start is attempted once it is `Stopped`, and the call then throws `OperationCanceledException` | Unit (seam) | `..._Restart_cancelled_during_stop_pending_still_starts` |
+| Cancelled before `Stop()` is called: neither stop nor start is attempted | Unit (seam) | `..._Restart_cancelled_before_stop_changes_nothing` |
 | Stop fails: start is never attempted | Unit | `..._Restart_does_not_start_when_stop_failed` |
 | Stop times out with the service left `StopPending`: a `TimeoutException` naming `StopPending`, start never attempted | Unit (seam) | `..._Restart_stop_timeout_reports_the_refreshed_state` |
 | Stop succeeds, start times out with the service `StartPending`: the message says it was stopped and is now `StartPending` (not "Stopped") | Unit (seam) | `..._Restart_start_timeout_reports_the_refreshed_state` |

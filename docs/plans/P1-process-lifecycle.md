@@ -94,6 +94,8 @@ Each experiment is a ~30-line console program. Record each result in this file u
 **Result shape (additive).**
 - `PSResult` gains `OutputIncomplete` (bool).
 - `JobInfo` and `JobOutput` gain `OutputIncomplete`.
+- Step 2 adds `ChildrenLeftRunning` (int) to the same three records, set when the job object still
+  has live processes after the script exits.
 - JSON adds `"outputIncomplete": true` only when true (omit-nulls/default style as elsewhere).
 - The `powershell` and `job` `[Description]`s say what it means: "a process the command started
   still held the output open; it was left running (see `process list`)".
@@ -140,15 +142,20 @@ beyond that.
 4. **`KILL_ON_JOB_CLOSE` is set on every per-call job** from creation. The server holds the only
    handle, so if the server dies at any point while the call is active, including a hard kill,
    Windows closes the handle and kills the whole tree.
-   - **Deliberate detach (the decision):** when a call returns with `outputIncomplete`, the server
-     first clears the flag (`SetInformationJobObject` with the limit removed), then closes the
-     handle. The leftover processes stay in the now-handleless job and keep running; a later
-     server exit does not touch them.
+   - **Deliberate detach (the decision):** the trigger is **live processes, not the pipes**. After
+     the script process exits normally, the server reads `ActiveProcesses` from
+     `QueryInformationJobObject(JobObjectBasicAccountingInformation)`. A descendant can stay alive
+     with its own stdout/stderr handles while the output pipes complete normally, so pipe state
+     alone would miss it. If `ActiveProcesses > 0`, the server first clears the flag
+     (`SetInformationJobObject` with the limit removed), then closes the handle, and reports
+     `childrenLeftRunning: <n>` (additive, omitted when 0). `outputIncomplete` stays a separate
+     signal about the pipes. The leftover processes stay in the now-handleless job and keep
+     running; a later server exit does not touch them.
    - **Why not "move them out":** Windows cannot remove a process from a job it already belongs
      to, and breakaway only applies when a child is created. Clearing the flag is the only way to
      let an associated process outlive the handle.
-   - **Normal exit with nothing left over:** the handle is closed with the flag still set, which
-     is harmless because the tree is empty.
+   - **Normal exit with nothing left over** (`ActiveProcesses == 0`): the handle is closed with
+     the flag still set, which is harmless because the tree is empty.
 
 **Fallback.** If job creation fails (for example, the server already runs inside a job that forbids
 nesting before Windows 8; Windows 10+ nests), log once to stderr and fall back to
@@ -217,12 +224,13 @@ lets a test hold the first start inside the window.
 | The server killed hard (`Process.Kill` of a child `WindowsMcp.exe` started by the test over stdio) **while** a background job's tree is still attached leaves no process from that tree alive | Live-style integration, Category=Integration, about 10 s | `HostLifetimeTests.Killed_server_takes_its_attached_children_with_it` |
 | The server killed hard **after** a call returned with `outputIncomplete:true` leaves that detached child alive (the test kills it by PID in teardown) | Live-style integration, Category=Integration | `HostLifetimeTests.Killed_server_leaves_a_detached_child_running` |
 | Clearing the flag on detach and then disposing the job does not kill the leftover process | Integration (real job object) | `ProcessJobTests.Detach_clears_kill_on_close_before_closing` |
+| **Complete output, live descendant:** the script starts a child with its stdout/stderr redirected to `NUL` (so the pipes close normally) that runs 30 s, then exits. The call returns with `outputIncomplete:false` and `childrenLeftRunning:1`, and that child is still alive afterwards (killed by PID in teardown) | Integration (real process) | `PowerShellServiceTests.Live_descendant_with_complete_output_is_left_running` |
 
 **Step test:** `FullyQualifiedName~JobService|FullyQualifiedName~PowerShellService|FullyQualifiedName~HostLifetime`
 
 ## Compatibility
 
-- **JSON:** additive only (`outputIncomplete`).
+- **JSON:** additive only (`outputIncomplete`, `childrenLeftRunning`).
 - **Behaviour changes, each a CHANGELOG *Changed* entry:**
   - A normal exit no longer waits for children that hold the pipe. It returns after 2 s with
     `outputIncomplete`.
