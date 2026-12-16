@@ -99,8 +99,23 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 - **Result fields** on the task entry (additive): `ActionPath` (the effective DLL or exe),
   `ActionArguments` = `"(COM handler {id})"`, and
   `ComResolution: { source: "user" | "machine" | "unresolved", registryView, certain: bool,
-  reason, candidates[] }`.
-- Check the signature like any other target, **only** when `certain` is true.
+  reason, candidates[], machineCandidate? }` (`machineCandidate` only when `certain` is false
+  and a machine registration exists).
+- **Unknown trust in the JSON.** `StartupTaskEntry.Trusted` is a non-nullable `bool` today
+  (`StartupReportDtos.cs:42`), and `StartupTools` serializes the DTO directly with default
+  options, so adding `ComResolution` alone would still emit a definitive `Trusted:true|false` for
+  an uncertain handler. So `StartupTaskEntry.Trusted` becomes **`bool?`**: `null` exactly when
+  `ComResolution.certain` is false, and `Signer` is then `null` too. The default serializer writes
+  it as `"Trusted": null`, not omitted. Exec tasks and every other entry type keep their `bool`.
+  The renderer treats `null` as "no verdict" (the `[UNVERIFIED]` tag, never `[UNTRUSTED]`). This
+  is a **type change** to one field, listed under Compatibility, not an additive one.
+- **Presented verdict versus internal inspection.** The signature check of the **effective**
+  handler (the one reported as `ActionPath`, whose verdict fills `Trusted`) runs **only** when
+  `certain` is true. Separately, when the effective registration is uncertain but a machine
+  candidate exists, the resolver **inspects that candidate internally** (existence and signature)
+  to apply the exception above. That result is never written to `Trusted`; it appears only as
+  `ComResolution.machineCandidate: { path, exists, trusted, signer }`, and if it is untrusted or
+  missing, it sets the entry's tier with the note that a per-user override could not be checked.
 - An unresolvable CLSID gives `ActionPath:null` and the tag `[UNREADABLE]`. It is no longer
   silently skipped.
 - The renderer's "skip tasks with no exec action" rule (`StartupReportRenderer.cs`) becomes: flag a
@@ -116,7 +131,9 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 | The principal is read: a user task, a SYSTEM task, a `Users`-group task and an elevated task give the right `PrincipalSid`, `PrincipalIsGroup` and `RunsElevated` | Integration (real scheduler, read-only) + Unit (mocked definitions) | `TaskSchedulerServiceTests.Principal_is_carried` |
 | **Conflicting registrations (P7-A).** Machine `InprocServer32` = a Microsoft DLL; the task principal's `_Classes` hive = `C:\Users\x\AppData\evil.dll`. The effective path is the user one, `source:"user"`, and with an untrusted fake signature the summary classifies it **High** | Unit (`ComHandlerResolver` over a mocked registry reader, fake signature checker) | `ComHandlerResolverTests.User_registration_overrides_machine` |
 | **A different account, profile unavailable.** The task runs as user B whose hive is not loaded, and the **server's own** user has a per-user registration for the same CLSID: the server's registration is never read (the reader records every key it opened), the result is `certain:false`, `reason:"profile not loaded"`, no trust verdict, `[UNVERIFIED]`, Low | Unit | `..._Unavailable_profile_is_unverified_and_never_uses_the_server_user` |
-| **Machine path untrusted, profile unavailable:** flagged at its normal tier with the could-not-check note | Unit | `..._Untrusted_machine_path_is_flagged_even_when_unverified` |
+| **Machine path untrusted, profile unavailable:** the machine candidate is inspected internally; the entry is flagged at its normal tier with the could-not-check note, `Trusted` is still `null`, and the candidate's verdict appears only under `ComResolution.machineCandidate` | Unit | `..._Untrusted_machine_path_is_flagged_even_when_unverified` |
+| **Machine path trusted, profile unavailable:** `machineCandidate.trusted:true`, but the entry stays `[UNVERIFIED]`, Low, with `Trusted:null` | Unit | `..._Trusted_machine_path_does_not_make_an_unverified_entry_trusted` |
+| **Serialization.** `JsonSerializer.Serialize` of an uncertain entry contains `"Trusted":null` and no `true`/`false` for that field; a certain entry and an exec task still serialize a boolean | Unit | `StartupReportServiceTests.Uncertain_com_handler_serializes_null_trust` |
 | **Registry views.** 64-bit and 32-bit registrations differ: the 64-bit one wins. `InprocServer32` only under `WOW6432Node`: unresolved, reason "32-bit only". `LocalServer32` only 32-bit: per P7-X1, resolved with `registryView:"32-bit"` or unresolved | Unit | `..._Registry_view_rules` (theory) |
 | **Group principal.** Two loaded user hives, one overriding the CLSID: both candidates reported, flagged, `checkedProfiles:2` | Unit | `..._Group_principal_checks_every_loaded_hive` |
 | **Elevated task with a per-user registration:** `certain:false` until P7-X1 settles it (then pinned to the confirmed rule) | Unit | `..._Elevated_task_with_user_registration` |
@@ -148,6 +165,10 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 
 - **Changed:** the summary text layout (grouped), and COM-handler tasks now appear in the summary
   when flagged.
+- **Changed type:** `StartupTaskEntry.Trusted` goes from `bool` to `bool?`. It is `null` only for
+  a COM-handler task whose effective registration is uncertain; every existing exec-task entry
+  still serializes `true` or `false`. A client that reads the field as a strict boolean must
+  accept `null` on those entries. No other entry type changes.
 - **Added:** `severity`, `ActionPath` and `ComResolution` for COM-handler tasks, and the
   principal fields on `ScheduledTaskDetailDto`. A new Low-tier tag, `[UNVERIFIED]`, for a handler
   whose effective registration cannot be established.
@@ -159,7 +180,7 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 2. **Live (T0):** `startup_report format:"summary"` on this machine shows the three tier headings,
    and no Microsoft-signed COM handler appears as High.
 3. **Live (T0):** `format:"json"` shows resolved `ActionPath`s for NGEN-style tasks, each with a
-   `ComResolution.source`, and no entry with `certain:false` shows a trust verdict.
+   `ComResolution.source`, and every entry with `certain:false` has `"Trusted": null`.
 
 ## Plan verification (once, at the end)
 

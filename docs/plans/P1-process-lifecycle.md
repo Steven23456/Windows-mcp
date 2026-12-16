@@ -292,10 +292,15 @@ nesting before Windows 8; Windows 10+ nests), log once to stderr and fall back t
 - Starts that were only **reserved** need no waiting: each one reaches the launch gate, sees
   `_disposed`, and throws "not started" without launching.
 - After the wait, `Dispose` takes `_lock` once more, snapshots the registered jobs (which now
-  include every start that won the gate), releases it, then terminates every snapshotted job's
-  `ProcessJob` and disposes the backstops.
+  include every start that won the gate), releases it, then **terminates every snapshotted job by
+  its ownership mode** and disposes the backstops:
+  - **job-owned:** `TerminateJobObject` on its `ProcessJob`;
+  - **tree-kill mode** (step 2: job creation or assignment failed, so it has no `ProcessJob`):
+    `Kill(entireProcessTree:true)` on its process, exactly as `Dispose` does today.
+  One helper, `TerminateOwned(job)`, makes that choice and is the only termination path used by
+  timeout, cancel, the backstop and `Dispose`, so no path can forget the tree-kill case.
 - **A winner still launching after the 5 s bound:** its registration sees `_disposed`, terminates
-  its own `ProcessJob`, deletes its temp script and throws
+  itself through the same `TerminateOwned` (job or tree), deletes its temp script and throws
   `InvalidOperationException("The server is shutting down; the job was started and then terminated.")`.
   The message says it ran, because it did.
 - **Server lifetime:** no separate process-wide job is needed. Each active call's `ProcessJob`
@@ -315,6 +320,9 @@ nesting before Windows 8; Windows 10+ nests), log once to stderr and fall back t
 | A winner held at `AfterLaunch` past the 5 s bound: on release its registration terminates its own job and throws "started and then terminated"; no member process is alive and no temp script remains | Unit (seams, short bound via an internal constant) + real process | `JobServiceTests.Late_winner_after_the_shutdown_bound_terminates_itself` |
 | `PowerShellService`: a call that loses the launch gate to `Dispose` launches nothing and says so | Unit (seams) | `PowerShellServiceTests.Call_that_loses_to_shutdown_launches_nothing` |
 | `Dispose` with registered running jobs terminates all of them within 5 s | Integration | `JobServiceTests.Dispose_terminates_running_jobs` |
+| **Tree-kill mode at shutdown.** A job whose assignment failed (step 2 seam) is running when `Dispose` runs: its process and its child are terminated through `Kill(entireProcessTree)`, and none is alive afterwards. The same holds for a job whose job-object creation failed | Unit (seam) + real process | `JobServiceTests.Dispose_terminates_tree_kill_mode_jobs` |
+| A late winner in tree-kill mode (assignment fails, held at `AfterLaunch` past the bound): on release it kills its own tree and throws "started and then terminated"; no process from it is alive | Unit (seams) + real process | `JobServiceTests.Late_winner_in_tree_kill_mode_terminates_itself` |
+| `PowerShellService.Dispose` with an in-flight call in tree-kill mode kills that call's tree | Unit (seam) + real process | `PowerShellServiceTests.Dispose_kills_a_tree_kill_mode_call` |
 | `StartAsync` after `Dispose` throws without reserving | Unit | `JobServiceTests.Start_after_dispose_is_refused` |
 | A `powershell` call in flight during host shutdown ends and releases the gate (`Dispose` of `PowerShellService` waits up to 5 s for it) | Integration | `PowerShellServiceTests.Dispose_waits_for_an_in_flight_call` |
 | The server killed hard (`Process.Kill` of a child `WindowsMcp.exe` started by the test over stdio) **while** a background job's tree is still attached leaves no process from that tree alive | Live-style integration, Category=Integration, about 10 s | `HostLifetimeTests.Killed_server_takes_its_attached_children_with_it` |

@@ -196,6 +196,12 @@ serialized as wholes.
   change those steps depend on. Both tools are added to the allowlist in `SequenceSteps` and run
   through the real `WindowTools` methods, like the existing steps, under the batch's lease. The
   `sequence` `[Description]` lists them.
+  - **A failed activation stops the batch.** `WindowTools.Focus` and `SwitchToWindow` can return
+    `Success:false` without throwing, and `SequenceTools.StopReason` today stops only on a failed
+    `wait_for` or `assert_element`. `StopReason` is extended so a `focus` or `switch_to_window`
+    step that reports `Success:false` (or throws) stops the batch with reason `"activation failed"`
+    and the window it named. No later step runs, so no input reaches whatever window kept the
+    foreground. Serialization alone does not prevent that; this rule does.
 - **Across calls: not supported, by decision.** Nothing holds the desktop between two tool calls.
   The HTTP transport is stateless and has no client identity to own a lease, expire it, or release
   it on disconnect. Operations that must stay together go in **one** `sequence` (or one targeted
@@ -210,6 +216,7 @@ serialized as wholes.
 | The holder fails mid-call (the fake throws on its second key): the lease is released, the next queued call runs, and step 2's key releases are recorded **before** the next call's first input | Unit | `..._Failure_releases_input_then_the_lease` |
 | A `sequence` of five input steps runs to completion with no deadlock, acquiring the lease once | Unit (internal acquire counter) | `..._Sequence_steps_reuse_the_batch_lease` |
 | `sequence` accepts `focus` and `switch_to_window` steps with those tools' own arguments, validates them before the first step like the others, and still refuses a tool outside the allowlist | Unit | `SequenceToolsTests.Focus_and_switch_steps_are_allowed` |
+| **Failed activation stops input.** `sequence[focus X, type "abc"]` with a fake window service whose focus returns `Success:false`: the batch stops at step 1 with `"activation failed"`, and the recording input sink is empty. The same for `switch_to_window`, and for a focus that throws | Unit (fake window and input services) | `SequenceToolsTests.Failed_activation_stops_the_batch_before_input` |
 | An observation (`snapshot` with a fake tree) returns while another call holds the lease | Unit | `..._Observations_are_not_blocked` |
 | A queued call past the wait bound (bound lowered through an internal constant) throws the caller-facing busy message naming the holder's action, and performs nothing | Unit | `..._Wait_bound_gives_a_busy_error` |
 | A takeover during a held `sequence` stops it and releases the lease; the queued call then runs | Unit (takeover flag seam) | `..._Takeover_releases_the_lease` |
