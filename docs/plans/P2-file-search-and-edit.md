@@ -4,6 +4,9 @@ Covers **WMCP-09** (filename search walk), **WMCP-05** (timestamps with an offse
 (a stale edit overwrites a concurrent change). Evidence: [reply](../reviews/2026-12-16-claude-to-astra.md).
 Conventions: [index](README.md).
 
+Revisions from [Astra's plan review](../reviews/2026-12-16-astra-plan-review.md): **P2-A** (step 3,
+the matching-hash cleanup), **P2-B** (step 1, the duplicate candidate budget).
+
 ## Goal
 
 1. **Search:** `file_search` and `disk_inspect` finish over any tree. Inaccessible folders, links and
@@ -49,6 +52,7 @@ Conventions: [index](README.md).
 |---|---|---|---|
 | **P2-X1** | Does `Directory.EnumerateFiles(root, "*", AllDirectories)` follow a directory junction and a directory symlink? Does a junction loop (`a\loop` → `a`) recurse until `PathTooLongException`? | In a temp tree, run `mklink /J` and `mklink /D` (the second needs Developer Mode or elevation; the junction alone is enough), then enumerate. | Confirms the size of the WMCP-09 link risk. The fix (skip links, as content search does) is the same either way. |
 | **P2-X2** | Does reading a cloud-only file's attributes through `FileSystemInfo` hydrate it, and does opening it hydrate it? | On a OneDrive "online-only" file: check `Attributes` (`RecallOnDataAccess`, `Offline`), then open it and watch the cloud icon. | Confirms the attributes to skip before hashing. |
+| **P2-X3** | With another handle open on the target for **write** with `FILE_SHARE_DELETE` (and read/write sharing): does `File.Replace` succeed, does that handle then write into the displaced (backup) file, and does a `CreateFile(GENERIC_READ \| DELETE, FILE_SHARE_READ)` on the backup fail with a sharing violation while that handle is open and succeed once it closes? Repeat with a writable memory-mapped view instead of a handle. | A ~40-line console program in a temp folder. | Confirms the mechanism step 3 relies on to exclude writers before deleting a backup (P2-A). If the deny-write open does **not** detect a writer in some case, that case always keeps the backup. |
 
 ## Step 1 · One traversal policy for both searches (WMCP-09)
 
@@ -80,11 +84,26 @@ A file that vanishes or throws `IOException` mid-walk is counted under `inaccess
 - It hashes only size groups of two or more, with `SHA256.HashDataAsync(stream, ct)` (cancellable,
   async), on files opened `FileShare.ReadWrite | FileShare.Delete`.
 - Cloud-only files are never hashed.
-- The duplicate pass is bounded by the same `maxResults` on the hits it returns. Hashing work is
-  bounded by a 4 GiB total bytes-hashed budget, a constant. When the budget is exceeded the pass
-  stops and sets `truncated`.
+- **Order of the bounds (P2-B).** Three separate budgets, applied in this order:
+  1. **Candidate budget** (enumeration). Every file the walk yields is held as a `(size, path)`
+     candidate, up to `MaxDuplicateCandidates` = 250,000 (an internal constant, about 50–80 MB of
+     paths at worst; tests lower it). When the walk would exceed it, enumeration **stops**: the
+     pass groups and hashes only what it collected, and reports the coverage as incomplete. No
+     spill to disk: a filename tool over a quarter-million files is better narrowed by `root` or
+     `pattern`, and the result says so.
+  2. **Hashing budget.** Only size groups of two or more are hashed, up to 4 GiB of bytes hashed
+     in total (a constant). Past it, hashing stops and the coverage is incomplete.
+  3. **`maxResults` applies last, to the duplicate groups returned**, never to candidates. Groups
+     are returned whole, in today's order, until the next group would exceed
+     `maxResults` hits. So a duplicate pair found near the end of a walk is never lost to an
+     earlier cap on candidates.
+- **Visible coverage.** `truncated` is true whenever any bound was hit. A new field,
+  `incomplete` (omitted when complete), says which and how far the pass got:
+  `{ "reason": "candidateBudget" | "hashBudget" | "maxResults", "candidatesExamined": n,
+  "bytesHashed": n }`. It ships inside the same 0.8.0 shape change as decision 1, so it adds no
+  second break. Name mode uses only `"maxResults"`.
 
-**Service shape.** `IFileSystemService.SearchAsync` returns `FileSearchResult(FileSearchHit[] Hits, bool Truncated, int MaxResults, SearchSkips Skipped)`.
+**Service shape.** `IFileSystemService.SearchAsync` returns `FileSearchResult(FileSearchHit[] Hits, bool Truncated, int MaxResults, SearchSkips Skipped, SearchCoverage? Incomplete)`.
 `DiskService` must not be capped. Its usage, file-type and old-file reports aggregate over every
 file. They move to a new streaming overload, `IAsyncEnumerable<FileSearchHit> EnumerateAsync(root,
 pattern, ct)`, which uses the same walk and holds no hit list in memory. They stop calling
@@ -102,6 +121,12 @@ pattern, ct)`, which uses the same walk and holds no hit list in memory. They st
 | Duplicate groups are found as today (existing tests kept). A locked file is skipped (existing test at `FileSystemServiceTests.cs:121`). | Integration | existing |
 | `file_search` returns the object shape, and content mode is unchanged | Unit (tool, mocked service) | `FileToolsTests.Name_search_returns_hits_truncated_and_skipped` |
 | `disk_inspect` usage over a tree with an inaccessible folder completes, and its totals match the readable files | Integration | `DiskServiceTests.Usage_completes_over_an_inaccessible_folder` |
+| **Duplicate near the end (P2-B).** 2,000 files of distinct sizes plus one duplicate pair written last, `max_results:2`, candidate budget above 2,002: the pair is returned and `truncated:false` | Integration (temp dir) | `FileSystemServiceSearchTests.Duplicate_found_late_in_the_walk_is_returned` |
+| **Candidate budget hit.** The same tree with the budget lowered to 1,000: the walk stops, `truncated:true`, `incomplete.reason:"candidateBudget"`, `candidatesExamined:1000`, and memory held is bounded (the candidate list's count never exceeds the budget, asserted through an internal counter) | Integration | `..._Candidate_budget_stops_the_walk_and_says_so` |
+| **Hash budget hit.** Budget lowered to 1 MiB with two 2 MiB duplicate groups: `incomplete.reason:"hashBudget"` and `bytesHashed` ≤ budget + one buffer | Integration | `..._Hash_budget_stops_hashing_and_says_so` |
+| `maxResults` returns whole groups: three groups of 2, `max_results:5` returns two groups (4 hits), `incomplete.reason:"maxResults"` | Integration | `..._Max_results_returns_whole_groups` |
+| Cancellation during duplicate **enumeration** (before any hashing) throws within 200 ms | Integration | `..._Cancellation_stops_duplicate_enumeration` |
+| `disk_inspect` totals over a tree larger than both the candidate budget and `maxResults` (both lowered) are complete, because it streams through `EnumerateAsync` and no search bound applies | Integration | `DiskServiceTests.Usage_totals_ignore_search_bounds` |
 
 **Step test:** `FullyQualifiedName~FileSystemServiceSearch|FullyQualifiedName~FileSystemServiceTests|FullyQualifiedName~FileToolsTests|FullyQualifiedName~DiskService`
 
@@ -157,8 +182,23 @@ Pin it.
      file ID, hash the content and compare it with the recorded hash.
    - Any difference throws the existing caller-facing "changed since it was read" `IOException`.
 4. **Verify after replacing.** `File.Replace` moves the displaced file to the backup.
-   - **Backup hash matches:** nobody wrote between check and replace. Delete the backup (today's
-     path).
+   - **Backup hash matches:** nobody wrote between check and replace, **as far as this reader
+     saw**. That alone does not make the backup safe to delete (P2-A): a program that opened the
+     target earlier for write, with `FILE_SHARE_DELETE`, still holds a writable handle that
+     `File.Replace` moved along with the file, so its next write lands in the backup. Deletion
+     therefore needs write-exclusion that lasts until the delete itself:
+     1. Open the backup **once** with `CreateFile(GENERIC_READ | DELETE, FILE_SHARE_READ)` (CsWin32).
+        Denying write and delete sharing means the open **fails** if any other handle or mapped
+        view has write access, and no new writer can open it while we hold it.
+     2. Through that same handle, hash the content and compare it with the recorded hash.
+     3. Still through that handle, mark it for deletion
+        (`SetFileInformationByHandle(FileDispositionInfo)`), then close it. There is no close and
+        reopen between the check and the delete.
+     4. **If the exclusive open fails** (sharing violation or anything else), or the hash differs
+        on this second read: **keep the backup**. The edit has landed, so this is not an error:
+        the result adds `"retainedBackup": "<path>"` and a sentence: "another program still had the
+        previous version open for writing; anything it writes now goes to `<path>`". The backup is
+        never routed through `RecoverFromFailedEdit` or any other unconditional cleanup.
    - **Backup hash differs:** another writer won the gap. Do not delete it.
      1. Move our edited file aside to a **short sibling name independent of the target's
         basename**, like the existing temp and backup names (`~wmcp-<16 hex>.edit`, built as at
@@ -194,6 +234,9 @@ The `[Description]` of `file_edit` gains one sentence on the conflict behaviour.
 | The target is recreated between moving our edit aside and restoring (seam stage): nothing is overwritten, three files remain (the new target, our edit, the earlier version), and the message names both recovery files | Integration | `..._Recreated_target_during_restore_is_not_overwritten` |
 | During conflict recovery, a third writer recreates the target with the **originally read** bytes (seam stage): the backup holding the intervening writer's change is kept and named, and nothing is deleted | Integration | `..._Original_bytes_recreated_during_recovery_keep_the_backup` |
 | A 250-character target name still gets a valid recovery file name | Integration | `..._Recovery_name_fits_a_long_target_name` |
+| **Writer holding the old file (P2-A).** The test opens the target for write with `FileShare.ReadWrite \| FileShare.Delete` before the edit and keeps the handle. The edit succeeds, the backup is **kept**, and `retainedBackup` names it. The test then writes through its handle: those bytes are in the file at the reported path | Integration | `..._Writer_holding_the_displaced_file_keeps_the_backup` |
+| **Late write against the matching-hash path (P2-A).** A new stage `Stage.BeforeBackupDelete`, reached after the exclusive open and hash: the stage hook tries to open the backup for write and gets a sharing violation (the write is excluded), and the delete then completes | Integration (StageHook) | `..._Write_during_backup_cleanup_is_excluded` |
+| With no other handle open, the matching-hash path deletes the backup as today and adds no `retainedBackup` | Integration | `..._Uncontended_edit_still_deletes_its_backup` |
 | Two concurrent `EditTextAsync` calls on the same file through different spellings (`C:\x\A.txt` and `c:\X\a.TXT`) serialize, and both edits land in order | Integration | `..._Concurrent_edits_of_one_file_serialize` |
 | Edits to two different files run in parallel (the second is not blocked by the first's held StageHook) | Integration | `..._Edits_of_different_files_do_not_block` |
 | The lock dictionary is empty after 100 sequential edits of distinct files | Unit (internal count) | `..._Edit_locks_are_released` |
@@ -205,7 +248,8 @@ The `[Description]` of `file_edit` gains one sentence on the conflict behaviour.
 
 - **Changed** (0.8.0): the shape of a name-mode `file_search`, and its default cap of 1,000.
 - **Changed:** a timestamp without an offset is local time (if decided).
-- **Added:** `max_results`, the conflict-recovery file.
+- **Added:** `max_results`, the conflict-recovery file, `incomplete` on `file_search`, and
+  `retainedBackup` on `file_edit` (omitted when the backup was deleted).
 - `disk_inspect` output: unchanged shape. Totals now complete over inaccessible folders, where
   before the call failed.
 

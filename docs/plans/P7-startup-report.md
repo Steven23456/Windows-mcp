@@ -10,16 +10,22 @@ Covers the two `todo.md` candidates for `startup_report`:
 Runs after [P5](P5-service-control.md), whose `drivers` section must be ranked too. Conventions:
 [index](README.md).
 
+Revision from [Astra's plan review](../reviews/2026-12-16-astra-plan-review.md): **P7-A** (step 1,
+resolve a COM handler in the task's own context, never a guessed path with a verdict).
+
 ## Files
 
 - `src/WindowsMcp/Services/TaskSchedulerService.cs` (action extraction: today only `ExecAction`)
 - `src/WindowsMcp.Abstractions/Models/FileSystemDtos.cs` (`ScheduledTaskDetailDto`)
-- `src/WindowsMcp/Services/StartupReportService.cs` (task building, a new CLSID resolver)
+- `src/WindowsMcp/Services/StartupReportService.cs` (task building)
+- **new** `src/WindowsMcp/Startup/ComHandlerResolver.cs` (pure resolution logic over a registry
+  reader seam, so every case is unit-testable without touching the real registry)
 - `src/WindowsMcp/Startup/StartupReportRenderer.cs` (summary)
 - `src/WindowsMcp.Abstractions/Models/StartupReportDtos.cs` (`StartupTaskEntry`)
 - `src/WindowsMcp/Tools/StartupTools.cs` (`[Description]`)
 - Tests: `tests/WindowsMcp.Tests/Services/StartupReportServiceTests.cs`,
-  `Startup/StartupHelpersTests.cs`, `Services/TaskSchedulerServiceTests.cs`
+  `Startup/StartupHelpersTests.cs`, `Services/TaskSchedulerServiceTests.cs`, **new**
+  `Startup/ComHandlerResolverTests.cs` and **new** `Startup/StartupReportRendererTests.cs`
 
 ## Decision: the tiers (decided 2026-12-16: adopted as written)
 
@@ -29,11 +35,17 @@ Runs after [P5](P5-service-control.md), whose `drivers` section must be ranked t
 |---|---|---|
 | **High** | The target exists and is **not trusted**, and its path is outside `%SystemRoot%` and `%ProgramFiles%`. Any **untrusted driver**. Any IFEO `Debugger`, Winlogon or AppInit entry that is not trusted. | Classic persistence: unsigned code that runs at boot or logon, from a user-writable place. |
 | **Medium** | The target exists, is not trusted, and is under `%ProgramFiles%` or `%SystemRoot%`. A **missing** target outside Windows. | Probably benign (unsigned vendor software, a stale uninstall), but worth a look. |
-| **Low** | A **missing** target under `%SystemRoot%` (a Microsoft component removed or never installed). **Unreadable** entries (`[UNREADABLE]`, from #58). | Usually an OS quirk, and actionable only rarely. |
+| **Low** | A **missing** target under `%SystemRoot%` (a Microsoft component removed or never installed). **Unreadable** entries (`[UNREADABLE]`, from #58). **Unverified** COM handlers (`[UNVERIFIED]`, step 1), which carry no trust verdict. | Usually an OS quirk, and actionable only rarely. |
 
 The summary lists High, then Medium, then Low. Each tier has a count in its heading, and every line
 keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. The full JSON gains a
 `severity` per flagged entry.
+
+## Step 0 · Experiment (scratchpad, not committed)
+
+| ID | Question | Experiment | Changes |
+|---|---|---|---|
+| **P7-X1** | (a) Does a process running **elevated** honour a per-user `HKCU\Software\Classes\CLSID` registration over the machine one? (b) Does the 64-bit task host activate a COM handler whose `LocalServer32` is registered only in the 32-bit view? | Check Microsoft's documentation on the merged `HKEY_CLASSES_ROOT` view first. Then, in a scratch VM or with a throwaway CLSID and a test task (removed afterwards; never on a shared machine): register the CLSID per user and per machine with two harmless DLLs that write a marker file, run the task non-elevated and elevated, and see which marker appears. Repeat (b) with a 32-bit-only `LocalServer32`. | Sets step 1's rule for elevated tasks and 32-bit-only out-of-process servers. Until then both cases are `certain:false`. |
 
 ## Step 1 · Resolve COM-handler tasks (SR-1)
 
@@ -46,10 +58,49 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
   2. `ScheduledTaskDetailDto` gains `ActionKind` (`exec` / `comHandler` / `other` / null) and
      `ComClassId`. Additive, so `scheduled_task list` output only grows.
   3. `StartupReportService` passes them into the task entry. Only then does the resolver run.
-- Resolve `HKLM\SOFTWARE\Classes\CLSID\{id}\InprocServer32` (default value), falling back to
-  `LocalServer32` and then the `WOW6432Node` view. Expand environment strings.
-- Set `ActionPath` to the DLL or exe, and `ActionArguments` to `"(COM handler {id})"`.
-- Check the signature like any other target.
+  4. `TaskSchedulerService` also reads the task's **principal**: `UserId` or `GroupId`,
+     `LogonType` and `RunLevel`. The DTO gains `PrincipalSid` (translated with
+     `NTAccount.Translate`, null if it does not translate), `PrincipalIsGroup` and
+     `RunsElevated`. Additive.
+- **Resolve in the task's context (P7-A).** COM resolves a CLSID through the merged
+  `HKEY_CLASSES_ROOT` of the process that activates it, and a per-user registration under
+  `HKCU\Software\Classes\CLSID` overrides the machine one. Overriding a machine CLSID per user is a
+  known persistence technique (COM hijacking), so a machine-only lookup can attribute a handler to
+  a trusted Microsoft DLL while another DLL actually runs. `ComHandlerResolver` therefore resolves,
+  in order:
+  1. **The principal's own classes hive**, `HKU\<PrincipalSid>_Classes\CLSID\{id}`, for a user
+     principal, including the service accounts (`S-1-5-18`, `-19`, `-20`), whose hives are loaded
+     whenever they run. Per-user registrations for an **elevated** task (`RunsElevated`) follow
+     whatever P7-X1 establishes; until it does, a per-user registration found for an elevated task
+     makes the result unverified rather than picking either side.
+  2. **The machine registration**, `HKLM\SOFTWARE\Classes\CLSID\{id}`.
+  - **Registry view.** The task host is 64-bit on 64-bit Windows, so the **64-bit view** is read
+    first. A CLSID whose `InprocServer32` exists **only** under `WOW6432Node` cannot load in-process
+    there: it is reported unresolved with that reason, never resolved to the 32-bit DLL. A
+    32-bit-only `LocalServer32` is resolved only if P7-X1 confirms the 64-bit host activates it,
+    and the entry records `registryView:"32-bit"`.
+  - Within one registration: `InprocServer32` (default value), then `LocalServer32`. Expand
+    environment strings.
+  - **Never the server's own `HKCU`.** The MCP server's user is not the task's principal; reading
+    `HKEY_CURRENT_USER` would substitute the wrong account. The resolver only ever reads
+    `HKU\<sid>_Classes` for the principal's SID.
+- **Group principals** (`Users`, `INTERACTIVE`, and the like) run as whoever is logged on. The
+  resolver checks the machine registration and **every loaded** `HKU\*_Classes` hive. An override
+  in any of them is reported with each candidate path. Profiles that are not loaded cannot be
+  checked; the JSON says how many were (`checkedProfiles`), and the `[Description]` states that
+  limit.
+- **When the effective registration cannot be established** (the principal's hive is not loaded,
+  the SID does not translate, the elevated-task case above, or a 32-bit-only registration): the
+  entry carries the machine path when there is one, for information, but **no trust verdict**:
+  the signature is not reported as trusted or untrusted, and the summary tag is
+  `[UNVERIFIED: <reason>]`, ranked Low. **One exception:** if the machine path itself is
+  untrusted or missing, that is evidence on its own, so it is flagged at its normal tier, with the
+  note that a per-user override could not be checked.
+- **Result fields** on the task entry (additive): `ActionPath` (the effective DLL or exe),
+  `ActionArguments` = `"(COM handler {id})"`, and
+  `ComResolution: { source: "user" | "machine" | "unresolved", registryView, certain: bool,
+  reason, candidates[] }`.
+- Check the signature like any other target, **only** when `certain` is true.
 - An unresolvable CLSID gives `ActionPath:null` and the tag `[UNREADABLE]`. It is no longer
   silently skipped.
 - The renderer's "skip tasks with no exec action" rule (`StartupReportRenderer.cs`) becomes: flag a
@@ -62,11 +113,18 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 | `TaskSchedulerService` returns `ActionKind:"comHandler"` and the `ComClassId` for a COM-handler task, and `ActionKind:"exec"` with the path for an exec task | Integration (real scheduler, read-only; a built-in COM-handler task) | `TaskSchedulerServiceTests.Com_handler_tasks_carry_their_class_id` |
 | The class id reaches the startup report's task entry (mocked `ITaskSchedulerService` returning a COM-handler DTO) | Unit | `StartupReportServiceTests.Com_handler_class_id_reaches_the_entry` |
 | A CLSID with `InprocServer32 = %SystemRoot%\System32\x.dll` resolves to the expanded path (registry mocked) | Unit | `StartupReportServiceTests.Com_handler_task_resolves_to_its_dll` |
-| `LocalServer32` and the `WOW6432Node` fallbacks resolve | Unit | `..._Com_handler_fallbacks_resolve` (theory) |
+| The principal is read: a user task, a SYSTEM task, a `Users`-group task and an elevated task give the right `PrincipalSid`, `PrincipalIsGroup` and `RunsElevated` | Integration (real scheduler, read-only) + Unit (mocked definitions) | `TaskSchedulerServiceTests.Principal_is_carried` |
+| **Conflicting registrations (P7-A).** Machine `InprocServer32` = a Microsoft DLL; the task principal's `_Classes` hive = `C:\Users\x\AppData\evil.dll`. The effective path is the user one, `source:"user"`, and with an untrusted fake signature the summary classifies it **High** | Unit (`ComHandlerResolver` over a mocked registry reader, fake signature checker) | `ComHandlerResolverTests.User_registration_overrides_machine` |
+| **A different account, profile unavailable.** The task runs as user B whose hive is not loaded, and the **server's own** user has a per-user registration for the same CLSID: the server's registration is never read (the reader records every key it opened), the result is `certain:false`, `reason:"profile not loaded"`, no trust verdict, `[UNVERIFIED]`, Low | Unit | `..._Unavailable_profile_is_unverified_and_never_uses_the_server_user` |
+| **Machine path untrusted, profile unavailable:** flagged at its normal tier with the could-not-check note | Unit | `..._Untrusted_machine_path_is_flagged_even_when_unverified` |
+| **Registry views.** 64-bit and 32-bit registrations differ: the 64-bit one wins. `InprocServer32` only under `WOW6432Node`: unresolved, reason "32-bit only". `LocalServer32` only 32-bit: per P7-X1, resolved with `registryView:"32-bit"` or unresolved | Unit | `..._Registry_view_rules` (theory) |
+| **Group principal.** Two loaded user hives, one overriding the CLSID: both candidates reported, flagged, `checkedProfiles:2` | Unit | `..._Group_principal_checks_every_loaded_hive` |
+| **Elevated task with a per-user registration:** `certain:false` until P7-X1 settles it (then pinned to the confirmed rule) | Unit | `..._Elevated_task_with_user_registration` |
+| Summary classification for each case above: the tier and tag match the rules, and no unverified entry shows a trusted/untrusted verdict | Unit (renderer) | `StartupReportRendererTests.Com_handler_resolution_cases_render` (theory) |
 | An unknown CLSID gives null path and `[UNREADABLE]` in the summary | Unit | `..._Unresolvable_com_handler_is_unreadable` |
 | On the real machine, at least one built-in COM-handler task resolves to a trusted Microsoft DLL | Integration | `StartupReportServiceTests.Real_com_handler_tasks_resolve` |
 
-**Step test:** `FullyQualifiedName~StartupReportService|FullyQualifiedName~TaskSchedulerService`
+**Step test:** `FullyQualifiedName~StartupReportService|FullyQualifiedName~TaskSchedulerService|FullyQualifiedName~ComHandlerResolver|FullyQualifiedName~StartupReportRenderer`
 
 ## Step 2 · Rank the summary (SR-2)
 
@@ -90,7 +148,9 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 
 - **Changed:** the summary text layout (grouped), and COM-handler tasks now appear in the summary
   when flagged.
-- **Added:** `severity`, and `ActionPath` for COM-handler tasks.
+- **Added:** `severity`, `ActionPath` and `ComResolution` for COM-handler tasks, and the
+  principal fields on `ScheduledTaskDetailDto`. A new Low-tier tag, `[UNVERIFIED]`, for a handler
+  whose effective registration cannot be established.
 - The full text and JSON sections are otherwise unchanged.
 
 ## Acceptance criteria
@@ -98,11 +158,12 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 1. Every row is green.
 2. **Live (T0):** `startup_report format:"summary"` on this machine shows the three tier headings,
    and no Microsoft-signed COM handler appears as High.
-3. **Live (T0):** `format:"json"` shows resolved `ActionPath`s for NGEN-style tasks.
+3. **Live (T0):** `format:"json"` shows resolved `ActionPath`s for NGEN-style tasks, each with a
+   `ComResolution.source`, and no entry with `certain:false` shows a trust verdict.
 
 ## Plan verification (once, at the end)
 
-1. **plan:** `FullyQualifiedName~StartupReport|FullyQualifiedName~StartupHelpers|FullyQualifiedName~TaskSchedulerService`
+1. **plan:** `FullyQualifiedName~StartupReport|FullyQualifiedName~StartupHelpers|FullyQualifiedName~TaskSchedulerService|FullyQualifiedName~ComHandlerResolver`
 2. **headless**, once.
 3. **live:** acceptance 2 to 3, as rows STARTUP_REPORT-xx.
 4. `review-agent` → `docs-agent` (tool description, COMPONENTS row) → PR.

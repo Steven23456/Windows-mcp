@@ -6,7 +6,10 @@ and the items still open in [`todo.md`](../../todo.md). Each plan is one workstr
 PR (or a short series), keeps the WMCP IDs for traceability, and ends with its own full verification.
 P8 is the release-level validation that runs once, after the others.
 
-Status: **draft for review** (Astra, Steve). Nothing here is implemented.
+Status: **revised after [Astra's plan review](../reviews/2026-12-16-astra-plan-review.md)**
+([reply](../reviews/2026-12-16-claude-to-astra-plan-review.md)). P3, P5 and P6 are cleared to
+implement; P1, P2, P4, P7 and P8 carry the requested revisions (P1-A/B, P2-A/B, P4-A, P7-A,
+P8-A to D) and await Astra's re-review. Nothing here is implemented.
 
 ## Plans and order
 
@@ -17,8 +20,8 @@ Status: **draft for review** (Astra, Steve). Nothing here is implemented.
 | 3 | [P2 File search and edit](P2-file-search-and-edit.md) | WMCP-09, WMCP-05, WMCP-02 | M | `file_search` result shape; meaning of a timestamp with no offset |
 | 4 | [P3 Web and watch limits](P3-web-and-watch-limits.md) | WMCP-07, WMCP-06, WMCP-12 | M | Default byte budgets; `poll` of an unknown id becomes an error |
 | 5 | [P5 Service control](P5-service-control.md) | todo/PR #58 review: masked timeouts, half-done restart, status vs list, kernel drivers | M | Drivers as a new report section |
-| 6 | [P4 Desktop input](P4-desktop-input.md) | WMCP-04, WMCP-08 | M | None |
-| 7 | [P7 Startup report](P7-startup-report.md) | todo: COM-handler tasks, summary severity tiers | S | Tier definitions |
+| 6 | [P4 Desktop input](P4-desktop-input.md) | WMCP-04, WMCP-08, desktop coordination (P4-A) | L | Desktop ownership across calls (decision 12) |
+| 7 | [P7 Startup report](P7-startup-report.md) | todo: COM-handler tasks (resolved per principal, P7-A), summary severity tiers | M | Tier definitions; unverified handlers (decision 13) |
 | 8 | [P8 Live validation and release](P8-live-validation.md) | todo: e2e sweep; review: multi-client validation | L | None |
 
 Why this order:
@@ -37,7 +40,8 @@ also run in parallel. Each plan names its files.
 
 ## Decisions (decided 2026-12-16)
 
-Steve decided all eleven on 2026-12-16. Each plan keeps the options it weighed.
+Steve decided 1 to 11 on 2026-12-16. Each plan keeps the options it weighed. Decisions 12 and 13
+came out of Astra's plan review and are proposed, not yet decided.
 
 | # | Plan | Question | Decision |
 |---|---|---|---|
@@ -52,6 +56,8 @@ Steve decided all eleven on 2026-12-16. Each plan keeps the options it weighed.
 | 9 | P6 | Tracked binaries in `scripts/dist/` | **Untrack** them and ignore the folder. History is not rewritten. |
 | 10 | P6 | Plugin delivery from a clone | **Document only:** the README says to run `build-release.ps1` first. No release assets. |
 | 11 | P6 | The Python `ruff` PostToolUse hook | **Remove** it, and trim the guard pattern |
+| 12 | P4 | Desktop ownership held **across** tool calls (from P4-A) | **Proposed, Steve to confirm:** not supported. The stateless HTTP transport has no client identity; dependent steps go in one `sequence`. |
+| 13 | P7 | A COM handler whose effective registration cannot be established (from P7-A) | **Proposed, Steve to confirm:** tagged `[UNVERIFIED]`, ranked Low, no trust verdict; flagged at its normal tier only when the machine path is itself untrusted or missing. |
 
 ## How every plan is executed
 

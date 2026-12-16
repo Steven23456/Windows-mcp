@@ -12,6 +12,10 @@ are authoritative: [`docs/testing/e2e-test-plan.md`](../testing/e2e-test-plan.md
 [`e2e-test-results.md`](../testing/e2e-test-results.md), [`scripts/e2e/`](../../scripts/e2e/).
 P8 runs that plan; it does not redefine it.
 
+Revisions from [Astra's plan review](../reviews/2026-12-16-astra-plan-review.md): **P8-A**
+(loopback bind asserted), **P8-B** (local web fixture moved to the integration harness), **P8-C**
+(observable child fixture), **P8-D** (per-call timing evidence), all in step 5.
+
 ## What P8 adds that the per-plan checks did not do
 
 Each plan already ran its own unit, integration and live rows. P8 does not repeat them. It adds:
@@ -88,20 +92,44 @@ final `file_search` and `registry_get`.
 The review asked for a longer concurrent run. It targets the shared-state paths P1 to P3 fixed.
 
 **Setup.**
-- Run the server over HTTP on loopback:
-  `bundle/WindowsMcp.exe --transport http --port 8765` with `WINDOWSMCP_API_KEY` set from a value
-  generated for the run, never printed.
 - Add a small Node driver, `scripts/e2e/soak.mjs`, written in this step and committed. It runs
   **four clients** concurrently.
+- **The driver starts the server itself**, so it owns the process and its stderr:
+  `bundle/WindowsMcp.exe --transport http --bind 127.0.0.1 --port 8765` (P8-A: the default bind is
+  `0.0.0.0`, all IPv4 interfaces, so loopback must be explicit). `WINDOWSMCP_API_KEY` is generated
+  by the driver for the run and passed only through the child's environment: never on the command
+  line, never printed, never written to the results folder. Server stderr goes to
+  `stderr.log` in the results folder; the driver checks after the run that the key string does not
+  occur in it, and fails the run if it does.
+- **Before any client starts, assert the listening address.** `Get-NetTCPConnection -LocalPort
+  8765 -State Listen` must return exactly one listener, on `127.0.0.1`. Anything else (`0.0.0.0`,
+  `::`, a LAN address, or no listener) stops the run before a single request is sent.
 
 **What each client does in a loop:**
 
 | Client | Loop | Checks every iteration |
 |---|---|---|
-| A, jobs | Background jobs started through `powershell` with `background:true` (the `job` tool has no start action), running commands that each spawn a child holding the pipe (P1-X1 fixture, which prints the child's PID); then `job list`, `job output`, and `job cancel` on every third. `maxRunning` respected. | Running count never exceeds the limit. Every job reaches a final state within its deadline + 3 s. Every detached fixture child's PID and creation time are recorded for teardown. |
-| B, foreground shell | `powershell` calls alternating quick commands with child-holding ones | **Execution** is bounded from gate acquisition, not from submission: each call's run time (gate acquired → returned, from the server's per-call stderr timing; P1 step 1 adds that debug line if it is missing) is within its timeout + 3 s. **Queue** time is recorded separately and only checked against the sum of the timeouts of the calls ahead of it. The timeout deliberately starts after the gate (`CLAUDE.md`); this check must not push it back before the gate. |
+| A, jobs | Background jobs started through `powershell` with `background:true` (the `job` tool has no start action), each running **P1's pipe-holding fixture** (P8-C), which prints `FIXTURE-CHILD pid=<n> created=<UTC>` before its parent exits; then `job list`, `job output`, and `job cancel` on every third. `maxRunning` respected. | Running count never exceeds the limit. Every job reaches a final state within its deadline + 3 s. The driver parses the `FIXTURE-CHILD` line from `job output` for every job and records PID plus creation time; a job whose output lacks the line (or says `missing`) is a driver failure, not a silent skip. |
+| B, foreground shell | `powershell` calls alternating quick commands with child-holding ones, with up to three in flight at once | **Timing evidence (P8-D)** comes from P1's per-call records: each result's `callId` is matched to exactly one `WindowsMcp.Timing` record in `stderr.log`. **Execution** (`execMs`, gate acquired → process exited) is within the call's timeout + 3 s, and `drainMs + cleanupMs` within 3 s. **Queue** (`queueMs`) is checked against the sum of `execMs + drainMs + cleanupMs` of the calls ahead of it, plus 1 s, so drain and cleanup count as delay the next caller pays. The timeout deliberately starts after the gate (`CLAUDE.md`); this check must not push it back before the gate. **A call with no matching record, or two records for one `callId`, fails the check**; it is never treated as a pass. |
 | C, files | Two clients' worth of `file_edit` on the **same** scratch file, with external writes from a side loop, plus `file_search` over a tree with an inaccessible folder and a junction | No lost update: the final file content equals the replayed log of accepted edits plus external writes. Every conflict error names a retained file that exists. Searches never throw. |
-| D, watch and web | `watch start`/`poll`/`stop` cycling up to the cap, bursts that overflow, `http_request` against the local fixture's large and stalling endpoints | The cap holds. Overflow is reported. Web calls stay within their byte and time budgets. |
+| D, watch and web | `watch start`/`poll`/`stop` cycling up to the cap, bursts that overflow; `http_request` and `scrape` against `http://127.0.0.1:<port>/` and `http://[::1]/` (P8-B) | The cap holds. Overflow is reported. **Every loopback web call is refused** with the private-address message, under load, every time: the production policy stays intact. |
+
+**Web bodies under load (P8-B).** The production `WebService` refuses loopback destinations, so
+large and stalling bodies cannot be served to the soak's server from a local fixture, and the
+policy is not relaxed for the soak.
+- **Controlled local responses** are exercised in the **integration harness**, where
+  `WebService(allowPrivateIps: true)` talks to `LocalHttpServerFixture`: P3's large, chunked,
+  lying-length and stalling rows, run once more here on the release commit, concurrently with each
+  other (a new integration row, `WebServiceConcurrencyTests.Budgets_hold_under_parallel_large_and_stalled_bodies`,
+  added in this step).
+- **Production soak coverage** of real bodies needs a reachable, non-private fixture that Steve
+  approves for the run (its URL goes in the run header). If none is approved, the results record
+  the gap explicitly: "web body budgets not exercised against the production build under load;
+  covered by the integration harness only".
+- **Crediting a byte or time check** requires evidence that the body reader actually ran: the
+  result carries P3's `bytesRead` (greater than 0) or `downloadTruncated`/`bodyTruncated`. A call
+  that ended in a refusal, a DNS failure or a connect error is never counted toward the byte or
+  timeout checks.
 
 **Sampled every minute and written to a CSV in the results folder:**
 - the server's working set, handle count and thread count;
@@ -120,6 +148,11 @@ The review asked for a longer concurrent run. It targets the shared-state paths 
      equivalent `Win32_Process.CreationDate` match), never by bare PID, per the e2e plan's §3.3
      rule 5. A record whose PID is gone or now belongs to a different process is skipped and
      logged; an unrecorded survivor from the run is a failure.
+  3. **The guard is tested, not assumed (P8-C).** Before the soak starts, the driver runs a
+     self-check: it starts one fixture, records it, then deliberately alters the recorded creation
+     time by one second and runs teardown. Teardown must skip that record and log the mismatch, and
+     the fixture child must still be alive; the driver then cleans it up with the correct record.
+     A driver that kills on a mismatched record stops the run.
 - **Failures:** zero masked errors. Zero invariant violations in the driver's log.
 
 Then **kill the server mid-run** (`Stop-Process`) and verify that no attached job child survives,
@@ -135,8 +168,9 @@ during the block.
    - E-6's done-when bar, SEQUENCE-01;
    - E-7's SCREENSHOT-20 to 24 and OCR-08 to 10 (the done-when bar is OCR-10);
    - E-8's SYSTEM_INFO-03.
-3. P4's acceptance steps 2 to 3: clipboard image survives, `A` restored, mid-paste copy kept, and
-   cancelled drag releases the button.
+3. P4's acceptance steps 2 to 4: clipboard image survives, `A` restored, mid-paste copy kept,
+   cancelled drag releases the button, and the two-client focus race over HTTP (loopback bind, as
+   in step 5) lands every character in Notepad.
 4. A-13's `get_table` on an Explorer details view and the Task Manager grid. This is its
    never-tested GridPattern path.
 5. **`notification`:** NOTIFICATION-03 to 06 (T2). NOTIFICATION-01 follows the e2e plan's ledger

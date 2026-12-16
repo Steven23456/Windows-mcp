@@ -13,8 +13,16 @@ These guarantees hold under concurrent requests:
    past its own deadline.
 2. The shared `powershell` gate and the job slots are always returned.
 3. Never more than `maxRunning` jobs exist, counting jobs that are starting.
-4. A job is never started after shutdown begins, and no process the server started outlives a
-   timeout, a cancel, or the server's own exit unless it was deliberately detached.
+4. A job is never launched after shutdown begins. A start that loses to shutdown launches
+   nothing; a start that wins is accounted for and terminated by shutdown.
+5. Every process **in a call's job object** is killed on timeout, cancel, or the server's own exit,
+   unless the call deliberately detached it. The ownership boundary is stated in step 2: a
+   descendant started before assignment, or the processes of a call whose assignment failed, are
+   not in the job and get only the tree-kill fallback.
+
+Revisions from [Astra's plan review](../reviews/2026-12-16-astra-plan-review.md): **P1-A** (step 3
+launch gate, step 4), **P1-B** (step 2 ownership boundary and assignment failure), **P8-C** (P1-X1
+fixture identity), **P8-D** (step 1 per-call timing).
 
 ## Files
 
@@ -55,11 +63,26 @@ Each experiment is a ~30-line console program. Record each result in this file u
 
 | ID | Question | Smallest experiment | Changes |
 |---|---|---|---|
-| **P1-X1** | Can a test reliably make a child hold the pipe after the parent exits? | Run `powershell -Command "cmd /c start /b ping -n 20 127.0.0.1; 'done'"` with redirected streams. Measure the time from `WaitForExitAsync` to stdout end-of-stream. Repeat 20 times. Expect about 19 s. | Turns WMCP-03's "cannot be provoked from a test" into a fixture (step 1). |
+| **P1-X1** | Can a test reliably make a child hold the pipe after the parent exits, **and name that child before the parent exits**? | The fixture script (below) with redirected streams. Measure the time from `WaitForExitAsync` to stdout end-of-stream, and check that the printed PID and creation time match `Get-CimInstance Win32_Process` for the live child. Repeat 20 times. Expect about 19 s and a match every time. | Turns WMCP-03's "cannot be provoked from a test" into a fixture (step 1) that P8's soak can also clean up safely. |
 | **P1-X2** | Does `Process.Kill(entireProcessTree:true)` on an exited parent reach that orphaned `ping`? | Same setup, call `Kill(true)` after the parent exits, check whether `ping` is alive. | If not (expected), only a job object owns orphans. That confirms step 2. |
 | **P1-X3** | Does cancelling or abandoning a pending `StreamReader.ReadAsync` on `Process.StandardOutput` release it, and does disposing the `Process` while a read is pending unblock it or hang? | Hold the pipe as in X1. (a) `ReadAsync(buffer, ct)` with ct cancelled at 1 s; (b) `WaitAsync(1 s)` and then `Dispose()`; measure. | Decides how step 1's drain stops a reader: cancellation, closing our handle, or abandoning the task. |
 | **P1-X4** | Does the MCP SDK run two `tools/call` requests over **stdio** concurrently? | Send two `wait` calls (`{"seconds":2}`; the existing tool honours cancellation, so no new code is needed) back to back through `scripts/e2e/raw.mjs` (it writes lines without waiting and timestamps every reply; `mcp-stdio.mjs` awaits each response before sending the next, so it cannot show overlap), then compare timestamps. | Says whether WMCP-01 is reachable over stdio or only over HTTP. Does not change the fix. |
 | **P1-X5** | With the server process in no job, does a child assigned to a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` die when the server is killed (`taskkill /F`)? Does a grandchild started with ShellExecute escape it unless `BREAKAWAY_OK` is set? If the flag is cleared with `SetInformationJobObject` and the handle then closed, does the child survive, and does it survive a later server kill? | Three runs, check with `Get-CimInstance Win32_Process`. | Confirms step 2's detach sequence (clear the flag, then close). |
+
+**The pipe-holding fixture (P1-X1, P8-C).** One script, committed with step 1 as a test asset and
+reused by P8's soak. It must keep the pipe behaviour and identify the child **before the parent
+exits**:
+
+1. Generate a marker GUID.
+2. Start the child with `cmd /c start /b powershell -NoProfile -Command "Start-Sleep 20 # wmcp-fixture-<guid>"`.
+   `start /b` makes the child inherit the redirected handles, so it holds the pipe.
+3. Poll `Get-CimInstance Win32_Process` for a `CommandLine` containing the marker (up to 5 s).
+4. Print one line, `FIXTURE-CHILD pid=<ProcessId> created=<CreationDate as UTC ISO-8601>`, then
+   `done`, and exit.
+
+If the child is not found within 5 s the fixture prints `FIXTURE-CHILD missing` and exits non-zero,
+so a run never proceeds with an identity it does not have. The marker matches on the command line,
+never on a process name, so an unrelated `powershell.exe` can never be picked up.
 
 ## Step 1 · One bounded output pump (WMCP-03, both services)
 
@@ -96,6 +119,7 @@ Each experiment is a ~30-line console program. Record each result in this file u
 - `JobInfo` and `JobOutput` gain `OutputIncomplete`.
 - Step 2 adds `ChildrenLeftRunning` (int) to the same three records, set when the job object still
   has live processes after the script exits.
+- `PSResult` also gains `CallId` (string), always present; see "Per-call timing evidence" below.
 - JSON adds `"outputIncomplete": true` only when true (omit-nulls/default style as elsewhere).
 - The `powershell` and `job` `[Description]`s say what it means: "a process the command started
   still held the output open; it was left running (see `process list`)".
@@ -109,6 +133,31 @@ Each experiment is a ~30-line console program. Record each result in this file u
 | A second `RunAsync` queued behind it starts within the same bound (the gate is released) | Integration | same class, `..._does_not_hold_the_gate` |
 | A background job whose child holds the pipe reaches `completed` with `OutputIncomplete=true` within grace + 1 s of the parent exiting, and its slot is reusable | Integration | `JobServiceTests.Job_whose_child_holds_the_pipe_completes_and_frees_its_slot` |
 | No regression: the timeout path still kills, harvests and reports `timedOut` | Integration | existing `RunAsync_backstop_timeout_tears_down_a_runaway_script` |
+
+**Per-call timing evidence (P8-D).** P8's soak judges queue delay and execution bounds from the
+server's own measurements, so this step makes them a requirement, not a debug afterthought.
+
+- Every `powershell` call gets a server-generated **call ID** (`ps-<counter>`, unique per process).
+  Background jobs use their existing job ID.
+- Timestamps come from one monotonic clock (`Stopwatch.GetTimestamp`), never wall time:
+  submitted, gate acquired, process started, process exited, drain finished, cleanup finished
+  (job object terminated or detached, temp script deleted), gate released.
+- One stderr record per call at the end, at `Information` under the logger category
+  `WindowsMcp.Timing`:
+  `callId, queueMs, execMs, drainMs, cleanupMs, outcome` (`completed` / `timedOut` / `cancelled` /
+  `failed`), plus `outputIncomplete` and `childrenLeftRunning`. **Never** the command text, the
+  script path, arguments, environment or output.
+- The call ID is also returned to the caller as `callId` in the `powershell` result and is already
+  present as the job ID for jobs, so a client can match an overlapping call to its own record.
+- `queueMs` covers submission to gate acquisition, which includes the previous call's drain and
+  cleanup, because the gate is released only after both.
+
+| Test row | Level | Name (indicative) |
+|---|---|---|
+| Two overlapping calls (the second queued behind the first) each produce exactly one timing record, matched to the right result by `callId`; the second's `queueMs` is at least the first's `execMs + drainMs + cleanupMs` minus 50 ms | Integration | `PowerShellServiceTests.Overlapping_calls_have_their_own_timing_records` |
+| A command containing a recognisable secret-like string (`wmcp-secret-<guid>`) never appears in any log record, timing or otherwise | Integration (captured logger) | `PowerShellServiceTests.Timing_records_never_contain_the_command` |
+| A timed-out call's record says `timedOut`, and its `drainMs` and `cleanupMs` are present | Integration | `PowerShellServiceTests.Timed_out_call_records_drain_and_cleanup` |
+| A background job's record is keyed by its job ID | Integration | `JobServiceTests.Job_timing_record_uses_the_job_id` |
 
 **Step test:** `FullyQualifiedName~OutputPump|FullyQualifiedName~PowerShellService|FullyQualifiedName~JobService`
 
@@ -135,8 +184,23 @@ beyond that.
    - **Gap:** a grandchild started in the few milliseconds before assignment escapes.
      `powershell.exe` takes hundreds of milliseconds before it runs user code, so this is
      documented, not closed.
-   - **Closing it would need `CreateProcess` with `CREATE_SUSPENDED`,** which `Process` cannot do.
-     It is out of scope.
+   - **Closing it would need our own `CreateProcess`** with `PROC_THREAD_ATTRIBUTE_JOB_LIST` (or
+     `CREATE_SUSPENDED` then assign then resume), which `Process` cannot do. It means replacing
+     `Process` for both services, so it is recorded as future work, not done here.
+   - **Assignment failure (P1-B).** If `AssignProcessToJobObject` fails:
+     - **The process has already exited** (checked with `HasExited` when assignment fails, since
+       the error code for a terminated process is not something to rely on): treat the job as empty
+       and continue normally.
+     - **Any other failure:** log once per call to stderr with the Win32 error (no command text),
+       dispose the empty job, and run that call in **tree-kill mode**: timeout, cancel and backstop
+       use `Kill(entireProcessTree:true)` as today. The call still runs and is never failed for
+       it, and its result says `"processOwnership": "treeKill"` (additive, omitted when the job
+       owns the process) so an operator can see the weaker guarantee.
+   - **The ownership boundary, stated once.** The server owns, and kills on timeout, cancel or its
+     own exit, **every process in the call's job object**. It does not own (a) a descendant
+     started before assignment, or (b) any process of a call in tree-kill mode, whose orphans
+     survive a server exit exactly as they do today. Goal 5, step 4 and the `[Description]`s use
+     this wording; none promises more.
 3. **Timeout, cancel and backstop** call `TerminateJobObject`. That replaces `Kill(entireProcessTree)`
    and also reaches the orphans.
 4. **`KILL_ON_JOB_CLOSE` is set on every per-call job** from creation. The server holds the only
@@ -166,6 +230,9 @@ nesting before Windows 8; Windows 10+ nests), log once to stderr and fall back t
 | `ProcessJob` assigns a process. `TerminateJob` kills it and a grandchild whose parent has exited (the P1-X1 setup). | Integration | `ProcessJobTests.Terminate_kills_an_orphaned_grandchild` |
 | `ActiveProcesses` reports live members and reaches 0 after `Terminate` | Integration | `ProcessJobTests.Active_count_tracks_members` |
 | Creation failure falls back without throwing (seam: a factory that throws) | Unit | `PowerShellServiceTests.Job_object_failure_falls_back_to_tree_kill` |
+| **Assignment failure** (seam: an assigner that fails with a non-exit error): the call still runs, a timeout still kills its tree through `Kill(entireProcessTree)`, the result carries `processOwnership:"treeKill"`, and one stderr line names the error without the command | Unit (seam) + real process | `PowerShellServiceTests.Assignment_failure_runs_in_tree_kill_mode_and_says_so` |
+| The same for a background job | Unit (seam) + real process | `JobServiceTests.Assignment_failure_runs_in_tree_kill_mode_and_says_so` |
+| Assignment to a process that has already exited is not a failure: no tree-kill mode, no stderr line | Unit (seam) | `PowerShellServiceTests.Assignment_after_exit_is_not_a_failure` |
 | A timed-out `powershell` call leaves no member process alive (checked through the job's count, not by name) | Integration | `PowerShellServiceTests.Timeout_leaves_no_member_alive` |
 | `job cancel` and the backstop leave no member alive | Integration | `JobServiceTests.Cancel_terminates_every_member` |
 
@@ -178,15 +245,31 @@ nesting before Windows 8; Windows 10+ nests), log once to stderr and fall back t
 - Under `_lock`, check `_disposed`, then compute `running + _starting`. If that is at least
   `_maxRunning`, throw the existing "Job limit reached" `InvalidOperationException`. The count in
   its message now includes starting jobs.
-- Otherwise increment `_starting` and assign the ID.
-- Preparation and `Process.Start` run outside the lock, as today.
-- Registration is under the lock: decrement `_starting`, add the job.
-- A `try/finally` with a `registered` flag decrements `_starting` exactly once when preparation,
-  start, or registration throws or is cancelled. On those paths it also deletes the temp script and
-  terminates the `ProcessJob`.
+- Otherwise increment `_starting` and assign the ID. The start is now **reserved**.
+- Preparation (temp script, `ProcessStartInfo`) runs outside the lock, as today.
+- **Launch gate (P1-A).** Immediately before `Process.Start`, take `_lock` again:
+  - if `_disposed` is set, the start **loses**: release the reservation, delete the temp script,
+    and throw `InvalidOperationException("The server is shutting down; the job was not started.")`.
+    Nothing was launched, so the message is true;
+  - otherwise the start **wins**: increment `_launching`. From here shutdown must account for it.
+  The final launch decision and the transition to shutdown are both made under `_lock`, so they
+  are mutually exclusive. `Process.Start` itself runs **outside** the lock, so a slow start never
+  blocks `List`, `GetOutput` or `Dispose`.
+- Registration is under the lock: decrement `_starting` and `_launching`, add the job, and signal
+  the launch-drained `TaskCompletionSource` if `_launching` reached 0.
+- A `try/finally` with a `registered` flag releases the reservation (and `_launching`, if taken)
+  exactly once when preparation, start, or registration throws or is cancelled. On those paths it
+  also deletes the temp script and terminates the `ProcessJob`.
+- `PowerShellService` applies the same gate: its `_disposed` check and the decision to call
+  `Process.Start` happen under one lock, and `Dispose` waits only for calls past that point.
 
-**Test seam:** `internal Func<string, Task>? AfterReserve`, awaited right after the reservation. It
-lets a test hold the first start inside the window.
+**Test seams:**
+- `internal Func<string, Task>? AfterReserve`, awaited right after the reservation (before the
+  launch gate). It lets a test hold a start inside the window.
+- `internal Func<string, Task>? AfterLaunch`, awaited after `Process.Start` and before
+  registration. It lets a test hold a start that has already won.
+- `internal Func<ProcessStartInfo, Process>? Launcher` (defaults to `Process.Start`), so a test can
+  count launches.
 
 | Test row | Level | Name |
 |---|---|---|
@@ -200,42 +283,60 @@ lets a test hold the first start inside the window.
 
 ## Step 4 · One lifecycle for shutdown (WMCP-10)
 
-**Change.**
-- `Dispose` takes `_lock` and sets `_disposed`, so no new reservation can follow.
-- It snapshots the registered jobs and then **waits** (bounded at 5 s) for `_starting` to reach 0.
-  It uses a `TaskCompletionSource` signalled when `_starting` drops.
-- Registration re-checks `_disposed` under the lock. If disposal has begun, that start terminates
+**Change (revised for P1-A).**
+- `Dispose` takes `_lock`, sets `_disposed` and reads `_launching`, then **releases the lock**.
+  From this point no reservation is admitted and no reserved start can pass the launch gate.
+- Outside the lock it **waits** (bounded at 5 s) for `_launching` to reach 0, on the
+  launch-drained `TaskCompletionSource`. It never waits while holding `_lock`, because the starts
+  it waits for need `_lock` to register.
+- Starts that were only **reserved** need no waiting: each one reaches the launch gate, sees
+  `_disposed`, and throws "not started" without launching.
+- After the wait, `Dispose` takes `_lock` once more, snapshots the registered jobs (which now
+  include every start that won the gate), releases it, then terminates every snapshotted job's
+  `ProcessJob` and disposes the backstops.
+- **A winner still launching after the 5 s bound:** its registration sees `_disposed`, terminates
   its own `ProcessJob`, deletes its temp script and throws
-  `InvalidOperationException("The server is shutting down; the job was not started.")`, which is
-  caller-facing.
-- `Dispose` then terminates every snapshotted job's `ProcessJob` and disposes the backstops.
+  `InvalidOperationException("The server is shutting down; the job was started and then terminated.")`.
+  The message says it ran, because it did.
 - **Server lifetime:** no separate process-wide job is needed. Each active call's `ProcessJob`
   (step 2) has `KILL_ON_JOB_CLOSE` set until the call ends, so a server death kills every
-  still-attached tree. A call that detached has already cleared the flag. The rule: **a process
-  the server reported as left running is not killed by the server's exit; everything else is.**
+  still-attached tree. A call that detached has already cleared the flag. The rule, within the
+  ownership boundary of step 2: **a process the server reported as left running
+  (`childrenLeftRunning`) is not killed by the server's exit; every other process in a call's job
+  is.** A call in tree-kill mode (`processOwnership:"treeKill"`) has no job, so a hard server kill
+  does not reach its processes.
 - `_disposed` becomes `volatile` for the early, unlocked check at entry.
 
 | Test row | Level | Name |
 |---|---|---|
-| A start is held at `AfterReserve`, `Dispose` is called, then the start is released: it throws the shutting-down message, and no process from it is alive (job count 0) and no temp script remains | Unit (seam) + real process | `JobServiceTests.Dispose_during_a_start_leaves_nothing_unowned` |
+| **Shutdown wins (P1-A).** A start is held at `AfterReserve`; `Dispose` begins on another thread; the test waits until admission is closed (a second `StartAsync` is refused); then the start is released. It throws "not started", the `Launcher` was called **zero** times, the fixture command's side effect (it would create a marker file) is absent, `_starting` is back to 0 (a fresh service-state probe shows no reservation), and no temp script remains | Unit (seams) | `JobServiceTests.Start_that_loses_to_shutdown_launches_nothing` |
+| **Launch wins (P1-A, opposite order).** A start is held at `AfterLaunch` (its process is running); `Dispose` begins: it waits, the start is released and registers, and `Dispose` terminates it. The caller gets a normal `JobInfo` (the job ran), the job's final state is cancelled/terminated, and no member process is alive afterwards | Unit (seams) + real process | `JobServiceTests.Start_that_wins_the_launch_is_terminated_by_shutdown` |
+| **No lock held while waiting.** With a start held at `AfterLaunch` and `Dispose` waiting, `List()` on another thread returns within 1 s | Unit (seams) | `JobServiceTests.Dispose_waits_without_holding_the_lock` |
+| A winner held at `AfterLaunch` past the 5 s bound: on release its registration terminates its own job and throws "started and then terminated"; no member process is alive and no temp script remains | Unit (seams, short bound via an internal constant) + real process | `JobServiceTests.Late_winner_after_the_shutdown_bound_terminates_itself` |
+| `PowerShellService`: a call that loses the launch gate to `Dispose` launches nothing and says so | Unit (seams) | `PowerShellServiceTests.Call_that_loses_to_shutdown_launches_nothing` |
 | `Dispose` with registered running jobs terminates all of them within 5 s | Integration | `JobServiceTests.Dispose_terminates_running_jobs` |
 | `StartAsync` after `Dispose` throws without reserving | Unit | `JobServiceTests.Start_after_dispose_is_refused` |
 | A `powershell` call in flight during host shutdown ends and releases the gate (`Dispose` of `PowerShellService` waits up to 5 s for it) | Integration | `PowerShellServiceTests.Dispose_waits_for_an_in_flight_call` |
 | The server killed hard (`Process.Kill` of a child `WindowsMcp.exe` started by the test over stdio) **while** a background job's tree is still attached leaves no process from that tree alive | Live-style integration, Category=Integration, about 10 s | `HostLifetimeTests.Killed_server_takes_its_attached_children_with_it` |
-| The server killed hard **after** a call returned with `outputIncomplete:true` leaves that detached child alive (the test kills it by PID in teardown) | Live-style integration, Category=Integration | `HostLifetimeTests.Killed_server_leaves_a_detached_child_running` |
+| The server killed hard **after** a call returned with `childrenLeftRunning:1` leaves that detached child alive (the test kills it in teardown by PID plus creation time). The trigger is `childrenLeftRunning`, never `outputIncomplete`: the fixture redirects the child's output to `NUL`, so `outputIncomplete` is `false` | Live-style integration, Category=Integration | `HostLifetimeTests.Killed_server_leaves_a_detached_child_running` |
+| **Independence of the two signals.** The P1-X1 fixture (child holds the pipe *and* stays alive) returns `outputIncomplete:true, childrenLeftRunning:1`; a child that closes the pipe and stays alive returns `false, 1`; a script whose only child exited returns `false, 0` (field omitted) | Integration (real process) | `PowerShellServiceTests.Output_and_children_signals_are_independent` |
 | Clearing the flag on detach and then disposing the job does not kill the leftover process | Integration (real job object) | `ProcessJobTests.Detach_clears_kill_on_close_before_closing` |
-| **Complete output, live descendant:** the script starts a child with its stdout/stderr redirected to `NUL` (so the pipes close normally) that runs 30 s, then exits. The call returns with `outputIncomplete:false` and `childrenLeftRunning:1`, and that child is still alive afterwards (killed by PID in teardown) | Integration (real process) | `PowerShellServiceTests.Live_descendant_with_complete_output_is_left_running` |
+| **Complete output, live descendant:** the script starts a child with its stdout/stderr redirected to `NUL` (so the pipes close normally) that runs 30 s, then exits. The call returns with `outputIncomplete:false` and `childrenLeftRunning:1`, and that child is still alive afterwards (killed in teardown by PID plus creation time) | Integration (real process) | `PowerShellServiceTests.Live_descendant_with_complete_output_is_left_running` |
 
 **Step test:** `FullyQualifiedName~JobService|FullyQualifiedName~PowerShellService|FullyQualifiedName~HostLifetime`
 
 ## Compatibility
 
-- **JSON:** additive only (`outputIncomplete`, `childrenLeftRunning`).
+- **JSON:** additive only (`outputIncomplete`, `childrenLeftRunning`, `callId`, `processOwnership`).
+- **Logs:** one `WindowsMcp.Timing` record per `powershell` call and job on stderr, with no
+  command text.
 - **Behaviour changes, each a CHANGELOG *Changed* entry:**
   - A normal exit no longer waits for children that hold the pipe. It returns after 2 s with
     `outputIncomplete`.
   - The job limit counts starting jobs.
   - On server exit, attached children are killed. Before, they were orphaned.
+  - A job start that loses to shutdown is refused with "not started"; one that already launched
+    is terminated and reported as "started and then terminated".
 - No new tool parameters and no new CLI flags.
 
 ## Acceptance criteria
@@ -247,14 +348,17 @@ lets a test hold the first start inside the window.
 3. **Live:** a background job (`powershell` with `background:true`) whose child holds the pipe
    reaches `completed`, and `job list` shows the slot freed.
 4. **Live:** killing the server mid-`job` (`Stop-Process` on `WindowsMcp.exe`) leaves no process
-   from that job (checked with `Get-CimInstance Win32_Process`, by the PIDs recorded before the
-   kill).
+   from that job (checked with `Get-CimInstance Win32_Process`, by the PIDs and creation times
+   recorded before the kill).
+5. **Live:** two overlapping `powershell` calls over HTTP each return a `callId` that matches
+   exactly one `WindowsMcp.Timing` record on the server's stderr, and neither record contains the
+   command.
 
 ## Plan verification (once, at the end)
 
 1. **plan** filter: `FullyQualifiedName~OutputPump|FullyQualifiedName~ProcessJob|FullyQualifiedName~PowerShellService|FullyQualifiedName~JobService|FullyQualifiedName~HostLifetime|FullyQualifiedName~ShellTools`
 2. **headless** suite, once.
-3. **live** checks: acceptance criteria 2 to 4, through `scripts/e2e/mcp-stdio.mjs` against a fresh
+3. **live** checks: acceptance criteria 2 to 5, through `scripts/e2e/mcp-stdio.mjs` against a fresh
    `bundle/WindowsMcp.exe`. Record them as new rows in `docs/testing/e2e-test-plan.md`
    (POWERSHELL and JOB sections).
 4. `review-agent`, then `docs-agent`. Then the PR, version 0.8.0 if P2's shape change ships in the
