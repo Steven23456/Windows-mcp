@@ -223,7 +223,9 @@ public sealed class StartupReportService : IStartupReportService
     {
         var services = await _services.ListAsync(ct);
         var list = new List<StartupServiceEntry>();
-        foreach (var s in services.Where(s => s.StartType is "Automatic" or "Boot" or "System"))
+        // "Unknown" = neither the SCM nor the registry would say (ServiceControlService): a security report
+        // keeps a service it cannot classify rather than silently dropping it.
+        foreach (var s in services.Where(s => s.StartType is "Automatic" or "Boot" or "System" or "Unknown"))
         {
             string? bin = null;
             try

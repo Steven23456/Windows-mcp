@@ -1534,6 +1534,20 @@
 
 ### Fixed
 
+- **`service list` no longer fails outright when one service's start type cannot be read, and
+  `startup_report` no longer loses its services section with it.** The SCM start-type query needs
+  `SERVICE_QUERY_CONFIG`, which some services' DACLs deny (McmSvc) and which fails for a service
+  deleted mid-enumeration; one such service made the whole list throw. `ServiceControlService` now
+  falls back per service: the SCM, then the registry's
+  `HKLM\SYSTEM\CurrentControlSet\Services\<name>\Start` (0-4 → `Boot`/`System`/`Automatic`/
+  `Manual`/`Disabled`), then `StartType:"Unknown"`. `service status` uses the same fallback; a
+  nonexistent name still fails. The enumerated `ServiceController` handles are now disposed.
+  `startup_report` keeps a service whose start type is `Unknown` in its services section (a
+  security report must not drop a service it cannot classify), and the summary flags a service
+  with no readable ImagePath as `[service] <name> -> (ImagePath unreadable)  [UNREADABLE]` instead
+  of `[UNTRUSTED]`. The `service` and `startup_report` descriptions say so
+  (`Services/ServiceControlService.cs`, `Services/StartupReportService.cs`,
+  `Startup/StartupReportRenderer.cs`).
 - **A redirect can no longer carry `scrape` or `http_request` to a private address** (the SSRF
   guard was one hop deep; recorded by C-5's review as pre-existing). The private-address check ran
   on the URL as given and `HttpClient` then followed redirects on its own, so a public page

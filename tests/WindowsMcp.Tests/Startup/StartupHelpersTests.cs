@@ -142,4 +142,77 @@ public class StartupReportRendererTests
         text.Should().Contain("== Flagged: untrusted or missing target (0) ==");
         text.Should().NotContain("ComHandlerTask");
     }
+
+    // ---- services with no readable ImagePath (review F1) -----------------------------------
+    // A null/empty BinaryPath means nothing was read, so no signature was checked: the summary
+    // must say UNREADABLE, never claim UNTRUSTED. Reachable for every "Unknown" start-type service
+    // (its Services key is often locked too) and for an autostart service with no ImagePath.
+
+    private static StartupReportDto WithServices(params StartupServiceEntry[] services) =>
+        ReportFixtures.Empty() with { Services = services };
+
+    private static string[] Lines(string text) =>
+        text.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
+
+    [Theory]
+    [InlineData("Unknown", null, false)]
+    [InlineData("Unknown", "", false)]
+    [InlineData("Automatic", null, false)]
+    [InlineData("Automatic", "", false)]
+    [InlineData("Boot", null, false)]
+    [InlineData("Unknown", null, true)]
+    public void RenderSummary_service_without_a_binary_path_is_flagged_unreadable_not_untrusted(
+        string startType, string? binaryPath, bool trusted)
+    {
+        var dto = WithServices(new StartupServiceEntry("Locked", "Locked Service", "Running", startType, binaryPath, trusted, null));
+
+        var lines = Lines(StartupReportRenderer.RenderSummary(dto));
+
+        lines.Should().Contain("== Flagged: untrusted or missing target (1) ==");
+        lines.Should().Contain("  [service] Locked -> (ImagePath unreadable)  [UNREADABLE]");
+        lines.Where(l => l.Contains("Locked")).Should().NotContain(l => l.Contains("UNTRUSTED"));
+    }
+
+    [Fact]
+    public void RenderSummary_service_with_a_binary_path_keeps_untrusted_flag_and_omits_trusted()
+    {
+        var dto = WithServices(
+            new StartupServiceEntry("Sketchy", "Sketchy Service", "Running", "Automatic", @"C:\wmcp\bad.exe", false, null),
+            new StartupServiceEntry("Good", "Good Service", "Running", "Automatic", @"C:\wmcp\good.exe", true, "CN=MS"),
+            new StartupServiceEntry("UnknownSigned", "Unknown Signed", "Running", "Unknown", @"C:\wmcp\ok.exe", true, "CN=MS"),
+            new StartupServiceEntry("UnknownUnsigned", "Unknown Unsigned", "Running", "Unknown", @"C:\wmcp\meh.exe", false, null));
+
+        var lines = Lines(StartupReportRenderer.RenderSummary(dto));
+
+        lines.Should().Contain("== Flagged: untrusted or missing target (2) ==");
+        lines.Should().Contain(@"  [service] Sketchy -> C:\wmcp\bad.exe  [UNTRUSTED]");
+        lines.Should().Contain(@"  [service] UnknownUnsigned -> C:\wmcp\meh.exe  [UNTRUSTED]");
+        lines.Should().NotContain(l => l.Contains("[service] Good ") || l.Contains("[service] UnknownSigned "));
+        lines.Should().NotContain(l => l.Contains("UNREADABLE"));
+    }
+
+    [Fact]
+    public void RenderSummary_mixes_unreadable_and_untrusted_services_each_with_its_own_flag()
+    {
+        var dto = WithServices(
+            new StartupServiceEntry("Locked", "Locked Service", "Running", "Unknown", null, false, null),
+            new StartupServiceEntry("Sketchy", "Sketchy Service", "Running", "Automatic", @"C:\wmcp\bad.exe", false, null));
+
+        var lines = Lines(StartupReportRenderer.RenderSummary(dto));
+
+        lines.Should().Contain("== Flagged: untrusted or missing target (2) ==");
+        lines.Should().Contain("  [service] Locked -> (ImagePath unreadable)  [UNREADABLE]");
+        lines.Should().Contain(@"  [service] Sketchy -> C:\wmcp\bad.exe  [UNTRUSTED]");
+    }
+
+    [Fact]
+    public void Render_full_report_service_without_a_binary_path_still_prints_path_na()
+    {
+        // The per-section line is out of scope for F1 and must not change.
+        var dto = WithServices(new StartupServiceEntry("Locked", "Locked Service", "Running", "Unknown", null, false, null));
+
+        var lines = Lines(StartupReportRenderer.Render(dto));
+
+        lines.Should().Contain("  Locked (Locked Service) [Running/Unknown] -> (path n/a)  trusted=N");
+    }
 }

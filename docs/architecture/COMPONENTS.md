@@ -271,7 +271,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 | `Process` | actions `list\|orphans\|kill`. `list` is plain by default and carries `CpuPercent` (C-3: two `TotalProcessorTime` readings 250 ms apart, normalised across all cores), ordered and capped by `sort_by` (`memory` default\|`cpu`\|`name`\|`pid`) and `limit` (0 = all) — both **refused**, not ignored, with the shapes below; `includeLineage:true` adds recycle-aware parent lineage + signals (age, runtime kind, system-adjacency, root PID); `groupByRoot:true` collapses processes under their nearest-live root ancestor. `orphans` lists lineage rows whose parent is gone (recycle-aware). `kill` by PID or name (`confirm:true` required); `tree:true` kills descendants leaves-first; `startTime` guards against PID reuse; `graceful:true` posts `WM_CLOSE` to the pid's visible windows and waits `grace_ms` (default 3000, range 0–60000) before forcing, and is refused with `tree`. PID and name kills return `{killed:[{pid, name, graceful, exitedGracefully, forced, waitedMs}]}`; the tree kill keeps its text count. Data path: WMI bulk query → CIM datetime parse → pure lineage classifier. |
 | `ProcessInspect` | Deep per-process detail: parent PID, command line, start time, loaded modules |
 | `StartProcess` | `(string command, string? args_json=null, string? cwd=null, bool use_shell_execute=false)` — `command` alone keeps the old whole-command-line split; with `args_json` (a JSON array of strings, parsed by `ArgvJson`) it is the executable only and the items go to `ArgumentList` verbatim. A `cwd` that does not exist is a `DirectoryNotFoundException` raised before anything is spawned. Returns `{pid, executable, args, cwd}` |
-| `Service` | List/status/start/stop/restart Windows services |
+| `Service` | List/status/start/stop/restart Windows services. `StartType` comes from the SCM, else the registry's `Services\<name>\Start`, else `Unknown`, so one service whose DACL denies `SERVICE_QUERY_CONFIG` no longer fails `list` |
 | `ScheduledTask` | List/get/run/create/delete scheduled tasks |
 | `EventLog` | Query the Windows Event Log |
 
@@ -377,7 +377,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives + per-user SIDs, enabled-state decoded), Startup folders, scheduled tasks, auto-start services, hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone. Catalog-aware code-signing trust on every file-backed entry. `format`: `summary` (default, inline) / `json` / `text` / `both`; `includeProcesses` opt-in |
+| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives + per-user SIDs, enabled-state decoded), Startup folders, scheduled tasks, auto-start services (plus any whose start type is `Unknown`; one with no readable ImagePath is summarised `[UNREADABLE]`, not `[UNTRUSTED]`), hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone. Catalog-aware code-signing trust on every file-backed entry. `format`: `summary` (default, inline) / `json` / `text` / `both`; `includeProcesses` opt-in |
 
 ---
 

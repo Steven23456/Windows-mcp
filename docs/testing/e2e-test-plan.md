@@ -894,7 +894,7 @@ Verbatim messages come from `Tools/ShellTools.cs`, `Services/PowerShellService.c
 
 | ID | Tier | Ch | Call | Expected | Cleanup |
 |---|---|---|---|---|---|
-| SERVICE-01 | T0 | L | `{"action":"list"}`; `{"action":"status","name":"Spooler"}` | An array with `{Name:"Spooler", DisplayName, Status, StartType}`; the single row agrees. | — |
+| SERVICE-01 | T0 | L | `{"action":"list"}`; `{"action":"status","name":"Spooler"}` | An array with `{Name:"Spooler", DisplayName, Status, StartType}`; the single row agrees. The list completes even when a service's DACL denies `SERVICE_QUERY_CONFIG` (e.g. McmSvc): every `StartType` is one of `Boot`/`System`/`Automatic`/`Manual`/`Disabled`/`Unknown`. | — |
 | SERVICE-02 | T0 | L | `{"action":"status","name":"WindowsMcpE2E-NoSuchService"}` | An error naming the service (`was not found`), caller-visible. | — |
 | SERVICE-03 | T0 | L | `{"action":"status"}`; `{"action":"start"}`; `{"action":"frobnicate"}` | `'status' requires name`; `'start' requires name` (**`start` has no confirm gate** — record as S3 by inspection); `Unknown action 'frobnicate'; expected list\|status\|start\|stop\|restart`. | — |
 | SERVICE-04 | T0 | L | `{"action":"stop","name":"Spooler"}` (no confirm); then `status Spooler` | `'confirm: true' is required for stop/restart actions`; status unchanged. | — |

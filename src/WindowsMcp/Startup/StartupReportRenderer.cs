@@ -128,7 +128,15 @@ public static class StartupReportRenderer
         // rather than flagging benign Microsoft handler tasks as missing/untrusted.
         foreach (var e in r.ScheduledTasks)
             if (!string.IsNullOrEmpty(e.ActionPath)) Consider(e.Trusted, e.TargetExists, $"[task] {e.Path} -> {e.ActionPath}");
-        foreach (var e in r.Services) Consider(e.Trusted, true, $"[service] {e.Name} -> {e.BinaryPath}");
+        // A service whose ImagePath could not be read (or has none) had no binary to check: say
+        // so, rather than reporting a failed signature check as UNTRUSTED.
+        foreach (var e in r.Services)
+        {
+            if (string.IsNullOrWhiteSpace(e.BinaryPath))
+                flagged.Add($"[service] {e.Name} -> (ImagePath unreadable)  [UNREADABLE]");
+            else
+                Consider(e.Trusted, true, $"[service] {e.Name} -> {e.BinaryPath}");
+        }
         foreach (var e in r.Lsp) Consider(e.Trusted, true, $"[lsp] #{e.CatalogEntryId} {e.ProtocolName} -> {e.ProviderPath}");
         foreach (var e in r.ShellExtensions) Consider(e.Trusted, true, $"[shellExt] {e.Category} {e.Clsid} -> {e.Dll}");
         foreach (var e in r.ControlPanelApplets) Consider(e.Trusted, e.TargetExists, $"[cpl] {e.Source} {e.Name} -> {e.Path}");
