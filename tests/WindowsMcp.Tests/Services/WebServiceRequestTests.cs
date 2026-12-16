@@ -140,4 +140,110 @@ public class WebServiceRequestTests : IClassFixture<LocalHttpServerFixture>
 
         result.Status.Should().Be(404);
     }
+
+    // ---- R8: a failed fetch is an answer for http_request too ----------------------------------
+
+    /// <summary>
+    /// R8: today <c>HttpRequestException</c> escapes <c>RequestAsync</c> unwrapped, and it is not on
+    /// <c>ToolErrors.IsCallerFacing</c> — the caller reads "An error occurred invoking
+    /// 'http_request'." for a host that simply is not listening. <c>scrape</c> already wraps it.
+    /// </summary>
+    [Fact]
+    public async Task RequestAsync_of_a_host_that_refuses_the_connection_is_a_caller_facing_refusal_naming_the_url()
+    {
+        var url = $"http://127.0.0.1:{UnusedPort()}/anything";
+
+        Func<Task> act = () => Service().RequestAsync(url, "GET", null, null);
+
+        var thrown = await act.Should().ThrowAsync<InvalidOperationException>(
+            "a refused connection is an answer the caller can act on");
+        thrown.WithMessage($"*{url}*", "the message names the URL that could not be fetched");
+        thrown.And.Should().NotBeOfType<HttpRequestException>("HttpRequestException is masked by the SDK");
+    }
+
+    /// <summary>
+    /// R8: the client's own clock is a <c>TimeoutException</c> naming the URL and the budget, as for
+    /// <c>scrape</c> — a bare <c>TaskCanceledException</c> is masked by the SDK.
+    /// </summary>
+    [Fact]
+    public async Task RequestAsync_of_a_host_that_does_not_answer_in_time_is_a_timeout_naming_the_url()
+    {
+        var url = _fixture.UrlFor("/slow");
+        var svc = new WebService(allowPrivateIps: true, httpTimeout: TimeSpan.FromMilliseconds(300));
+
+        Func<Task> act = () => svc.RequestAsync(url, "GET", null, null);
+
+        var thrown = await act.Should().ThrowAsync<TimeoutException>();
+        thrown.WithMessage($"*{url}*");
+        thrown.WithMessage("*did not respond*");
+    }
+
+    /// <summary>
+    /// R8: the other half of the same catch — the CALLER's token stays a cancellation, so the new
+    /// timeout mapping must be conditional on the caller not having cancelled.
+    /// </summary>
+    [Fact]
+    public async Task RequestAsync_cancelled_while_the_request_is_in_flight_is_a_cancellation_not_a_timeout()
+    {
+        var svc = new WebService(allowPrivateIps: true, httpTimeout: TimeSpan.FromSeconds(30));
+        using var cts = new CancellationTokenSource();
+        cts.CancelAfter(TimeSpan.FromMilliseconds(300));
+
+        Func<Task> act = () => svc.RequestAsync(_fixture.UrlFor("/slow"), "GET", null, null, cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>(
+            "the caller cancelled; a TimeoutException would blame a host that was answering fine");
+    }
+
+    /// <summary>
+    /// Redirect SSRF GREEN: the name path of the address check, through the real resolver. Every
+    /// unit test uses IP literals so nothing is resolved; this one makes <c>ValidateUrlAsync</c> ask
+    /// DNS for <c>localhost</c> (answered from the hosts/loopback rules, never the network) with the
+    /// production constructor, so the rewired IdnHost lookup is proven against a real resolution.
+    /// </summary>
+    [Theory]
+    [InlineData("scrape")]
+    [InlineData("request")]
+    public async Task Production_policy_refuses_a_host_name_that_resolves_to_loopback(string tool)
+    {
+        var url = $"http://localhost:{UnusedPort()}/secret";
+        var svc = new WebService();
+
+        Func<Task> act = tool == "scrape"
+            ? () => svc.ScrapeAsync(url)
+            : () => svc.RequestAsync(url, "GET", null, null);
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Contain("private IP");
+    }
+
+    /// <summary>
+    /// Review F6 through the production constructor and the real resolver: an invalid method is the
+    /// caller's mistake and is refused as such (ArgumentException naming it) BEFORE the host name is
+    /// resolved — so a URL whose host is loopback reports the method, not "private IP", and nothing
+    /// is looked up or sent for a request that could never have been made.
+    /// </summary>
+    [Theory]
+    [InlineData("GET POST")]
+    [InlineData("G\tET")]
+    public async Task RequestAsync_refuses_an_invalid_method_before_resolving_the_host(string method)
+    {
+        var url = $"http://localhost:{UnusedPort()}/secret";
+
+        Func<Task> act = () => new WebService().RequestAsync(url, method, null, null);
+
+        var thrown = await act.Should().ThrowAsync<ArgumentException>(
+            "the method is checked first; 'private IP' would send the caller after the wrong argument");
+        thrown.Which.ParamName.Should().Be("method");
+        thrown.Which.Message.Should().NotContain("private IP");
+    }
+
+    /// <summary>A loopback port nothing is listening on: bound to find a free one, then released.</summary>
+    private static int UnusedPort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
 }

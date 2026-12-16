@@ -585,16 +585,18 @@ public class WebToolsTests
     {
         var uia = Uia(Page(text: ["Probe heading"], scroll: null));
         var windows = Windows(
-            Window(title: "Untitled - Notepad", process: "notepad", zOrder: 0, isBrowser: false),
-            Window(title: "A5 Probe Page - Microsoft Edge", process: "msedge", zOrder: 1, isBrowser: true),
-            Window(title: "Another tab - Microsoft Edge", process: "msedge", zOrder: 2, isBrowser: true));
+            Window(title: "Untitled - Notepad", hwnd: 0x100, process: "notepad", zOrder: 0, isBrowser: false),
+            Window(title: "A5 Probe Page - Microsoft Edge", hwnd: 0x200, process: "msedge", zOrder: 1, isBrowser: true),
+            Window(title: "Another tab - Microsoft Edge", hwnd: 0x300, process: "msedge", zOrder: 2, isBrowser: true));
 
         await Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
 
         windows.Verify(s => s.ListAsync(false, false, It.IsAny<CancellationToken>()), Times.Once,
             "a minimised window has no page to read");
+        // Redirect/hwnd fix R9: the pick is handed over by HANDLE, so the walk reads the window that
+        // was picked and not whichever window its title happens to match.
         uia.Verify(s => s.SnapshotAsync(
-            It.Is<SnapshotRequest>(r => r.WindowTitle == "A5 Probe Page - Microsoft Edge" && r.UseDom),
+            It.Is<SnapshotRequest>(r => r.WindowHwnd == 0x200 && string.IsNullOrEmpty(r.WindowTitle) && r.UseDom),
             It.IsAny<CancellationToken>()), Times.Once,
             "the FIRST browser row in z-order is the tab the agent means, not the first window of any kind");
     }
@@ -617,12 +619,13 @@ public class WebToolsTests
     public async Task Scrape_dom_without_a_window_takes_the_frontmost_chromium_window(string process)
     {
         var uia = Uia(Page(text: ["Probe heading"], scroll: null));
-        var windows = Windows(Window(title: "Some tab", process: process, zOrder: 0, isBrowser: true));
+        var windows = Windows(Window(title: "Some tab", hwnd: 0x4242, process: process, zOrder: 0, isBrowser: true));
 
         await Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
 
         uia.Verify(s => s.SnapshotAsync(
-            It.Is<SnapshotRequest>(r => r.WindowTitle == "Some tab"), It.IsAny<CancellationToken>()), Times.Once);
+            It.Is<SnapshotRequest>(r => r.WindowHwnd == 0x4242 && string.IsNullOrEmpty(r.WindowTitle)),
+            It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -636,13 +639,13 @@ public class WebToolsTests
     {
         var uia = Uia(Page(text: ["Probe heading"], scroll: null));
         var windows = Windows(
-            Window(title: "Wikipedia", process: "firefox", zOrder: 0, isBrowser: true),
-            Window(title: "A5 Probe Page - Microsoft Edge", process: "msedge", zOrder: 1, isBrowser: true));
+            Window(title: "Wikipedia", hwnd: 0x100, process: "firefox", zOrder: 0, isBrowser: true),
+            Window(title: "A5 Probe Page - Microsoft Edge", hwnd: 0x200, process: "msedge", zOrder: 1, isBrowser: true));
 
         await Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
 
         uia.Verify(s => s.SnapshotAsync(
-            It.Is<SnapshotRequest>(r => r.WindowTitle == "A5 Probe Page - Microsoft Edge"),
+            It.Is<SnapshotRequest>(r => r.WindowHwnd == 0x200 && string.IsNullOrEmpty(r.WindowTitle)),
             It.IsAny<CancellationToken>()), Times.Once,
             "source:dom reads Chromium pages; the frontmost window it can read is the one to read");
     }
@@ -682,15 +685,178 @@ public class WebToolsTests
     {
         var uia = Uia(Page(text: ["Probe heading"], scroll: null));
         var windows = Windows(
-            Window(title: "Untitled - Notepad", process: "notepad", zOrder: 0, isBrowser: true),
-            Window(title: "A5 Probe Page - Microsoft Edge", process: "msedge", zOrder: 1, isBrowser: true));
+            Window(title: "Untitled - Notepad", hwnd: 0x100, process: "notepad", zOrder: 0, isBrowser: true),
+            Window(title: "A5 Probe Page - Microsoft Edge", hwnd: 0x200, process: "msedge", zOrder: 1, isBrowser: true));
 
         await Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
 
         uia.Verify(s => s.SnapshotAsync(
-            It.Is<SnapshotRequest>(r => r.WindowTitle == "A5 Probe Page - Microsoft Edge"),
+            It.Is<SnapshotRequest>(r => r.WindowHwnd == 0x200 && string.IsNullOrEmpty(r.WindowTitle)),
             It.IsAny<CancellationToken>()), Times.Once,
             "the process name is what says a page can be read out of the window");
+    }
+
+    // ---- hwnd fix: the window that was picked is the window that is walked ----------------------
+
+    private static Mock<IUIAutomationService> UiaCapturing(SnapshotResult answer, List<SnapshotRequest> sent)
+    {
+        var uia = new Mock<IUIAutomationService>();
+        uia.Setup(s => s.SnapshotAsync(It.IsAny<SnapshotRequest>(), It.IsAny<CancellationToken>()))
+           .Callback<SnapshotRequest, CancellationToken>((r, _) => sent.Add(r))
+           .ReturnsAsync(answer);
+        return uia;
+    }
+
+    /// <summary>
+    /// R9 (todo.md "scrape(source:dom) resolves its browser window twice"): with no <c>window</c>,
+    /// the tool picks the frontmost Chromium window and used to hand the walk its TITLE, which the
+    /// snapshot re-resolves (exact, then substring) over an inventory that includes minimised
+    /// windows — so a same-titled or substring-matching other window could be read instead. The
+    /// pick is handed over by handle (E-5's <c>WindowHwnd</c>) and with no title, because the
+    /// snapshot refuses a request that carries both.
+    /// </summary>
+    [Fact]
+    public async Task Scrape_dom_without_a_window_snapshots_the_picked_window_by_handle_and_no_title()
+    {
+        var sent = new List<SnapshotRequest>();
+        var uia = UiaCapturing(Result(pages: [Page(text: ["Probe heading"], scroll: NoScroll)]), sent);
+        var windows = Windows(
+            Window(title: "Inbox - Microsoft Edge", hwnd: 0x2A2B, process: "msedge", zOrder: 0, isBrowser: true),
+            // Same title, behind it: a title lookup cannot tell these two apart, a handle can.
+            Window(title: "Inbox - Microsoft Edge", hwnd: 0x3C3D, process: "chrome", zOrder: 1, isBrowser: true));
+
+        await Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
+
+        var request = sent.Should().ContainSingle().Which;
+        request.WindowHwnd.Should().Be(0x2A2B, "the frontmost Chromium window's handle, not its namesake's");
+        request.WindowTitle.Should().BeNullOrEmpty(
+            "a title would be re-resolved over the whole inventory, and with a handle the snapshot refuses it");
+        request.Scope.Should().Be(SnapshotScope.Window);
+        request.UseDom.Should().BeTrue();
+        request.IncludeTree.Should().BeFalse();
+        request.MaxElements.Should().Be(0, "the server's element budget, as before");
+        request.IncludePopups.Should().BeFalse();
+    }
+
+    /// <summary>R10: a <c>window</c> the caller named is still resolved by title — the caller has no handle.</summary>
+    [Fact]
+    public async Task Scrape_dom_with_a_window_passes_the_title_and_no_handle()
+    {
+        var sent = new List<SnapshotRequest>();
+        var uia = UiaCapturing(Result(pages: [Page(text: ["Probe heading"], scroll: NoScroll)]), sent);
+        var windows = Windows();
+
+        await Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom", window: "Edge");
+
+        var request = sent.Should().ContainSingle().Which;
+        request.WindowTitle.Should().Be("Edge");
+        request.WindowHwnd.Should().Be(0, "title and handle are mutually exclusive");
+        request.Scope.Should().Be(SnapshotScope.Window);
+        request.UseDom.Should().BeTrue();
+        windows.VerifyNoOtherCalls();
+    }
+
+    /// <summary>
+    /// GREEN: the fallback branch of the hand-over. An inventory row with no handle (0 — the
+    /// snapshot's "no handle given") cannot be named by handle, so the walk gets its title rather
+    /// than a request naming no window at all.
+    /// </summary>
+    [Fact]
+    public async Task Scrape_dom_without_a_window_falls_back_to_the_title_when_the_picked_window_has_no_handle()
+    {
+        var sent = new List<SnapshotRequest>();
+        var uia = UiaCapturing(Result(pages: [Page(text: ["Probe heading"], scroll: NoScroll)]), sent);
+        var windows = Windows(Window(title: "Inbox - Microsoft Edge", hwnd: 0, process: "msedge", isBrowser: true));
+
+        await Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
+
+        var request = sent.Should().ContainSingle().Which;
+        request.WindowTitle.Should().Be("Inbox - Microsoft Edge");
+        request.WindowHwnd.Should().Be(0);
+    }
+
+    /// <summary>
+    /// R11: resolving by handle must not cost the refusals their subject — each one that quotes the
+    /// window still names the Chromium window that was picked, which is what the agent sees on screen.
+    /// </summary>
+    [Theory]
+    [InlineData("no-page")]
+    [InlineData("note")]
+    [InlineData("budget")]
+    public async Task Scrape_dom_without_a_window_names_the_picked_windows_title_when_it_refuses(string failure)
+    {
+        var snapshot = failure switch
+        {
+            "no-page" => Result(pages: []),
+            "note" => Result(pages: [NoDocument("no page document found under this window: it may still be loading")]),
+            _ => Result(truncated: true, elementLimit: 500, pages: []),
+        };
+        var uia = UiaCapturing(snapshot, []);
+        var windows = Windows(Window(title: "Inbox - Microsoft Edge", hwnd: 0x2A2B, process: "msedge", isBrowser: true));
+
+        Func<Task> act = () => Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message
+            .Should().Contain("'Inbox - Microsoft Edge'", "the refusal names the window the tool picked");
+    }
+
+    /// <summary>
+    /// Review F8: the picked window is handed over by handle, and a handle that no longer resolves —
+    /// the window closed between the inventory and the walk — comes back from the snapshot as a
+    /// KeyNotFoundException quoting a bare number. The caller never saw that handle; the refusal
+    /// names the window it picked, says it closed, and points back at source:dom to try again.
+    /// </summary>
+    [Fact]
+    public async Task Scrape_dom_without_a_window_when_the_picked_window_closed_names_it_and_says_so()
+    {
+        var uia = new Mock<IUIAutomationService>();
+        uia.Setup(s => s.SnapshotAsync(It.IsAny<SnapshotRequest>(), It.IsAny<CancellationToken>()))
+           .ThrowsAsync(new KeyNotFoundException("No open window with handle 10795 (0x2A2B): it has closed."));
+        var windows = Windows(Window(title: "Inbox - Microsoft Edge", hwnd: 0x2A2B, process: "msedge", isBrowser: true));
+
+        Func<Task> act = () => Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
+
+        var message = (await act.Should().ThrowAsync<InvalidOperationException>(
+            "InvalidOperationException is caller-facing; a stray handle number is not the caller's to act on")).Which.Message;
+        message.Should().Contain("Inbox - Microsoft Edge", "the refusal names the window the tool picked");
+        message.Should().ContainEquivalentOf("closed", "and what happened to it");
+        message.Should().Contain("source:dom", "and how to try again");
+    }
+
+    /// <summary>
+    /// Review F8: on the handle path the element-budget refusal cannot claim "another window matching
+    /// the title was walked first" — nothing was looked up by title, so no other window was walked.
+    /// The budget and the window are still named.
+    /// </summary>
+    [Fact]
+    public async Task Scrape_dom_without_a_window_budget_refusal_does_not_blame_another_window_matching_the_title()
+    {
+        var uia = UiaCapturing(Result(truncated: true, elementLimit: 500, pages: []), []);
+        var windows = Windows(Window(title: "Inbox - Microsoft Edge", hwnd: 0x2A2B, process: "msedge", isBrowser: true));
+
+        Func<Task> act = () => Scrape(Tools(Web(), uia, windows), NoSampling(), source: "dom");
+
+        var message = (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message;
+        message.Should().Contain("Inbox - Microsoft Edge").And.Contain("500");
+        message.Should().NotContainEquivalentOf("matching the title",
+            "the window was named by handle: no title was re-resolved");
+        message.Should().NotContainEquivalentOf("walked first");
+    }
+
+    /// <summary>
+    /// Review F8, the other half: with an explicit window:&lt;title&gt; the snapshot does re-resolve
+    /// the title (exact, then substring), so another window matching it may have been walked first
+    /// and the refusal keeps saying so.
+    /// </summary>
+    [Fact]
+    public async Task Scrape_dom_with_a_window_budget_refusal_still_says_another_window_matching_the_title_may_have_been_walked()
+    {
+        var uia = UiaCutByTheBudget(500);
+
+        Func<Task> act = () => Scrape(Tools(Web(), uia, Windows()), NoSampling(), source: "dom", window: "Edge");
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message
+            .Should().ContainEquivalentOf("matching the title");
     }
 
     [Fact]
@@ -1215,6 +1381,31 @@ public class WebToolsTests
 
         description.Should().ContainEquivalentOf("snapshot", "the ids at stake are the snapshot's");
         description.Should().MatchRegex("(?i)(invalidat|expire|replace)", "and what happens to them is said outright");
+    }
+
+    // ---- Redirect SSRF: http_request's description states the redirect contract ----------------
+
+    /// <summary>
+    /// The description is the only place a caller learns how redirects are handled: that they are
+    /// followed up to the service's own limit, that every hop is address-checked, which 3xx come
+    /// back unfollowed, and which credentials stay behind. Each claim is proven in
+    /// <c>WebServiceRedirectHandlerTests</c>; this pins that the description still makes them and
+    /// that its number is the service's.
+    /// </summary>
+    [Fact]
+    public void HttpRequest_description_states_the_redirect_contract()
+    {
+        var description = typeof(WebTools).GetMethod(nameof(WebTools.HttpRequest))!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), inherit: false)
+            .Cast<System.ComponentModel.DescriptionAttribute>().Single().Description;
+
+        description.Should().ContainEquivalentOf("redirect");
+        description.Should().Contain(
+            $"at most {WindowsMcp.Services.WebService.MaxRedirects.ToString(System.Globalization.CultureInfo.InvariantCulture)}",
+            "the advertised limit is the enforced one");
+        description.Should().ContainEquivalentOf("private address", "every hop is checked, not just the URL given");
+        description.Should().MatchRegex("(?i)https down to\\s+http", "a downgrade comes back unfollowed");
+        description.Should().Contain("Proxy-Authorization").And.Contain("Authorization").And.Contain("Cookie");
     }
 }
 #pragma warning restore MCP9005

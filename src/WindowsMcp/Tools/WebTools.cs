@@ -131,6 +131,10 @@ public sealed class WebTools
     private async Task<ScrapeResult> ScrapeDomAsync(string? window, int maxChars, CancellationToken ct)
     {
         string title;
+        // The window picked from the inventory is named to the snapshot by its handle, not by its
+        // title: a title re-resolves (exact, then substring) over every window, minimised ones
+        // included, and a same-titled or substring-matching one could be read instead.
+        long hwnd = 0;
         if (!string.IsNullOrWhiteSpace(window))
         {
             title = window;
@@ -152,10 +156,23 @@ public sealed class WebTools
                       "of them, or fetch it with source:http and a url.");
             }
             title = chromium.Title;
+            hwnd = chromium.Hwnd;
         }
 
-        var snapshot = await _uia.SnapshotAsync(
-            new SnapshotRequest(SnapshotScope.Window, title, IncludeTree: false, MaxElements: 0, UseDom: true), ct);
+        SnapshotResult snapshot;
+        try
+        {
+            snapshot = await _uia.SnapshotAsync(
+                new SnapshotRequest(SnapshotScope.Window, hwnd != 0 ? null : title, IncludeTree: false, MaxElements: 0,
+                    UseDom: true, WindowHwnd: hwnd), ct);
+        }
+        catch (KeyNotFoundException ex) when (hwnd != 0)
+        {
+            // Review F8: the caller never saw the handle; name the window they would recognise.
+            throw new InvalidOperationException(
+                $"source:dom: the browser window '{title}' closed before its page could be read. Open the page " +
+                "again, name a window with window:<title>, or fetch it with source:http and a url.", ex);
+        }
         // E-8: the snapshot could not be taken (locked, a secure desktop, ...): that is the reason,
         // not "this is not a browser window".
         if (snapshot.Unavailable)
@@ -171,10 +188,13 @@ public sealed class WebTools
                     "to UI Automation, and only once it has loaded: try again in a moment, name another window with " +
                     "window:<title>, or fetch the page with source:http and a url.");
             if (snapshot.Truncated)
-                throw new InvalidOperationException(
-                    $"source:dom: the walk of '{title}' hit the element budget ({snapshot.ElementLimit} elements) before " +
-                    "it reached a page: another window matching the title was walked first. Name the browser window " +
-                    "exactly with window:<title>, raise --max-tree-elements, or fetch the page with source:http and a url.");
+                throw new InvalidOperationException(hwnd != 0
+                    // Review F8: picked by handle, only that window was walked.
+                    ? $"source:dom: the walk of '{title}' hit the element budget ({snapshot.ElementLimit} elements) before " +
+                      "it reached a page. Raise --max-tree-elements, or fetch the page with source:http and a url."
+                    : $"source:dom: the walk of '{title}' hit the element budget ({snapshot.ElementLimit} elements) before " +
+                      "it reached a page: another window matching the title was walked first. Name the browser window " +
+                      "exactly with window:<title>, raise --max-tree-elements, or fetch the page with source:http and a url.");
             throw new InvalidOperationException(
                 $"source:dom: '{title}' is not a browser window. Only Chromium browsers ({ChromiumBrowsers}) expose " +
                 "their page; name one with window:<title>, or fetch the page with source:http and a url.");
@@ -250,7 +270,12 @@ public sealed class WebTools
         return titles.Length == 0 ? "(none)" : string.Join(", ", titles);
     }
 
-    [McpServerTool(Title = "HTTP request", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true), Description("Make an HTTP request to a URL (http/https only; private IPs rejected).")]
+    [McpServerTool(Title = "HTTP request", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true), Description("Make an HTTP request to a URL (http/https only; private IPs rejected). Redirects are followed " +
+        "(at most 10), and every hop is checked: one to a private address is refused. A redirect from https down to " +
+        "http, or to another scheme (an app callback, mailto:), is not followed: that 3xx and its Location header " +
+        "are the answer, with an empty body.Authorization and Proxy-Authorization are not re-sent on a redirect, and Cookie is not sent " +
+        "to another origin; Transfer-Encoding and Expect go only with a body. Any other header you set, an API-key " +
+        "header included, is sent to every hop.")]
     public async Task<string> HttpRequest(
         string url,
         [Description("GET|POST|PUT|DELETE|PATCH")] string method = "GET",

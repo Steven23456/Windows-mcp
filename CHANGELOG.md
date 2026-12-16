@@ -1093,6 +1093,15 @@
 
 ### Changed
 
+- **`scrape` and `http_request` follow at most 10 redirects, and the 100 s timeout is one budget
+  for the whole fetch** (behaviour change, with the redirect SSRF fix under *Fixed*).
+  `HttpClient`'s own limit was 50; the 11th redirect is now refused with an
+  `InvalidOperationException` naming the start URL and the hop that was not followed. A redirect
+  `http_request` returns unfollowed (see *Fixed*) is not counted against the limit, so a chain of
+  ten followed hops can still end in one. With the service following redirects itself,
+  `HttpClient.Timeout` is off and the 100 s budget is a linked cancellation over the first URL's
+  address lookup, every hop and the response body together, so a slow resolver or a chain of slow
+  hops cannot stretch a call past it (`Services/WebService.cs`).
 - **`find_element` returns a page with a total, and `text` is optional** (E-4; closes parity
   D-20 — a contract change). The result was `{Matches}`, silently capped at 20; it is now
   `{Matches, Total, Offset, Truncated}`: `Total` counts every match, `Truncated` is true whenever
@@ -1525,6 +1534,38 @@
 
 ### Fixed
 
+- **A redirect can no longer carry `scrape` or `http_request` to a private address** (the SSRF
+  guard was one hop deep; recorded by C-5's review as pre-existing). The private-address check ran
+  on the URL as given and `HttpClient` then followed redirects on its own, so a public page
+  answering `302 → http://192.168.1.1/` was fetched. `WebService` now builds its client with
+  `AllowAutoRedirect = false` and follows 300/301/302/303/307/308 itself
+  (`SendFollowingRedirectsAsync`), validating each hop's scheme and every resolved address before
+  requesting it; a refusal names the page that redirected. A redirect from https down to http, or
+  to a non-http(s) scheme, is refused by `scrape` and returned unfollowed (the 3xx and its
+  `Location`) by `http_request`; a missing, blank or unparseable `Location` makes the 3xx the
+  answer. Method and body change per `HttpClient`'s rules (301/302 POST and 303 non-GET/HEAD
+  become a bodiless GET); `Authorization` and `Proxy-Authorization` are dropped on every hop, a
+  caller's `Cookie` is not sent to another origin, and `Transfer-Encoding`/`Expect` go only with a
+  body. A redirect's body is never read, only its headers, including one `http_request` returns
+  unfollowed: its `Body` is empty, so a stalled body cannot hide its status and `Location`.
+  `http_request` now returns response headers exactly as the server sent them (a `Location` of
+  `myapp://callback?code=X` was rewritten to `myapp://callback/?code=X`) (`Services/WebService.cs`;
+  the `http_request` `[Description]` states the contract).
+- **`http_request` failures reach the caller** (e2e plan HTTP_REQUEST-04). A refused connection or
+  a name that does not resolve is an `InvalidOperationException` (`<url> could not be fetched: …`)
+  and the budget running out a `TimeoutException`, as `scrape`'s already were; both reached the
+  client as `An error occurred invoking 'http_request'.`. A `method` that is not a valid HTTP token
+  is an `ArgumentException` naming `method`, raised before any DNS lookup, instead of a masked
+  `FormatException`. Every web error message, `scrape`'s nesting-depth refusal included, quotes
+  the URL without its user info (`Services/WebService.cs`).
+- **`scrape(source:"dom")` reads the Chromium window it picked, not a namesake.** With no
+  `window`, the tool chose the frontmost Chromium window from the inventory and then handed the
+  snapshot its *title*, which re-resolved (exact, then substring, minimised windows included), so a
+  same-titled window could be read or spend the element budget first (C-5 review F3). It now
+  snapshots that window by handle (`SnapshotRequest.WindowHwnd`, added by E-5); if the window
+  closed first the refusal names it by title, and the element-budget refusal on that path no
+  longer blames "another window matching the title" (`Tools/WebTools.cs`). A `window:<title>` the
+  caller names is still resolved by title.
 - **SkiaSharp 4.151.1 → 4.159.0** (security update). `dotnet list package --vulnerable` now
   reports no vulnerable packages. The test project references SkiaSharp directly at the same
   version; `WindowsMcp.Abstractions` still has no package references.

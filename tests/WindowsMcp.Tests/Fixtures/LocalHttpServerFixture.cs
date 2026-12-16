@@ -46,6 +46,83 @@ public sealed class LocalHttpServerFixture : IDisposable
                     continue;
                 }
 
+                // Redirect SSRF: a redirect the test spells out — /redirect-to?status=307&location=<url>
+                // answers that status (302 when absent) with that Location verbatim, absolute or
+                // relative, any scheme. So a test can point a hop at a blocked address, a file: URL,
+                // or back at /echo to see which method and body the next hop carried.
+                if (ctx.Request.Url!.AbsolutePath == "/redirect-to")
+                {
+                    ctx.Response.StatusCode = int.TryParse(ctx.Request.QueryString["status"], out var status) ? status : 302;
+                    ctx.Response.RedirectLocation = ctx.Request.QueryString["location"] ?? "/";
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                // Redirect SSRF: /chain/N redirects to /chain/N-1 and /chain/0 is a page, so N is the
+                // number of redirects a fetch has to follow — the test names it relative to
+                // WebService.MaxRedirects instead of the fixture hard-coding a limit.
+                if (ctx.Request.Url!.AbsolutePath.StartsWith("/chain/", StringComparison.Ordinal)
+                    && int.TryParse(ctx.Request.Url!.AbsolutePath["/chain/".Length..], out var hops)
+                    && hops is >= 0 and <= 1000)
+                {
+                    if (hops == 0)
+                    {
+                        var end = System.Text.Encoding.UTF8.GetBytes(
+                            "<html><head><title>Chain end</title></head><body><p>End of the chain.</p></body></html>");
+                        ctx.Response.ContentType = "text/html";
+                        ctx.Response.OutputStream.Write(end, 0, end.Length);
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 302;
+                        ctx.Response.RedirectLocation = $"/chain/{hops - 1}";
+                    }
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                // Redirect SSRF: a redirect to itself, for ever.
+                if (ctx.Request.Url!.AbsolutePath == "/loop")
+                {
+                    ctx.Response.StatusCode = 302;
+                    ctx.Response.RedirectLocation = "/loop";
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                // Review F1: the headers arrive at once, then the body stalls — it promises 100 000
+                // bytes, sends a few, and goes quiet. /stall-body?status=302&location=/one is a
+                // redirect whose body never finishes (a client that buffers it hangs until its
+                // budget runs out); with no query it is a 200 page whose body never finishes. On
+                // its own task, as /slow, so the accept loop keeps serving.
+                if (ctx.Request.Url!.AbsolutePath == "/stall-body")
+                {
+                    var stalled = ctx;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            stalled.Response.StatusCode =
+                                int.TryParse(stalled.Request.QueryString["status"], out var code) ? code : 200;
+                            if (stalled.Request.QueryString["location"] is { } target)
+                                stalled.Response.RedirectLocation = target;
+                            stalled.Response.ContentType = "text/html";
+                            stalled.Response.ContentLength64 = 100_000;
+                            var prefix = System.Text.Encoding.UTF8.GetBytes("<html><head><title>Stalled");
+                            await stalled.Response.OutputStream.WriteAsync(prefix);
+                            await stalled.Response.OutputStream.FlushAsync();
+                            await Task.Delay(15_000);
+                            stalled.Response.Abort();
+                        }
+                        catch
+                        {
+                            // The client gave up on the body (the point of this path) or the fixture
+                            // was disposed while the delay was running.
+                        }
+                    });
+                    continue;
+                }
+
                 // C-5: a path that answers only after a long delay, so a scrape with a short
                 // client timeout can prove a host that does not respond in time is reported as a
                 // TimeoutException. Answered on its own task: the accept loop must keep serving
@@ -103,7 +180,11 @@ public sealed class LocalHttpServerFixture : IDisposable
                     ctx.Response.AddHeader("X-Echo-Method", ctx.Request.HttpMethod);
                     ctx.Response.AddHeader("X-Echo-Auth", ctx.Request.Headers["Authorization"] ?? "(none)");
                     ctx.Response.AddHeader("X-Echo-Custom", ctx.Request.Headers["X-Custom"] ?? "(none)");
+                    ctx.Response.AddHeader("X-Echo-Cookie", ctx.Request.Headers["Cookie"] ?? "(none)");
                     ctx.Response.AddHeader("X-Echo-Content-Type", ctx.Request.ContentType ?? "(none)");
+                    // Review F3: the headers that describe a body, so a hop that dropped it can be checked.
+                    ctx.Response.AddHeader("X-Echo-Transfer-Encoding", ctx.Request.Headers["Transfer-Encoding"] ?? "(none)");
+                    ctx.Response.AddHeader("X-Echo-Expect", ctx.Request.Headers["Expect"] ?? "(none)");
                     ctx.Response.ContentType = "text/plain; charset=utf-8";
                     var echoed = System.Text.Encoding.UTF8.GetBytes(sent);
                     ctx.Response.OutputStream.Write(echoed, 0, echoed.Length);
