@@ -22,8 +22,12 @@ dotnet publish src/WindowsMcp -c Release -o bundle -r win-x64 --self-contained `
     -p:PublishSingleFile=true `
     -p:EnableCompressionInSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=none
+    -p:DebugType=none `
+    -p:RestoreLockedMode=true
 ```
+
+`RestoreLockedMode` makes the publish fail rather than resolve a package version other than
+the one in the committed `packages.lock.json` (every package is pinned; WMCP-11).
 
 `IncludeNativeLibrariesForSelfExtract` is what makes it genuinely one file — without it
 `libSkiaSharp.dll` and `aspnetcorev2_inprocess.dll` are left loose next to the exe. One
@@ -66,6 +70,20 @@ The `.mcp.json` at the repo root is the **plugin** manifest: its
 as a Claude Code plugin **and** a locally built `bundle/WindowsMcp.exe` is present (`bundle/`
 is gitignored, so a fresh clone has none). Opening this repo as a plain project shows that
 server as disconnected. Register the exe explicitly as above instead.
+
+### From a clone
+
+No binaries are published, so a clone has to build the exe before the plugin or a registration can
+start it:
+
+1. Install the .NET 10 SDK.
+2. From the repo root, run `.\scripts\build-release.ps1` (or `.\build.ps1`). It creates
+   `bundle/WindowsMcp.exe`, which takes about 3 minutes on a cold machine.
+3. Then install the repo as a Claude Code plugin, or register `bundle\WindowsMcp.exe` directly as
+   above.
+
+Until step 2 has run, the plugin's `Windows-mcp` entry shows as disconnected. That is expected, not
+a fault.
 
 ## Run over HTTP/HTTPS (remote)
 
