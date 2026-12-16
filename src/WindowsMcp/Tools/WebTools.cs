@@ -273,7 +273,7 @@ public sealed class WebTools
     [McpServerTool(Title = "HTTP request", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true), Description("Make an HTTP request to a URL (http/https only; private IPs rejected). Redirects are followed " +
         "(at most 10), and every hop is checked: one to a private address is refused. A redirect from https down to " +
         "http, or to another scheme (an app callback, mailto:), is not followed: that 3xx and its Location header " +
-        "are the answer. Authorization and Proxy-Authorization are not re-sent on a redirect, and Cookie is not sent " +
+        "are the answer, with an empty body.Authorization and Proxy-Authorization are not re-sent on a redirect, and Cookie is not sent " +
         "to another origin; Transfer-Encoding and Expect go only with a body. Any other header you set, an API-key " +
         "header included, is sent to every hop.")]
     public async Task<string> HttpRequest(

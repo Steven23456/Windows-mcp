@@ -28,6 +28,9 @@ public sealed partial class WebService : IWebService
 
     private readonly ILogger? _log;
 
+    // The host-name lookup the address check uses (Dns.GetHostAddressesAsync in production).
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolve;
+
     /// <summary>HttpClient's own default, kept as the budget for a whole fetch.</summary>
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(100);
 
@@ -79,9 +82,20 @@ public sealed partial class WebService : IWebService
     internal WebService(Func<IPAddress, bool> isBlocked, HttpMessageHandler handler, TimeSpan? httpTimeout = null, ILogger<WebService>? log = null)
         : this((HttpMessageHandler?)handler, isBlocked, httpTimeout, log) { }
 
-    private WebService(HttpMessageHandler? handler, Func<IPAddress, bool>? isBlocked, TimeSpan? httpTimeout, ILogger<WebService>? log)
+    /// <summary>
+    /// Test seam (review R1): as above, with the resolver the address check uses for a host name
+    /// (production is <see cref="Dns.GetHostAddressesAsync(string, CancellationToken)"/>), so a
+    /// resolution that outlasts the fetch budget can be tested without a slow DNS server.
+    /// </summary>
+    internal WebService(Func<IPAddress, bool> isBlocked, HttpMessageHandler handler,
+        Func<string, CancellationToken, Task<IPAddress[]>> resolve, TimeSpan? httpTimeout = null, ILogger<WebService>? log = null)
+        : this((HttpMessageHandler?)handler, isBlocked, httpTimeout, log, resolve) { }
+
+    private WebService(HttpMessageHandler? handler, Func<IPAddress, bool>? isBlocked, TimeSpan? httpTimeout, ILogger<WebService>? log,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null)
     {
         _isBlocked = isBlocked;
+        _resolve = resolve ?? Dns.GetHostAddressesAsync;
         _log = log;
         _timeout = httpTimeout ?? DefaultTimeout;
         // The budget is enforced per fetch (FetchBudget), so the client's own per-request clock is off.
@@ -97,7 +111,7 @@ public sealed partial class WebService : IWebService
         if (maxChars < 1)
             throw new ArgumentException($"maxChars must be positive, got {maxChars}.", nameof(maxChars));
         ct.ThrowIfCancellationRequested();
-        var start = await ValidateUrlAsync(url, redirectFrom: null, ct);
+        var start = ParseUrl(url);
 
         string html;
         string finalUrl;
@@ -105,7 +119,9 @@ public sealed partial class WebService : IWebService
         budget.CancelAfter(_timeout);
         try
         {
-            var (response, final) = await SendFollowingRedirectsAsync(
+            // PR #57 review: the first URL's address check (a DNS lookup) is inside the budget too.
+            await ValidateUrlAsync(start, redirectFrom: null, budget.Token);
+            var (response, final, _) = await SendFollowingRedirectsAsync(
                 start, HttpMethod.Get, headers: null, body: null, refuseDowngrade: true, budget.Token);
             using (response)
             {
@@ -207,22 +223,27 @@ public sealed partial class WebService : IWebService
                 $"Invalid HTTP method {System.Text.Json.JsonSerializer.Serialize(method)}: a method is a single token " +
                 "such as GET, POST, PUT, PATCH, DELETE or HEAD.", nameof(method), ex);
         }
-        var start = await ValidateUrlAsync(url, redirectFrom: null, ct);
+        var start = ParseUrl(url);
 
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(_timeout);
         try
         {
+            await ValidateUrlAsync(start, redirectFrom: null, budget.Token);
             // An https page redirecting down to http is not followed (HttpClient's rule too): the
             // 3xx itself is the answer, Location and all.
-            var (response, _) = await SendFollowingRedirectsAsync(
+            var (response, _, unfollowed) = await SendFollowingRedirectsAsync(
                 start, httpMethod, headers, body, refuseDowngrade: false, budget.Token);
             using (response)
             {
-                var responseBody = await response.Content.ReadAsStringAsync(budget.Token);
+                // PR #57 review: a redirect returned unfollowed is answered by its status and
+                // Location; its body is never read, so one that stalls cannot hide them.
+                var responseBody = unfollowed ? "" : await response.Content.ReadAsStringAsync(budget.Token);
 
-                var responseHeaders = response.Headers
-                    .Concat(response.Content.Headers)
+                // Raw, as the server sent them: the typed collection rewrites a Location such as
+                // myapp://callback?code=X into myapp://callback/?code=X.
+                var responseHeaders = response.Headers.NonValidated
+                    .Concat(response.Content.Headers.NonValidated)
                     .ToDictionary(
                         h => h.Key,
                         h => string.Join(", ", h.Value));
@@ -269,7 +290,7 @@ public sealed partial class WebService : IWebService
     /// <item>The redirect after <see cref="MaxRedirects"/> is refused before it is requested.</item>
     /// </list>
     /// </summary>
-    private async Task<(HttpResponseMessage Response, Uri Url)> SendFollowingRedirectsAsync(
+    private async Task<(HttpResponseMessage Response, Uri Url, bool Unfollowed)> SendFollowingRedirectsAsync(
         Uri start, HttpMethod method, IDictionary<string, string>? headers, string? body,
         bool refuseDowngrade, CancellationToken ct)
     {
@@ -309,29 +330,32 @@ public sealed partial class WebService : IWebService
             if (status is not (300 or 301 or 302 or 303 or 307 or 308)
                 || string.IsNullOrWhiteSpace(location)
                 || !Uri.TryCreate(current, location.Trim(), out var next))
-                return (response, current);
+                return (response, current, false);
 
             try
             {
                 ct.ThrowIfCancellationRequested();
+
+                // Review F4: a hop to another scheme (an app callback, mailto:, file:) is not
+                // followed; for http_request the 3xx is the answer, as for a downgrade below.
+                if (!refuseDowngrade && next.Scheme is not ("http" or "https"))
+                    return (response, current, true);
+
+                if (current.Scheme == Uri.UriSchemeHttps && next.Scheme == Uri.UriSchemeHttp)
+                {
+                    if (!refuseDowngrade) return (response, current, true);
+                    throw new InvalidOperationException(
+                        $"{WithoutUserInfo(current)} redirected from https down to plain http " +
+                        $"({WithoutUserInfo(next)}); a redirect that leaves https is not followed.");
+                }
+
+                // PR #57 review: the limit applies only to a redirect that would be followed; one
+                // returned unfollowed above needs no further request.
                 if (redirects == MaxRedirects)
                     throw new InvalidOperationException(
                         $"{WithoutUserInfo(start)} redirected more than {MaxRedirects} times (a redirect loop, or a " +
                         $"chain too long to follow); the redirect from {WithoutUserInfo(current)} to " +
                         $"{WithoutUserInfo(next)} was not followed.");
-
-                // Review F4: a hop to another scheme (an app callback, mailto:, file:) is not
-                // followed; for http_request the 3xx is the answer, as for a downgrade below.
-                if (!refuseDowngrade && next.Scheme is not ("http" or "https"))
-                    return (response, current);
-
-                if (current.Scheme == Uri.UriSchemeHttps && next.Scheme == Uri.UriSchemeHttp)
-                {
-                    if (!refuseDowngrade) return (response, current);
-                    throw new InvalidOperationException(
-                        $"{WithoutUserInfo(current)} redirected from https down to plain http " +
-                        $"({WithoutUserInfo(next)}); a redirect that leaves https is not followed.");
-                }
 
                 await ValidateUrlAsync(next, redirectFrom: current, ct);
             }
@@ -369,13 +393,8 @@ public sealed partial class WebService : IWebService
     /// blocks, else a caller-facing refusal. <paramref name="redirectFrom"/> is the page that sent
     /// the fetch here, named in the refusal so the caller can tell a hop from the URL they gave.
     /// </summary>
-    private async Task<Uri> ValidateUrlAsync(string url, Uri? redirectFrom, CancellationToken ct)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
-            throw new InvalidOperationException("Invalid URL format");
-        await ValidateUrlAsync(uri, redirectFrom, ct);
-        return uri;
-    }
+    private static Uri ParseUrl(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri : throw new InvalidOperationException("Invalid URL format");
 
     private async Task ValidateUrlAsync(Uri uri, Uri? redirectFrom, CancellationToken ct)
     {
@@ -398,7 +417,8 @@ public sealed partial class WebService : IWebService
         {
             addresses = IPAddress.TryParse(uri.IdnHost, out var literal)
                 ? [literal]
-                : await Dns.GetHostAddressesAsync(uri.IdnHost, ct);
+                // WaitAsync: the budget ends the lookup even if the resolver ignores its token.
+                : await _resolve(uri.IdnHost, ct).WaitAsync(ct);
         }
         catch (SocketException)
         {

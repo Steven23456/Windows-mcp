@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using FluentAssertions;
 using WindowsMcp.Services;
 using WindowsMcp.Tests.Fixtures;
@@ -1152,5 +1153,435 @@ public class WebServiceRedirectHandlerTests
         handler.Sent[0].Header("Proxy-Authorization").Should().Be("Basic czNjcjN0", "the URL the caller named gets it");
         handler.Sent[1].Header("Proxy-Authorization").Should().BeNull("a redirect hop never does, as with Authorization");
         handler.Sent[1].Header("X-Api-Key").Should().Be("k3y", "custom key headers stay forwarded (documented)");
+    }
+
+    // ---- PR #57 review R1: the fetch budget covers the first URL's address check ---------------
+
+    private const string SlowHost = "slow-dns.example";
+
+    /// <summary>
+    /// The resolver the address check is given (the R1 seam): records every host it is asked for,
+    /// then answers <paramref name="answer"/> — or, with no answer, never finishes. A resolver that
+    /// <paramref name="observesCancellation"/> stops when its token is cancelled, as
+    /// <c>Dns.GetHostAddressesAsync</c> on Windows does; one that does not keeps going for 10 s.
+    /// </summary>
+    private sealed class ScriptedResolver(IPAddress[]? answer = null, bool observesCancellation = true, Exception? fails = null)
+    {
+        private readonly List<string> _hosts = [];
+
+        public IReadOnlyList<string> Hosts
+        {
+            get { lock (_hosts) return [.. _hosts]; }
+        }
+
+        public async Task<IPAddress[]> Resolve(string host, CancellationToken ct)
+        {
+            lock (_hosts) _hosts.Add(host);
+            if (fails is not null) throw fails;
+            if (answer is not null) return answer;
+            if (observesCancellation)
+                await Task.Delay(Timeout.Infinite, ct);
+            else
+                await Task.Delay(TimeSpan.FromSeconds(10), CancellationToken.None);
+            return [IPAddress.Parse("192.0.2.1")];
+        }
+    }
+
+    private static Func<Task> Call(WebService svc, string tool, string url, CancellationToken ct = default)
+        => tool == "scrape"
+            ? () => svc.ScrapeAsync(url, 100000, ct)
+            : () => svc.RequestAsync(url, "GET", null, null, ct);
+
+    /// <summary>
+    /// R1: the first URL's host takes longer to resolve than the whole fetch is allowed. The budget
+    /// is one clock for the fetch, so it covers that lookup too: the call ends inside the budget
+    /// with the caller-facing TimeoutException naming the URL and the budget — not after however
+    /// long the lookup takes, and not with nothing requested and no answer. The resolver that does
+    /// not observe its token is the stricter row: the budget, not the resolver, decides when the
+    /// call ends (flagged in the RED report).
+    /// </summary>
+    [Theory]
+    [InlineData("scrape", true)]
+    [InlineData("request", true)]
+    [InlineData("scrape", false)]
+    [InlineData("request", false)]
+    public async Task The_budget_covers_resolving_the_first_url_so_a_lookup_that_outlasts_it_is_a_timeout(
+        string tool, bool resolverObservesCancellation)
+    {
+        var url = $"http://{SlowHost}/start";
+        var resolver = new ScriptedResolver(observesCancellation: resolverObservesCancellation);
+        var handler = new ScriptedHandler(_ => Ok());
+        var svc = new WebService(NeverBlocked, handler, resolver.Resolve, TimeSpan.FromMilliseconds(300));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var thrown = await Call(svc, tool, url).Should().ThrowAsync<TimeoutException>(
+            "TimeoutException is caller-facing (ToolErrors); the lookup is part of the fetch the budget bounds");
+        thrown.Which.Message.Should().Contain(url).And.Contain("0.3s");
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "the budget, not the lookup, decides when the call ends");
+        resolver.Hosts.Should().Equal([SlowHost], "the first URL's host was the one being resolved");
+        handler.Sent.Should().BeEmpty("nothing is requested from a host whose address was never checked");
+    }
+
+    /// <summary>
+    /// R1: the caller cancelling while the first host is still resolving is a cancellation — the
+    /// SDK's to report — not a TimeoutException blaming a server that was never asked.
+    /// </summary>
+    [Theory]
+    [InlineData("scrape")]
+    [InlineData("request")]
+    public async Task Caller_cancellation_while_the_first_url_resolves_is_a_cancellation_not_a_timeout(string tool)
+    {
+        using var cts = new CancellationTokenSource();
+        var resolver = new ScriptedResolver();
+        var handler = new ScriptedHandler(_ => Ok());
+        var svc = new WebService(NeverBlocked, handler, resolver.Resolve, TimeSpan.FromSeconds(30));
+        cts.CancelAfter(TimeSpan.FromMilliseconds(200));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        await Call(svc, tool, $"http://{SlowHost}/start", cts.Token).Should().ThrowAsync<OperationCanceledException>();
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+        resolver.Hosts.Should().ContainSingle();
+        handler.Sent.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// R1, the order that must not change: a URL that is not one, or names a scheme the service
+    /// does not fetch, is refused before any lookup or request — and before the budget can turn
+    /// it into a timeout. The resolver here never answers and the budget is short, so a refusal
+    /// that waited on either would come back as a TimeoutException.
+    /// </summary>
+    [Theory]
+    [InlineData("scrape", "not a url", typeof(InvalidOperationException), "Invalid URL")]
+    [InlineData("request", "not a url", typeof(InvalidOperationException), "Invalid URL")]
+    [InlineData("scrape", "ftp://slow-dns.example/x", typeof(ArgumentException), "ftp")]
+    [InlineData("request", "ftp://slow-dns.example/x", typeof(ArgumentException), "ftp")]
+    [InlineData("scrape", "file:///C:/Windows/win.ini", typeof(ArgumentException), "file")]
+    [InlineData("request", "file:///C:/Windows/win.ini", typeof(ArgumentException), "file")]
+    public async Task A_malformed_url_or_unsupported_scheme_is_refused_before_any_lookup_or_request(
+        string tool, string url, Type expected, string fragment)
+    {
+        var resolver = new ScriptedResolver();
+        var handler = new ScriptedHandler(_ => Ok());
+        var svc = new WebService(NeverBlocked, handler, resolver.Resolve, TimeSpan.FromMilliseconds(50));
+
+        var thrown = await Call(svc, tool, url).Should().ThrowAsync<Exception>();
+        thrown.Which.Should().BeOfType(expected, "the refusal is the answer, not a timeout or a cancellation");
+        thrown.Which.Message.Should().Contain(fragment);
+        resolver.Hosts.Should().BeEmpty("nothing is resolved for a URL that was refused on its form");
+        handler.Sent.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// R1: moving the first check under the budget must not turn its refusal into something else:
+    /// a first URL whose host resolves to a private address is still the InvalidOperationException
+    /// naming the address — not a TimeoutException, not a wrapped "could not be fetched".
+    /// </summary>
+    [Theory]
+    [InlineData("scrape")]
+    [InlineData("request")]
+    public async Task A_first_url_that_resolves_to_a_private_address_is_still_refused_as_such(string tool)
+    {
+        var resolver = new ScriptedResolver(answer: [IPAddress.Parse("10.0.0.5")]);
+        var handler = new ScriptedHandler(_ => Ok());
+        var svc = new WebService(WebService.IsPrivateAddress, handler, resolver.Resolve, TimeSpan.FromSeconds(5));
+
+        var thrown = await Call(svc, tool, "http://internal.example/admin").Should().ThrowAsync<InvalidOperationException>();
+        thrown.Which.Message.Should().Contain("10.0.0.5").And.ContainEquivalentOf("private");
+        thrown.Which.Message.Should().NotContain("could not be fetched", "the refusal is not wrapped as a fetch failure");
+        resolver.Hosts.Should().Equal(["internal.example"]);
+        handler.Sent.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// R1, behaviour the seam must keep: a host that does not resolve is left to the client to fail
+    /// on ("let the HTTP client fail naturally") — the lookup failure is not itself a refusal.
+    /// </summary>
+    [Fact]
+    public async Task A_first_url_whose_lookup_fails_is_still_handed_to_the_client()
+    {
+        var resolver = new ScriptedResolver(fails: new SocketException((int)SocketError.HostNotFound));
+        var handler = new ScriptedHandler(_ => Ok());
+        var svc = new WebService(WebService.IsPrivateAddress, handler, resolver.Resolve, TimeSpan.FromSeconds(5));
+
+        var result = await svc.RequestAsync("http://nowhere.example/", "GET", null, null);
+
+        result.Status.Should().Be(200);
+        handler.Sent.Should().ContainSingle().Which.Uri.Host.Should().Be("nowhere.example");
+    }
+
+    /// <summary>R1: the seam is the resolver for every hop, not only the first URL.</summary>
+    [Fact]
+    public async Task A_redirect_to_a_host_that_resolves_to_a_private_address_is_refused_through_the_resolver()
+    {
+        const string target = "http://internal.example/admin";
+        var resolver = new ScriptedResolver(answer: [IPAddress.Parse("10.0.0.5")]);
+        var handler = OneRedirect(target);
+        var svc = new WebService(WebService.IsPrivateAddress, handler, resolver.Resolve, TimeSpan.FromSeconds(5));
+
+        var thrown = await svc.Awaiting(s => s.ScrapeAsync(Start)).Should().ThrowAsync<InvalidOperationException>();
+        thrown.Which.Message.Should().Contain(target).And.Contain("10.0.0.5");
+        resolver.Hosts.Should().Equal(["internal.example"], "Start is an IP literal; only the hop's host is resolved");
+        handler.Sent.Select(s => s.Uri.AbsoluteUri).Should().Equal([Start]);
+    }
+
+    /// <summary>R1: a hop whose host outlasts the budget is a timeout too, naming the URL the caller gave.</summary>
+    [Theory]
+    [InlineData("scrape", true)]
+    [InlineData("request", true)]
+    [InlineData("scrape", false)]
+    [InlineData("request", false)]
+    public async Task A_redirect_hop_whose_lookup_outlasts_the_budget_is_a_timeout(string tool, bool resolverObservesCancellation)
+    {
+        var resolver = new ScriptedResolver(observesCancellation: resolverObservesCancellation);
+        var handler = OneRedirect($"http://{SlowHost}/next");
+        var svc = new WebService(NeverBlocked, handler, resolver.Resolve, TimeSpan.FromMilliseconds(300));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        (await Call(svc, tool, Start).Should().ThrowAsync<TimeoutException>()).Which.Message.Should().Contain(Start);
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+        handler.Sent.Select(s => s.Uri.AbsoluteUri).Should().Equal([Start]);
+    }
+
+    // ---- PR #57 review R2: an unfollowed redirect is answered on its headers -------------------
+
+    /// <summary>
+    /// The body of a 3xx http_request returns unfollowed: it stalls for ever or throws when read,
+    /// and it records whether it was read and whether it was disposed.
+    /// </summary>
+    private sealed class UnreadRedirectContent(bool stalls) : HttpContent
+    {
+        public bool Touched { get; private set; }
+
+        public bool Disposed { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            Touched = true;
+            if (!stalls)
+                throw new IOException("review R2: the body of an unfollowed redirect was read");
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private static HttpResponseMessage RedirectWith(int status, string? location, HttpContent content)
+    {
+        var response = new HttpResponseMessage((HttpStatusCode)status) { Content = content };
+        if (location is not null)
+            response.Headers.TryAddWithoutValidation("Location", location);
+        return response;
+    }
+
+    /// <summary>
+    /// R2: a 3xx http_request returns unfollowed — https down to http, or a Location in a scheme it
+    /// does not fetch (an OAuth callback) — is answered on its headers: status and Location at once,
+    /// Body empty. Its body is never read, so one that never ends (or breaks) costs nothing — read,
+    /// it ran the call into the budget and the caller lost the Location it needed. The response is
+    /// still disposed, releasing the connection.
+    /// </summary>
+    [Theory]
+    [InlineData("downgrade", 302, true)]
+    [InlineData("downgrade", 302, false)]
+    [InlineData("downgrade", 301, true)]
+    [InlineData("downgrade", 307, true)]
+    [InlineData("scheme", 302, true)]
+    [InlineData("scheme", 302, false)]
+    [InlineData("scheme", 303, true)]
+    [InlineData("scheme", 308, true)]
+    public async Task RequestAsync_returns_an_unfollowed_redirect_without_reading_its_body(string kind, int status, bool stalls)
+    {
+        var start = kind == "downgrade" ? "https://192.0.2.1/secure" : Start;
+        var location = kind == "downgrade" ? "http://192.0.2.1/plain" : "myapp://callback?code=X";
+        var content = new UnreadRedirectContent(stalls);
+        var handler = new ScriptedHandler(_ => RedirectWith(status, location, content));
+        var svc = new WebService(NeverBlocked, handler, TimeSpan.FromSeconds(3));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var result = await svc.RequestAsync(start, "GET", null, null);
+
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2), "the answer is the headers; nothing waits on the body");
+        result.Status.Should().Be(status, "the redirect is the answer");
+        result.Headers.Should().ContainKey("Location").WhoseValue.Should().Be(location);
+        result.Body.Should().BeEmpty("the body of an unfollowed redirect is not read");
+        content.Touched.Should().BeFalse("not one byte of it is asked for");
+        content.Disposed.Should().BeTrue("the response is still disposed, releasing its connection");
+        handler.Sent.Should().ContainSingle("the unfollowed hop is never requested");
+    }
+
+    /// <summary>
+    /// R2, the other half: a 3xx that is the answer because it has no usable Location (missing,
+    /// empty, blank, unparseable) still returns its body, as today — it may be the only
+    /// explanation the server gave. Only the two unfollowed-by-policy cases skip the body.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("http://[bad")]
+    [InlineData("http://192.0.2.2:99999/")]
+    public async Task RequestAsync_still_returns_the_body_of_a_redirect_with_no_usable_location(string? location)
+    {
+        var handler = new ScriptedHandler(_ => RedirectWith(302, location, new StringContent("moved, but not saying where")));
+        var svc = new WebService(NeverBlocked, handler);
+
+        var result = await svc.RequestAsync(Start, "GET", null, null);
+
+        result.Status.Should().Be(302);
+        result.Body.Should().Be("moved, but not saying where");
+    }
+
+    /// <summary>
+    /// R2, the other half: a response that is not a redirect — a page, an error, a 3xx that is not
+    /// one of the five redirect statuses even with a Location — returns its body as today.
+    /// </summary>
+    [Theory]
+    [InlineData(200, null)]
+    [InlineData(404, null)]
+    [InlineData(500, null)]
+    [InlineData(304, "http://192.0.2.2/next")]
+    [InlineData(305, "myapp://callback?code=X")]
+    public async Task RequestAsync_still_returns_the_body_of_a_response_that_is_not_a_redirect(int status, string? location)
+    {
+        var handler = new ScriptedHandler(_ => RedirectWith(status, location, new StringContent("the body")));
+        var svc = new WebService(NeverBlocked, handler);
+
+        var result = await svc.RequestAsync(Start, "GET", null, null);
+
+        result.Status.Should().Be(status);
+        result.Body.Should().Be("the body");
+    }
+
+    // ---- PR #57 review R3: the redirect limit is decided after "will this hop be followed" ------
+
+    private const string LoopStart = "http://192.0.2.1/loop";
+
+    private const string SecureLoopStart = "https://192.0.2.1/loop";
+
+    private static string Limit => WebService.MaxRedirects.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// Exactly <see cref="WebService.MaxRedirects"/> followed redirects (each back to the same
+    /// path, so no URL carries a digit that could fake the limit in a message), then
+    /// <paramref name="last"/> as the next answer; anything after that is a page.
+    /// </summary>
+    private static ScriptedHandler LimitThen(Func<HttpResponseMessage> last)
+    {
+        var calls = 0;
+        return new ScriptedHandler(_ =>
+        {
+            var n = Interlocked.Increment(ref calls);
+            if (n <= WebService.MaxRedirects) return Redirect(302, "/loop");
+            return n == WebService.MaxRedirects + 1 ? last() : Ok();
+        });
+    }
+
+    /// <summary>
+    /// R3: after exactly MaxRedirects followed hops, an answer that http_request would return
+    /// unfollowed anyway — an app callback, or https down to http — needs no further request, so
+    /// the limit has nothing to refuse: it is returned, status and Location, after MaxRedirects + 1
+    /// requests. The limit is for the hop that WOULD be requested next.
+    /// </summary>
+    [Theory]
+    [InlineData(LoopStart, "myapp://callback?code=X")]
+    [InlineData(LoopStart, "mailto:a@b.c")]
+    [InlineData(SecureLoopStart, "http://192.0.2.1/plain")]
+    public async Task RequestAsync_after_exactly_MaxRedirects_returns_a_final_unfollowed_redirect(string start, string location)
+    {
+        var handler = LimitThen(() => Redirect(302, location));
+        var svc = new WebService(NeverBlocked, handler);
+
+        var result = await svc.RequestAsync(start, "GET", null, null);
+
+        result.Status.Should().Be(302, "the eleventh answer is the server's, and it asks for nothing more");
+        result.Headers.Should().ContainKey("Location").WhoseValue.Should().Be(location);
+        handler.Sent.Should().HaveCount(WebService.MaxRedirects + 1);
+    }
+
+    /// <summary>R2 x R3: that final unfollowed redirect is answered on its headers too.</summary>
+    [Fact]
+    public async Task RequestAsync_after_exactly_MaxRedirects_returns_a_final_unfollowed_redirect_without_reading_its_body()
+    {
+        var content = new UnreadRedirectContent(stalls: true);
+        var handler = LimitThen(() => RedirectWith(302, "myapp://callback?code=X", content));
+        var svc = new WebService(NeverBlocked, handler, TimeSpan.FromSeconds(3));
+
+        var result = await svc.RequestAsync(LoopStart, "GET", null, null);
+
+        result.Status.Should().Be(302);
+        result.Body.Should().BeEmpty();
+        content.Touched.Should().BeFalse();
+        content.Disposed.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// R3, the limit itself unchanged: after exactly MaxRedirects followed hops, a redirect to an
+    /// http(s) URL it WOULD follow is refused, naming the limit and the hop, and that hop is never
+    /// requested.
+    /// </summary>
+    [Theory]
+    [InlineData("request")]
+    [InlineData("scrape")]
+    public async Task After_exactly_MaxRedirects_a_final_followable_redirect_is_refused_naming_the_limit_and_not_requested(string tool)
+    {
+        const string next = "http://192.0.2.9/elsewhere";
+        var handler = LimitThen(() => Redirect(302, next));
+        var svc = new WebService(NeverBlocked, handler);
+
+        var message = (await Call(svc, tool, LoopStart).Should().ThrowAsync<InvalidOperationException>()).Which.Message;
+        message.Should().ContainEquivalentOf("redirect").And.Contain(Limit).And.Contain(next);
+        handler.Sent.Should().HaveCount(WebService.MaxRedirects + 1);
+        handler.Sent.Should().NotContain(s => s.Uri.AbsoluteUri == next, "the hop past the limit is refused before it is requested");
+    }
+
+    /// <summary>
+    /// R3 for scrape (which refuses rather than returns): after exactly MaxRedirects followed hops,
+    /// https down to http is refused for being a downgrade — the true reason — not reported as a
+    /// redirect loop; nothing further is requested.
+    /// </summary>
+    [Fact]
+    public async Task ScrapeAsync_after_exactly_MaxRedirects_refuses_a_final_downgrade_as_a_downgrade()
+    {
+        const string plain = "http://192.0.2.1/plain";
+        var handler = LimitThen(() => Redirect(302, plain));
+        var svc = new WebService(NeverBlocked, handler);
+
+        var message = (await svc.Awaiting(s => s.ScrapeAsync(SecureLoopStart)).Should()
+            .ThrowAsync<InvalidOperationException>()).Which.Message;
+        message.Should().Contain(plain).And.Contain("https");
+        message.Should().NotContain(Limit, "it is the downgrade refusal, not the redirect-limit refusal");
+        handler.Sent.Should().HaveCount(WebService.MaxRedirects + 1);
+    }
+
+    /// <summary>
+    /// R3 for scrape, pinned as the moved check produces it: after exactly MaxRedirects followed
+    /// hops, a redirect to a scheme it does not fetch reaches the limit check before the scheme
+    /// refusal (which lives in the hop's address check), so it is the redirect-limit refusal naming
+    /// the target. Either refusal would do; what matters is that it is refused and not requested.
+    /// </summary>
+    [Fact]
+    public async Task ScrapeAsync_after_exactly_MaxRedirects_refuses_a_final_foreign_scheme_redirect()
+    {
+        const string callback = "myapp://callback?code=X";
+        var handler = LimitThen(() => Redirect(302, callback));
+        var svc = new WebService(NeverBlocked, handler);
+
+        var message = (await svc.Awaiting(s => s.ScrapeAsync(LoopStart)).Should()
+            .ThrowAsync<InvalidOperationException>()).Which.Message;
+        message.Should().Contain(Limit).And.Contain("myapp");
+        handler.Sent.Should().HaveCount(WebService.MaxRedirects + 1);
     }
 }

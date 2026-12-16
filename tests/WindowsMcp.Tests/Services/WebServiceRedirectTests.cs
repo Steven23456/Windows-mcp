@@ -438,4 +438,29 @@ public class WebServiceRedirectTests : IClassFixture<LocalHttpServerFixture>
 
         await act.Should().ThrowAsync<OperationCanceledException>();
     }
+
+    // ---- PR #57 review R2: an unfollowed redirect is answered on its headers -------------------
+
+    /// <summary>
+    /// Review R2 through the real client and a real socket: a 302 to an app callback whose body
+    /// promises 100 000 bytes and stalls is returned unfollowed on its headers — status, Location,
+    /// an empty Body — well inside the budget. Read, the body held the call until the budget ran
+    /// out and the caller got a timeout instead of the Location. Disposing the unread response on
+    /// a live connection must not wait on the body either.
+    /// </summary>
+    [Fact]
+    public async Task RequestAsync_returns_an_unfollowed_redirect_whose_body_stalls_on_its_headers()
+    {
+        const string callback = "myapp://callback?code=X";
+        var svc = Open(TimeSpan.FromSeconds(8));
+        var url = _fixture.UrlFor($"/stall-body?status=302&location={Uri.EscapeDataString(callback)}");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var answer = await svc.RequestAsync(url, "GET", null, null);
+
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(6), "the stalled body of the unfollowed redirect was never waited for");
+        answer.Status.Should().Be(302);
+        answer.Headers.Should().ContainKey("Location").WhoseValue.Should().Be(callback);
+        answer.Body.Should().BeEmpty("the body of an unfollowed redirect is not read");
+    }
 }

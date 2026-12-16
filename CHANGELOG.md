@@ -1096,10 +1096,12 @@
 - **`scrape` and `http_request` follow at most 10 redirects, and the 100 s timeout is one budget
   for the whole fetch** (behaviour change, with the redirect SSRF fix under *Fixed*).
   `HttpClient`'s own limit was 50; the 11th redirect is now refused with an
-  `InvalidOperationException` naming the start URL and the hop that was not followed. With the
-  service following redirects itself, `HttpClient.Timeout` is off and the 100 s budget is a linked
-  cancellation over every hop and the response body together, so a chain of slow hops cannot
-  stretch a call past it (`Services/WebService.cs`).
+  `InvalidOperationException` naming the start URL and the hop that was not followed. A redirect
+  `http_request` returns unfollowed (see *Fixed*) is not counted against the limit, so a chain of
+  ten followed hops can still end in one. With the service following redirects itself,
+  `HttpClient.Timeout` is off and the 100 s budget is a linked cancellation over the first URL's
+  address lookup, every hop and the response body together, so a slow resolver or a chain of slow
+  hops cannot stretch a call past it (`Services/WebService.cs`).
 - **`find_element` returns a page with a total, and `text` is optional** (E-4; closes parity
   D-20 — a contract change). The result was `{Matches}`, silently capped at 20; it is now
   `{Matches, Total, Offset, Truncated}`: `Total` counts every match, `Truncated` is true whenever
@@ -1544,8 +1546,11 @@
   answer. Method and body change per `HttpClient`'s rules (301/302 POST and 303 non-GET/HEAD
   become a bodiless GET); `Authorization` and `Proxy-Authorization` are dropped on every hop, a
   caller's `Cookie` is not sent to another origin, and `Transfer-Encoding`/`Expect` go only with a
-  body. A redirect's body is never read, only its headers (`Services/WebService.cs`; the
-  `http_request` `[Description]` states the contract).
+  body. A redirect's body is never read, only its headers, including one `http_request` returns
+  unfollowed: its `Body` is empty, so a stalled body cannot hide its status and `Location`.
+  `http_request` now returns response headers exactly as the server sent them (a `Location` of
+  `myapp://callback?code=X` was rewritten to `myapp://callback/?code=X`) (`Services/WebService.cs`;
+  the `http_request` `[Description]` states the contract).
 - **`http_request` failures reach the caller** (e2e plan HTTP_REQUEST-04). A refused connection or
   a name that does not resolve is an `InvalidOperationException` (`<url> could not be fetched: …`)
   and the budget running out a `TimeoutException`, as `scrape`'s already were; both reached the
