@@ -11,11 +11,48 @@ public class ServiceControlServiceTests
 {
     private static readonly string[] KnownStartTypes = { "Boot", "System", "Automatic", "Manual", "Disabled", "Unknown" };
 
-    /// <summary>Independent oracle for the registry fallback: Services\&lt;name&gt;\Start mapped the way R2/R3 say.</summary>
-    private static string RegistryStartType(string name) =>
-        Registry.GetValue($@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{name}", "Start", null) is int v and >= 0 and <= 4
+    /// <summary>
+    /// Independent oracle for the registry fallback: Services\&lt;name&gt;\Start mapped the way R2/R3 say.
+    /// A denied read (SecurityException / UnauthorizedAccessException / IOException) and a missing,
+    /// non-int or out-of-range value all mean "Unknown", as in production.
+    /// </summary>
+    private static string RegistryStartType(string name)
+    {
+        object? raw;
+        try
+        {
+            raw = Registry.GetValue($@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{name}", "Start", null);
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            return "Unknown";
+        }
+
+        return raw is int v and >= 0 and <= 4
             ? ((ServiceStartMode)v).ToString()
             : "Unknown";
+    }
+
+    /// <summary>
+    /// True when the SCM lets us read <paramref name="name"/>'s status the way GetStatusAsync's describe
+    /// step does (a fresh controller: name, display name, SERVICE_QUERY_STATUS). A service can deny
+    /// SERVICE_QUERY_CONFIG and SERVICE_QUERY_STATUS independently; status denial is out of scope here.
+    /// </summary>
+    private static bool StatusIsReadable(string name)
+    {
+        try
+        {
+            using var sc = new ServiceController(name);
+            _ = sc.ServiceName;
+            _ = sc.DisplayName;
+            _ = sc.Status;
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
 
     /// <summary>Services on this box whose SERVICE_QUERY_CONFIG is denied to us (McmSvc on the dev box).</summary>
     private static List<string> ServicesWithUnreadableStartType()
@@ -120,7 +157,10 @@ public class ServiceControlServiceTests
         var denied = ServicesWithUnreadableStartType();
         if (denied.Count == 0)
             Assert.Skip("No service on this machine denies SERVICE_QUERY_CONFIG to the current user.");
-        var name = denied[0];
+        // GetStatusAsync's describe step needs SERVICE_QUERY_STATUS, which a service may deny on its own.
+        var name = denied.FirstOrDefault(StatusIsReadable);
+        if (name is null)
+            Assert.Skip($"Every service that denies SERVICE_QUERY_CONFIG ({string.Join(", ", denied)}) also denies its status to the current user.");
 
         var state = await new ServiceControlService().GetStatusAsync(name);
 
