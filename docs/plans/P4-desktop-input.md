@@ -4,6 +4,9 @@ Covers **WMCP-04** (paste cleanup overwrites a newer clipboard value, and the ad
 non-text clipboard content is destroyed) and **WMCP-08** (input tools ignore cancellation).
 Evidence: [reply](../reviews/2026-12-16-claude-to-astra.md). Conventions: [index](README.md).
 
+Revision from [Astra's plan review](../reviews/2026-12-16-astra-plan-review.md): **P4-A** (step 3,
+one desktop interaction coordinator, replacing the paste-only lock).
+
 ## Goal
 
 1. **Clipboard.**
@@ -13,6 +16,9 @@ Evidence: [reply](../reviews/2026-12-16-claude-to-astra.md). Conventions: [index
 2. **Cancellation.**
    - Every input tool stops at the next input event after the client cancels.
    - Every key and button it pressed is released, cancelled or not.
+3. **One actor at a time.** A tool call that changes focus or injects input runs whole, without
+   another call's focus change or input landing in the middle of it. A `sequence` runs whole.
+   Read-only observations stay concurrent.
 
 ## Files
 
@@ -22,8 +28,14 @@ Evidence: [reply](../reviews/2026-12-16-claude-to-astra.md). Conventions: [index
   - `ClipboardService.cs`
   - `src/WindowsMcp.Abstractions/IClipboardService.cs`
   - the `TypeResult` record
+- **new** `src/WindowsMcp/Services/DesktopCoordinator.cs` and
+  `src/WindowsMcp.Abstractions/IDesktopCoordinator.cs` (step 3), registered in
+  `Hosting/WindowsMcpHost.AddWindowsMcp`
 - **Tools and interop:**
-  - `src/WindowsMcp/Tools/InputTools.cs` (`Drag`, `Type`, `Shortcut`, `Scroll`, `Hover`)
+  - `src/WindowsMcp/Tools/SequenceSteps.cs` (allowlist gains `focus` and `switch_to_window`)
+  - `src/WindowsMcp/Tools/InputTools.cs` (`Drag`, `Type`, `Shortcut`, `Scroll`, `Hover`, and in
+    step 3 every acting tool listed there), `WindowTools.cs`, `UIAutomationTools.cs`
+    (`InteractElement`), `FileTools.cs` (`FileDialog`), `SequenceTools.cs`
   - `NativeMethods.txt`: `GetClipboardSequenceNumber`, `CountClipboardFormats`,
     `EnumClipboardFormats`, `IsClipboardFormatAvailable`
 - **Tests:**
@@ -77,10 +89,11 @@ implemented on Win32 directly (`OpenClipboard`, `EnumClipboardFormats`, `GetClip
 `clipboardRestored` stops meaning both "was empty" and "failed", which today both read `false`.
 `TypeResult` gains `ClipboardNote`, which is optional.
 
-**Overlapping pastes:** two `type` calls are serialized by the input layer already if a lock
-exists. If not, add one `SemaphoreSlim` in `InputService` around `PasteAsync`. Keystrokes from two
-interleaved calls are meaningless anyway. Step 2's tests pin which applies. This lock protects only
-MCP callers; other applications are excluded by the clipboard-open sessions above, not by it.
+**Overlapping pastes:** two `type` calls are serialized by step 3's desktop coordinator, which
+every `type` call holds for its whole duration. There is no separate paste lock (the earlier
+paste-only `SemaphoreSlim` is dropped: it protected the paste but not the focus the keystrokes
+land in). The coordinator protects only MCP callers; other applications are excluded by the
+clipboard-open sessions above, not by it.
 
 | Test row | Level | Name |
 |---|---|---|
@@ -137,9 +150,90 @@ the index's **step** command, which appends the headless exclusions. The last ro
 **step** command with the headless exclusions appended. Those classes contain tests that really
 click and type; the exclusions keep them out of unattended runs.
 
+## Step 3 · One desktop interaction coordinator (P4-A)
+
+**Why.** A lock around paste protects one part of one action. The real hazard is two callers
+sharing one foreground: client A focuses an editor, client B focuses a terminal, and A's
+keystrokes then land in the terminal. Over HTTP several clients can call at once, and P1-X4 tells
+whether stdio can too. Interleaved input from two callers is never meaningful, so acting calls are
+serialized as wholes.
+
+**Change.** Add `IDesktopCoordinator` (singleton) with one member:
+`ValueTask<DesktopLease> AcquireAsync(string action, CancellationToken ct)`.
+
+- **Who acquires it.** Every tool call that changes focus or the foreground, or injects input,
+  holds a lease for its **whole** duration, including its own focus step and settle: `click`,
+  `drag`, `hover`, `type`, `key`, `shortcut`, `scroll`, `multi_select`, `multi_edit`, `focus`,
+  `switch_to_window`, `launch`, `start_process` (a GUI program can take the foreground),
+  `power_action` (`lock` and `logoff` end the session's desktop; its refusal paths still apply
+  first), `window` (the actions that change window state or the foreground),
+  `interact_element`, `file_dialog` (it types the path), `clipboard` writes, and `sequence` (for
+  the whole batch).
+- **Who does not.** Read-only observations stay concurrent: `snapshot`, `get_state`,
+  `find_element`, `get_element`, `get_text`, `get_table`, `assert_element`, `wait_for`,
+  `screenshot`, `ocr`, `multi_monitor`, `wait`, `clipboard` reads. A capture taken while another
+  call is typing may show a half-typed state; that is the observation's normal timing, not a
+  coordination failure.
+- **Ordering.** Strict FIFO: an explicit queue of `TaskCompletionSource` waiters under a lock, not
+  `SemaphoreSlim`, which does not guarantee the order it releases waiters in.
+- **Nesting.** Ownership is carried in an `AsyncLocal<DesktopLease?>`. A call already holding the
+  lease gets a nested no-op lease, so `sequence` steps, which run through the same tool methods,
+  never wait on their own batch, and a tool that calls another internally (for example
+  `type`'s focus step) cannot deadlock.
+- **Waiting.** A queued acquisition honours the caller's token, so cancelling a queued call ends
+  it promptly with nothing performed. The wait is bounded at 30 s (a constant); past it the call
+  throws a caller-facing `TimeoutException`: "the desktop is busy with another call (`<action>`,
+  running for N s); nothing was performed".
+- **Release.** The lease is disposed in `finally`, **after** the tool's own input release (step
+  2's `finally` blocks), so a cancelled or failing holder lets go of every key and button before
+  the next caller acts. A failure inside a held call always releases the lease.
+- **Takeover.** The user's takeover hotkey keeps its current meaning: a step in progress finishes
+  and the batch stops. Stopping releases the lease through the same `finally`. The coordinator does
+  not add a takeover of its own.
+- **`sequence` gains `focus` and `switch_to_window` steps.** Today its allowed steps are click,
+  type, key, shortcut, scroll, drag, interact_element, wait, wait_for and assert_element
+  (`SequenceTools.cs:46-47`), so "put dependent steps in one sequence" could not include the focus
+  change those steps depend on. Both tools are added to the allowlist in `SequenceSteps` and run
+  through the real `WindowTools` methods, like the existing steps, under the batch's lease. The
+  `sequence` `[Description]` lists them.
+  - **A failed activation stops the batch.** `WindowTools.Focus` and `SwitchToWindow` can return
+    `Success:false` without throwing, and `SequenceTools.StopReason` today stops only on a failed
+    `wait_for` or `assert_element`. `StopReason` is extended so a `focus` or `switch_to_window`
+    step that reports `Success:false` (or throws) stops the batch with reason `"activation failed"`
+    and the window it named. No later step runs, so no input reaches whatever window kept the
+    foreground. Serialization alone does not prevent that; this rule does.
+- **Across calls: not supported, by decision.** Nothing holds the desktop between two tool calls.
+  The HTTP transport is stateless and has no client identity to own a lease, expire it, or release
+  it on disconnect. Operations that must stay together go in **one** `sequence` (or one targeted
+  call such as `type` with its own target). The `sequence` and `focus` `[Description]`s say so,
+  and so does the server instructions text: "a focus change made by one call does not protect a
+  later call; put dependent steps in one sequence".
+
+| Test row | Level | Name |
+|---|---|---|
+| **Two clients, focus then type.** Client A runs `sequence[focus editor, type "abc"]`; a seam holds A after the focus step. Client B calls `focus terminal`, which queues. A is released: the recording sinks show A's focus, A's three characters, **then** B's focus | Unit (fake window and input services, recording sinks, sequence seam) | `DesktopCoordinatorTests.Queued_focus_waits_for_the_whole_sequence` |
+| A queued call cancelled while waiting returns within 100 ms, performs nothing, and does not disturb the holder | Unit | `..._Cancelled_waiter_leaves_promptly_and_performs_nothing` |
+| The holder fails mid-call (the fake throws on its second key): the lease is released, the next queued call runs, and step 2's key releases are recorded **before** the next call's first input | Unit | `..._Failure_releases_input_then_the_lease` |
+| A `sequence` of five input steps runs to completion with no deadlock, acquiring the lease once | Unit (internal acquire counter) | `..._Sequence_steps_reuse_the_batch_lease` |
+| `sequence` accepts `focus` and `switch_to_window` steps with those tools' own arguments, validates them before the first step like the others, and still refuses a tool outside the allowlist | Unit | `SequenceToolsTests.Focus_and_switch_steps_are_allowed` |
+| **Failed activation stops input.** `sequence[focus X, type "abc"]` with a fake window service whose focus returns `Success:false`: the batch stops at step 1 with `"activation failed"`, and the recording input sink is empty. The same for `switch_to_window`, and for a focus that throws | Unit (fake window and input services) | `SequenceToolsTests.Failed_activation_stops_the_batch_before_input` |
+| An observation (`snapshot` with a fake tree) returns while another call holds the lease | Unit | `..._Observations_are_not_blocked` |
+| A queued call past the wait bound (bound lowered through an internal constant) throws the caller-facing busy message naming the holder's action, and performs nothing | Unit | `..._Wait_bound_gives_a_busy_error` |
+| A takeover during a held `sequence` stops it and releases the lease; the queued call then runs | Unit (takeover flag seam) | `..._Takeover_releases_the_lease` |
+| Every acting tool listed above acquires the lease, and no observation tool does (reflection over the tool classes against the two lists in this step) | Unit | `DesktopCoordinatorTests.Acting_tools_acquire_and_observations_do_not` |
+
+Real keyboard and mouse stay attended: the two-client race is reproduced live only in P8's attended
+step, with Notepad and a terminal as the two targets.
+
+**Step test:** `FullyQualifiedName~DesktopCoordinator|FullyQualifiedName~InputTools|FullyQualifiedName~SequenceTools`,
+as the index's **step** command (headless exclusions appended).
+
 ## Compatibility
 
 - **Added:** `clipboardNote`.
+- **Added:** `focus` and `switch_to_window` as `sequence` steps.
+- **Changed:** acting desktop calls from different callers run one at a time; a queued call waits
+  up to 30 s and then fails with a "desktop is busy" message. Observations are unaffected.
 - **Changed:**
   - `clipboardRestored` is `null` when the clipboard was not borrowed. Today it is `false` for an
     empty clipboard.
@@ -156,12 +250,15 @@ click and type; the exclusions keep them out of unattended runs.
    3. During a `type`, press Ctrl+C on other selected text. That text stays on the clipboard.
 3. **Attended:** start a `drag` with `duration_ms:5000` and cancel it from the client. The mouse
    button is up: a click elsewhere behaves normally, with no stuck drag.
+4. **Attended (two clients over HTTP):** client A runs `sequence[focus Notepad, type 200
+   characters]` while client B calls `focus` on a terminal window. All 200 characters land in
+   Notepad, none in the terminal, and the terminal is focused afterwards.
 
 ## Plan verification (once, at the end)
 
-1. **plan:** `FullyQualifiedName~InputService|FullyQualifiedName~InputTools|FullyQualifiedName~ClipboardService`,
+1. **plan:** `FullyQualifiedName~InputService|FullyQualifiedName~InputTools|FullyQualifiedName~ClipboardService|FullyQualifiedName~DesktopCoordinator|FullyQualifiedName~SequenceTools`,
    as the index's **plan** command (headless exclusions appended).
 2. **headless**, once.
 3. **attended** (P8 slot, or here if Steve is present): the UIAutomation suite plus acceptance 2
-   to 3. Record them as rows TYPE-xx, DRAG-xx and CLIPBOARD-xx in the e2e plan.
+   to 4. Record them as rows TYPE-xx, DRAG-xx and CLIPBOARD-xx in the e2e plan.
 4. `review-agent` → `docs-agent` → PR.
