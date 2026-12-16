@@ -178,7 +178,10 @@ wiring, `TextCap` and `DomPage` at every boundary, one `HttpClient` per process.
   (exact, then substring) against an inventory that includes minimised windows. Two windows with
   the same exact title, or a `window:` substring that also matches a non-browser walked first,
   can still yield the wrong page or an exhausted budget. The fix is a `SnapshotRequest` that
-  accepts an `Hwnd` — a snapshot contract change for its own item.
+  accepts an `Hwnd` — a snapshot contract change for its own item. *Since fixed for the picked
+  window:* E-5 added `SnapshotRequest.WindowHwnd`, and with no `window` the tool now snapshots
+  the Chromium window it picked by that handle (one that closed first is refused by its title). A
+  `window:<title>` the caller names is still resolved by title.
 - **MCP sampling is deprecated in the SDK.** ModelContextProtocol 2.2.0 marks every sampling
   type obsolete (analyzer `MCP9005`, specification revision 2026-07-28, SEP-2577), which
   `TreatWarningsAsErrors` turns into a build break. There is no replacement that asks the
@@ -202,4 +205,6 @@ wiring, `TextCap` and `DomPage` at every boundary, one `HttpClient` per process.
   handler to prove it is never called will silently invert the test.
 - **Pre-existing, not this item:** `HttpClient` follows redirects, and the private-address check
   runs on the URL as given, so a public host that redirects to a private address is fetched.
-  Both `scrape` and `http_request` share it. Recorded for a follow-up item.
+  Both `scrape` and `http_request` share it. Recorded for a follow-up item. *Since fixed:*
+  `WebService` follows redirects itself (`AllowAutoRedirect = false`), validating every hop's
+  scheme and address before requesting it, at most 10 hops (see `CHANGELOG.md` *Fixed*).

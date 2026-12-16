@@ -343,8 +343,8 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `Scrape` | `(url?, query?, source = "http", summarize = false, max_chars = 100000, window?)` → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source:"http"` fetches the URL (http/https only, private address ranges rejected, DNS-rebinding aware) and converts the HTML to Markdown; `source:"dom"` reads the page already open in a Chromium browser — the `window` named, else the frontmost Chromium window in the A-1 inventory (Firefox is refused by name: no page document) — through one `SnapshotAsync(Window, …, UseDom:true)`, taking the first page that has a `DocumentId` and rendering it with `DomPage` (text plus one scroll hint). `Chars` is the size before `max_chars` cut it; `Truncated` covers that cut **and** a walk the element budget stopped early, whose `Note` names `--max-tree-elements`. `summarize:true` asks the client's model through MCP sampling (`ScrapeSummary` builds the request, 120 s bound): no capability, the stateless HTTP transport, blank text, no answer, or a failure returns the text with a `Note` saying which. Every refusal (`source`, `max_chars`, `url`/`window` against the source, `query` without `summarize`) names its parameter and runs before anything is fetched or walked. E-8: with `source:"dom"`, an `Unavailable` snapshot (the desktop cannot be read) is refused with the session note |
-| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional JSON headers and body; same http/https-only and private-range rejection, and a malformed `headers_json` is an `ArgumentException` naming the parameter |
+| `Scrape` | `(url?, query?, source = "http", summarize = false, max_chars = 100000, window?)` → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source:"http"` fetches the URL (http/https only, private address ranges rejected on the URL and on every redirect hop, DNS-rebinding aware) and converts the HTML to Markdown; `source:"dom"` reads the page already open in a Chromium browser — the `window` named, else the frontmost Chromium window in the A-1 inventory (Firefox is refused by name: no page document) — through one `SnapshotAsync(Window, …, UseDom:true)` (the picked window by its handle, `WindowHwnd`, so a same-titled window is never read instead; one that closed first is refused by its title), taking the first page that has a `DocumentId` and rendering it with `DomPage` (text plus one scroll hint). `Chars` is the size before `max_chars` cut it; `Truncated` covers that cut **and** a walk the element budget stopped early, whose `Note` names `--max-tree-elements`. `summarize:true` asks the client's model through MCP sampling (`ScrapeSummary` builds the request, 120 s bound): no capability, the stateless HTTP transport, blank text, no answer, or a failure returns the text with a `Note` saying which. Every refusal (`source`, `max_chars`, `url`/`window` against the source, `query` without `summarize`) names its parameter and runs before anything is fetched or walked. E-8: with `source:"dom"`, an `Unavailable` snapshot (the desktop cannot be read) is refused with the session note |
+| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional JSON headers and body; same http/https-only and private-range rejection, checked on every redirect hop (at most 10; an https→http or non-http(s) redirect is returned unfollowed), and a malformed `headers_json` is an `ArgumentException` naming the parameter |
 
 ---
 
@@ -712,23 +712,42 @@ as written. `FileSystemService`'s public constructor uses `Win32FinalPathNative.
 
 ### `WebService` — the fetch, the title, the depth bound
 
-One `HttpClient` per service (and the service is a process singleton; an `internal` constructor
-takes a shorter timeout so a test can prove the timeout path):
+One `HttpClient` per service (and the service is a process singleton; `internal` constructors
+take a shorter timeout, an address-policy predicate and a scripted handler so a test can prove the
+timeout and redirect paths). Its handler has `AllowAutoRedirect = false` and its own `Timeout` is
+infinite: the service follows redirects and enforces the budget itself:
 - **`ValidateUrlAsync` decides the scheme first** (C-5 review F5): anything but `http`/`https` is
   an `ArgumentException` naming the scheme — `HttpClient` would otherwise raise a masked
   `NotSupportedException`, and a scheme with no host resolved `""`, this machine, for the address
-  check. Then the private-address check as before: every resolved address of the host, so a DNS
-  rebind is caught too. Both run before anything is fetched, for `scrape` **and** `http_request`
+  check. Then the private-address check as before: every resolved address of the host (an IP
+  literal is checked as itself), so a DNS rebind is caught too. Both run before anything is
+  fetched, for `scrape` **and** `http_request`, and again for **every redirect hop**
+- **`SendFollowingRedirectsAsync` follows redirects itself**, so a public page cannot bounce the
+  fetch onto a private address: on 300/301/302/303/307/308 with a usable `Location` it validates
+  the next URL (scheme, then address — a refusal names the page that redirected) before requesting
+  it, at most `MaxRedirects` (10; `HttpClient`'s own default was 50) — the 11th is refused before
+  it is sent. Method and body follow `HttpClient`'s rules (301/302 turn POST into a bodiless GET,
+  303 turns anything but GET/HEAD into one, 307/308 keep both); `Authorization` and
+  `Proxy-Authorization` are never re-sent on a hop, a caller's `Cookie` is not sent to another
+  origin, and `Transfer-Encoding`/`Expect` go only with a body. A missing, blank or unparseable
+  `Location` makes the 3xx the answer. https→http, or a hop to a non-http(s) scheme: `scrape`
+  refuses (`InvalidOperationException`), `http_request` returns the 3xx unfollowed. Only a
+  redirect's headers are read (`ResponseHeadersRead`), never its body
+- **One budget per fetch** (100 s by default): a linked `CancellationTokenSource` covers every
+  hop and the final body, not each request, so a chain of slow hops cannot stretch a call to ten
+  times the limit
 - **`ScrapeAsync(url, maxChars, ct)`** reads the response, takes `Title` from AngleSharp's
   `IDocument.Title` (whitespace collapsed, `null` when absent or blank — not a regex, so a
   commented-out tag, an SVG tooltip or a `<title>` inside a script is not the page's title),
-  reports `Url` as the response's request URI (so a redirect is reported at its destination) with
-  any user info stripped and every escape intact (`AbsoluteUri`), converts the HTML with
-  `ReverseMarkdown`, and cuts to `maxChars` through `TextCap` — `Chars` is the length before the
-  cut
-- **Failures are answers, not faults:** a 404 or a refused connection becomes an
-  `InvalidOperationException` naming the URL, and the client's own timeout a `TimeoutException`
-  naming the URL and the seconds waited, so both reach the caller instead of the SDK's masking
+  reports `Url` as the URL that answered after redirects with any user info stripped and every
+  escape intact (`AbsoluteUri`), converts the HTML with `ReverseMarkdown`, and cuts to `maxChars`
+  through `TextCap` — `Chars` is the length before the cut
+- **Failures are answers, not faults:** for `scrape` **and** `http_request`, a refused connection
+  or a name that does not resolve (and, for `scrape`, a 404) becomes an `InvalidOperationException`
+  naming the URL, and the budget running out a `TimeoutException` naming the URL and the seconds
+  waited, so both reach the caller instead of the SDK's masking. `http_request` refuses an
+  invalid method as an `ArgumentException` before any lookup. Every message quotes the URL without
+  its user info
 - **`MaxNestingDepth` (300)** — the parsed tree's depth below `<body>`, measured iteratively with
   an explicit stack (`NestingDepth`), is refused past 300 naming the URL and the limit:
   `ReverseMarkdown` recurses once per level and overflowed the stack near 900, which no `catch`

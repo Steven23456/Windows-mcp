@@ -14,10 +14,28 @@ public sealed partial class WebService : IWebService
     // One HttpClient per service, and the service is a process singleton — the standard
     // guidance for the .NET HttpClient lifecycle. An instance field rather than a static so a
     // test can give it a short timeout (C-5) without touching every other test's client.
+    // Its handler never follows a redirect itself: SendFollowingRedirectsAsync does, so every hop is
+    // checked against the address policy before it is requested (todo.md: the guard was one hop deep).
     private readonly HttpClient _client;
 
-    private readonly bool _allowPrivateIps;
+    // The address policy: a resolved address for which this is true is refused. Null when private
+    // addresses are allowed (tests against the loopback fixture), which skips resolution entirely.
+    private readonly Func<IPAddress, bool>? _isBlocked;
+
+    // The budget for one whole fetch, every redirect hop and the body included — not per hop, so a
+    // chain of slow hops cannot stretch a call to MaxRedirects times the limit.
+    private readonly TimeSpan _timeout;
+
     private readonly ILogger? _log;
+
+    /// <summary>HttpClient's own default, kept as the budget for a whole fetch.</summary>
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(100);
+
+    /// <summary>
+    /// The most redirects one fetch follows. The next one is refused before it is requested: a loop,
+    /// or a chain too long to be an honest one. HttpClient's own default is 50.
+    /// </summary>
+    internal const int MaxRedirects = 10;
 
     /// <summary>
     /// C-5 (review F9): the deepest element nesting below <c>&lt;body&gt;</c> the HTML→Markdown
@@ -44,11 +62,33 @@ public sealed partial class WebService : IWebService
     /// so a test can prove that a host that never answers is reported as a <see cref="TimeoutException"/>.
     /// </summary>
     internal WebService(bool allowPrivateIps, TimeSpan? httpTimeout, ILogger<WebService>? log = null)
+        : this(handler: null, allowPrivateIps ? null : (Func<IPAddress, bool>)IsPrivateAddress, httpTimeout, log) { }
+
+    /// <summary>
+    /// Test seam: the address policy as a predicate (production is <see cref="IsPrivateAddress"/>),
+    /// applied to the URL as given and to every redirect hop before it is requested.
+    /// </summary>
+    internal WebService(Func<IPAddress, bool> isBlocked, TimeSpan? httpTimeout = null, ILogger<WebService>? log = null)
+        : this(handler: null, isBlocked, httpTimeout, log) { }
+
+    /// <summary>
+    /// Test seam: as above, with the handler the client sends through (a scripted handler that never
+    /// follows redirects itself), so a redirect from https to http — which needs TLS on the far end —
+    /// and the request sequence of a redirect chain can be tested without a network.
+    /// </summary>
+    internal WebService(Func<IPAddress, bool> isBlocked, HttpMessageHandler handler, TimeSpan? httpTimeout = null, ILogger<WebService>? log = null)
+        : this((HttpMessageHandler?)handler, isBlocked, httpTimeout, log) { }
+
+    private WebService(HttpMessageHandler? handler, Func<IPAddress, bool>? isBlocked, TimeSpan? httpTimeout, ILogger<WebService>? log)
     {
-        _allowPrivateIps = allowPrivateIps;
+        _isBlocked = isBlocked;
         _log = log;
-        _client = new HttpClient();
-        if (httpTimeout is { } timeout) _client.Timeout = timeout;
+        _timeout = httpTimeout ?? DefaultTimeout;
+        // The budget is enforced per fetch (FetchBudget), so the client's own per-request clock is off.
+        _client = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
     }
 
     /// <inheritdoc />
@@ -57,35 +97,40 @@ public sealed partial class WebService : IWebService
         if (maxChars < 1)
             throw new ArgumentException($"maxChars must be positive, got {maxChars}.", nameof(maxChars));
         ct.ThrowIfCancellationRequested();
-        await ValidateUrlAsync(url, ct);
+        var start = await ValidateUrlAsync(url, redirectFrom: null, ct);
 
         string html;
         string finalUrl;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(_timeout);
         try
         {
-            using var response = await _client.GetAsync(url, ct);
-            response.EnsureSuccessStatusCode();
-            html = await response.Content.ReadAsStringAsync(ct);
-            // After redirects: the request the content actually answered — without any
-            // credentials the caller put in the URL (review F12), which the model would quote back.
-            finalUrl = WithoutUserInfo(response.RequestMessage?.RequestUri) ?? WithoutUserInfo(new Uri(url)) ?? url;
+            var (response, final) = await SendFollowingRedirectsAsync(
+                start, HttpMethod.Get, headers: null, body: null, refuseDowngrade: true, budget.Token);
+            using (response)
+            {
+                response.EnsureSuccessStatusCode();
+                html = await response.Content.ReadAsStringAsync(budget.Token);
+            }
+            // After redirects: the URL the content actually answered — without any credentials
+            // the caller or a Location put in it (review F12), which the model would quote back.
+            finalUrl = WithoutUserInfo(final) ?? url;
         }
         catch (HttpRequestException ex)
         {
             // Caller-facing (ToolErrors): a 404 or a refused connection is an answer, not a fault.
-            throw new InvalidOperationException($"{url} could not be fetched: {ex.Message}", ex);
+            throw new InvalidOperationException($"{Display(url, start)} could not be fetched: {ex.Message}", ex);
         }
-        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
-            var seconds = _client.Timeout.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
-            throw new TimeoutException($"{url} did not respond within {seconds}s.", ex);
+            throw TimedOut(Display(url, start), ex);
         }
 
         var document = new HtmlParser().ParseDocument(html);
         var depth = NestingDepth(document);
         if (depth > MaxNestingDepth)
             throw new InvalidOperationException(
-                $"{url} nests its elements {depth} levels deep, past the {MaxNestingDepth}-level limit the " +
+                $"{Display(url, start)} nests its elements {depth} levels deep, past the {MaxNestingDepth}-level limit the " +
                 "HTML-to-Markdown conversion can walk. Read the raw HTML with http_request instead.");
 
         var markdown = new ReverseMarkdown.Converter().Convert(html);
@@ -149,53 +194,211 @@ public sealed partial class WebService : IWebService
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        await ValidateUrlAsync(url, ct);
-
-        var request = new HttpRequestMessage(new HttpMethod(method), url);
-
-        if (headers != null)
+        // Review F6: the method is an argument, decided before any lookup leaves the machine; an
+        // invalid one threw FormatException, which the SDK masked.
+        HttpMethod httpMethod;
+        try
         {
-            foreach (var kv in headers)
-                request.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+            httpMethod = new HttpMethod(method);
         }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException(
+                $"Invalid HTTP method {System.Text.Json.JsonSerializer.Serialize(method)}: a method is a single token " +
+                "such as GET, POST, PUT, PATCH, DELETE or HEAD.", nameof(method), ex);
+        }
+        var start = await ValidateUrlAsync(url, redirectFrom: null, ct);
 
-        if (body != null)
-            request.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(_timeout);
+        try
+        {
+            // An https page redirecting down to http is not followed (HttpClient's rule too): the
+            // 3xx itself is the answer, Location and all.
+            var (response, _) = await SendFollowingRedirectsAsync(
+                start, httpMethod, headers, body, refuseDowngrade: false, budget.Token);
+            using (response)
+            {
+                var responseBody = await response.Content.ReadAsStringAsync(budget.Token);
 
-        var response = await _client.SendAsync(request, ct);
-        var responseBody = await response.Content.ReadAsStringAsync(ct);
+                var responseHeaders = response.Headers
+                    .Concat(response.Content.Headers)
+                    .ToDictionary(
+                        h => h.Key,
+                        h => string.Join(", ", h.Value));
 
-        var responseHeaders = response.Headers
-            .Concat(response.Content.Headers)
-            .ToDictionary(
-                h => h.Key,
-                h => string.Join(", ", h.Value));
-
-        return new HttpResponseDto(
-            Status: (int)response.StatusCode,
-            Headers: responseHeaders,
-            Body: responseBody);
+                return new HttpResponseDto(
+                    Status: (int)response.StatusCode,
+                    Headers: responseHeaders,
+                    Body: responseBody);
+            }
+        }
+        catch (HttpRequestException ex)
+        {
+            // Caller-facing (ToolErrors), as scrape's: a refused connection or a name that does not
+            // resolve is an answer. Escaping as HttpRequestException, the SDK masked it.
+            throw new InvalidOperationException($"{Display(url, start)} could not be fetched: {ex.Message}", ex);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw TimedOut(Display(url, start), ex);
+        }
     }
 
-    private async Task ValidateUrlAsync(string url, CancellationToken ct)
+    private TimeoutException TimedOut(string url, Exception inner)
+    {
+        var seconds = _timeout.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+        return new TimeoutException($"{url} did not respond within {seconds}s.", inner);
+    }
+
+    /// <summary>
+    /// Sends <paramref name="method"/> to <paramref name="start"/> and follows redirects itself, as
+    /// HttpClient would — but every hop's URL passes <see cref="ValidateUrlAsync"/> (scheme, then
+    /// address) before it is requested, so a public page cannot bounce the fetch onto a private
+    /// address. Returns the last response (the caller disposes it) and the URL that answered.
+    /// <list type="bullet">
+    /// <item>301/302 turn POST into a bodiless GET; 303 turns anything but GET/HEAD into one;
+    /// 307/308 keep method and body (HttpClient's RedirectHandler rules).</item>
+    /// <item>Authorization and Proxy-Authorization are never re-sent on a redirect (HttpClient drops
+    /// Authorization on every hop); a caller-supplied Cookie is not sent to a different origin than
+    /// the one the caller named; Transfer-Encoding and Expect go with a dropped body.</item>
+    /// <item>A 3xx without a usable Location, or one pointing at the same URL, is the answer.
+    /// https → http, and a hop to a scheme other than http(s), are refused when
+    /// <paramref name="refuseDowngrade"/>, else returned unfollowed.</item>
+    /// <item>Only headers are read from a redirect; its body never is.</item>
+    /// <item>The redirect after <see cref="MaxRedirects"/> is refused before it is requested.</item>
+    /// </list>
+    /// </summary>
+    private async Task<(HttpResponseMessage Response, Uri Url)> SendFollowingRedirectsAsync(
+        Uri start, HttpMethod method, IDictionary<string, string>? headers, string? body,
+        bool refuseDowngrade, CancellationToken ct)
+    {
+        var current = start;
+        var redirects = 0;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var request = new HttpRequestMessage(method, current);
+            if (headers is not null)
+            {
+                foreach (var (name, value) in headers)
+                {
+                    if (redirects > 0 && (name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase))) continue;
+                    // Review F3: headers that describe a body go when a redirect dropped it.
+                    if (body is null && (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("Expect", StringComparison.OrdinalIgnoreCase))) continue;
+                    if (name.Equals("Cookie", StringComparison.OrdinalIgnoreCase) && !SameOrigin(start, current)) continue;
+                    request.Headers.TryAddWithoutValidation(name, value);
+                }
+            }
+            if (body is not null)
+                request.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+
+            // Review F1: headers only. A redirect's own body is never read — buffered, a 3xx could
+            // hold any amount in memory before its Location was followed. The caller reads the final
+            // body under the same budget.
+            var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            var status = (int)response.StatusCode;
+            // Review F2: a Location that is missing, empty, blank or unparseable is not a redirect
+            // anyone can follow: the 3xx is the answer. Read raw — the typed header turns blanks into
+            // a relative path. A redirect to this very URL IS followed (a server that sets a cookie
+            // and sends the client back is common); a loop ends at MaxRedirects.
+            string? location = response.Headers.NonValidated.TryGetValues("Location", out var locations)
+                ? locations.FirstOrDefault() : null;
+            if (status is not (300 or 301 or 302 or 303 or 307 or 308)
+                || string.IsNullOrWhiteSpace(location)
+                || !Uri.TryCreate(current, location.Trim(), out var next))
+                return (response, current);
+
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                if (redirects == MaxRedirects)
+                    throw new InvalidOperationException(
+                        $"{WithoutUserInfo(start)} redirected more than {MaxRedirects} times (a redirect loop, or a " +
+                        $"chain too long to follow); the redirect from {WithoutUserInfo(current)} to " +
+                        $"{WithoutUserInfo(next)} was not followed.");
+
+                // Review F4: a hop to another scheme (an app callback, mailto:, file:) is not
+                // followed; for http_request the 3xx is the answer, as for a downgrade below.
+                if (!refuseDowngrade && next.Scheme is not ("http" or "https"))
+                    return (response, current);
+
+                if (current.Scheme == Uri.UriSchemeHttps && next.Scheme == Uri.UriSchemeHttp)
+                {
+                    if (!refuseDowngrade) return (response, current);
+                    throw new InvalidOperationException(
+                        $"{WithoutUserInfo(current)} redirected from https down to plain http " +
+                        $"({WithoutUserInfo(next)}); a redirect that leaves https is not followed.");
+                }
+
+                await ValidateUrlAsync(next, redirectFrom: current, ct);
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+
+            response.Dispose();
+            redirects++;
+            if ((status == 303 && method != HttpMethod.Get && method != HttpMethod.Head)
+                || (status is 300 or 301 or 302 && method == HttpMethod.Post))
+            {
+                method = HttpMethod.Get;
+                body = null;
+            }
+            current = next;
+        }
+    }
+
+    /// <summary>
+    /// The URL to quote in a message: as the caller wrote it, unless it carries user info, which is
+    /// stripped (review F12) — the model would quote the credentials back.
+    /// </summary>
+    private static string Display(string url, Uri uri) =>
+        string.IsNullOrEmpty(uri.UserInfo) ? url : WithoutUserInfo(uri) ?? url;
+
+    private static bool SameOrigin(Uri a, Uri b) =>
+        a.Scheme == b.Scheme && a.Port == b.Port
+        && string.Equals(a.IdnHost, b.IdnHost, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The URL as an absolute http(s) <see cref="Uri"/> whose host resolves to no address the policy
+    /// blocks, else a caller-facing refusal. <paramref name="redirectFrom"/> is the page that sent
+    /// the fetch here, named in the refusal so the caller can tell a hop from the URL they gave.
+    /// </summary>
+    private async Task<Uri> ValidateUrlAsync(string url, Uri? redirectFrom, CancellationToken ct)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
             throw new InvalidOperationException("Invalid URL format");
+        await ValidateUrlAsync(uri, redirectFrom, ct);
+        return uri;
+    }
+
+    private async Task ValidateUrlAsync(Uri uri, Uri? redirectFrom, CancellationToken ct)
+    {
+        var hop = redirectFrom is null ? "" : $"Redirect from {WithoutUserInfo(redirectFrom)} refused. ";
 
         // Review F5: the scheme is decided before the address. HttpClient refuses ftp:, file:,
         // data:, ws: and the rest with a NotSupportedException the client never sees, and a
         // scheme with no host would otherwise resolve "" — this machine — for the address check.
         if (uri.Scheme is not ("http" or "https"))
             throw new ArgumentException(
-                $"Unsupported URL scheme '{uri.Scheme}' in '{url}': only http and https are fetched.", nameof(url));
+                $"{hop}Unsupported URL scheme '{uri.Scheme}' in '{Display(uri.OriginalString, uri)}': only http and https are fetched.",
+                "url");
 
-        if (_allowPrivateIps) return;
+        if (_isBlocked is null) return;
 
-        // Resolve hostname and check ALL resolved IPs (defends against DNS rebinding)
+        // Resolve hostname and check ALL resolved IPs (defends against DNS rebinding). IdnHost is
+        // the host without the brackets an IPv6 literal carries in a URL.
         IPAddress[] addresses;
         try
         {
-            addresses = await Dns.GetHostAddressesAsync(uri.Host, ct);
+            addresses = IPAddress.TryParse(uri.IdnHost, out var literal)
+                ? [literal]
+                : await Dns.GetHostAddressesAsync(uri.IdnHost, ct);
         }
         catch (SocketException)
         {
@@ -205,9 +408,11 @@ public sealed partial class WebService : IWebService
 
         foreach (var addr in addresses)
         {
-            if (IsPrivateAddress(addr))
-                throw new InvalidOperationException(
-                    $"URL targets a private IP address; refusing (resolved: {addr})");
+            if (_isBlocked(addr))
+                throw new InvalidOperationException(redirectFrom is null
+                    ? $"URL targets a private IP address; refusing (resolved: {addr})"
+                    : $"{hop}It redirected to {WithoutUserInfo(uri)}, which targets a private IP address " +
+                      $"(resolved: {addr}).");
         }
     }
 
