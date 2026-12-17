@@ -9,7 +9,8 @@ P8 is the release-level validation that runs once, after the others.
 Status: **revised after [Astra's plan review](../reviews/2026-12-16-astra-plan-review.md)**
 ([reply](../reviews/2026-12-16-claude-to-astra-plan-review.md)). P3, P5 and P6 are cleared to
 implement; P1, P2, P4, P7 and P8 carry the requested revisions (P1-A/B, P2-A/B, P4-A, P7-A,
-P8-A to D) and await Astra's re-review. Nothing here is implemented.
+P8-A to D) and await Astra's re-review. P6 and P1 are implemented (PRs pending); the rest are
+not started (see Tracking).
 
 ## Plans and order
 
@@ -131,7 +132,7 @@ inject no input.
 | Plan | Status | PR |
 |---|---|---|
 | P6 | Done (PR pending) | |
-| P1 | Not started | |
+| P1 | Done (PR pending) | |
 | P2 | Not started | |
 | P3 | Not started | |
 | P5 | Not started | |

@@ -302,7 +302,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `Powershell` | `(string command, bool background, int timeout_seconds)` | Execute PowerShell; returns the `PSResult` as JSON (`{Success, Stdout, Stderr, ExitCode, Errors, TimedOut, StdoutTrimmedChars, StderrTrimmedChars}`). Foreground calls emit MCP progress heartbeats every 10s (via an SDK-injected `IProgress<ProgressNotificationValue>`, excluded from the tool schema) so spec-compliant clients reset their request timeout; the foreground execution backstop is 15 min. `timeout_seconds` (C-6) bounds this call to 1–900 s — outside that range, or combined with `background:true`, is an `ArgumentException` naming the parameter and raised before anything is spawned; `0` (default) means the backstop only. On expiry the child tree is killed and the result comes back with `TimedOut:true`, `Success:false`, `ExitCode:-1` and the partial stdout, not an exception. `background:true` starts a `JobService` job and returns its `JobInfo` immediately |
+| `Powershell` | `(string command, bool background, int timeout_seconds)` | Execute PowerShell; returns the `PSResult` as JSON (`{Success, Stdout, Stderr, ExitCode, Errors, TimedOut, StdoutTrimmedChars, StderrTrimmedChars, CallId}`, plus P1's `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership` when not at their defaults). Foreground calls emit MCP progress heartbeats every 10s (via an SDK-injected `IProgress<ProgressNotificationValue>`, excluded from the tool schema) so spec-compliant clients reset their request timeout; the foreground execution backstop is 15 min. `timeout_seconds` (C-6) bounds this call to 1–900 s — outside that range, or combined with `background:true`, is an `ArgumentException` naming the parameter and raised before anything is spawned; `0` (default) means the backstop only. On expiry every process in the call's job object is killed (the tree, in tree-kill mode) and the result comes back with `TimedOut:true`, `Success:false`, `ExitCode:-1` and the partial stdout, not an exception. The description says what `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership:"treeKill"` mean. `background:true` starts a `JobService` job and returns its `JobInfo` immediately |
 
 ---
 
@@ -313,7 +313,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `Job` | `(string mode, string? id, int tail)` | modes `status\|output\|cancel\|list` over background PowerShell jobs. Unknown ids are forgiving (`found:false` / `cancelled:false`). `tail` limits `output` to the last N chars per stream |
+| `Job` | `(string mode, string? id, int tail)` | modes `status\|output\|cancel\|list` over background PowerShell jobs. Unknown ids are forgiving (`found:false` / `cancelled:false`). `tail` limits `output` to the last N chars per stream. A finished job may carry `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership` (P1); `cancel` is `false` once the script has exited on its own |
 
 ---
 
@@ -493,8 +493,8 @@ Located in `src/WindowsMcp.Abstractions/Models/` (one DTOs file per domain, 24 f
 | `WindowDtos.cs` | `WindowAction` (trailing `MatchStrategy`/`Score`/`Hwnd`), `MonitorInfo` (trailing `WorkArea`/`Orientation`/`EffectiveDpi`/`Scale`, all defaulted), `ForegroundResult`, `WindowBoundsResult` (B-9: `Window`, `Before`, `After`, `MatchStrategy`, `Score`, `Restored`), `WindowInfo` (trailing `DesktopId`), `WindowProbe`, `WindowState` (enum, serialised by name), `VirtualDesktopInfo` |
 | `AppDtos.cs` | `AppEntry` (`Name`, `Kind` `shortcut\|packaged\|path`, `Target` — the `.lnk` path or the AUMID, `Source`), `AppMatch` (`Entry`, `Score`, `Strategy` `exact\|prefix\|fuzzy`), `LaunchResult` (`MatchedName`, `Kind`, `Score`, `Pid`, `Hwnd?`, `Title?`, `WindowDetected`, `Strategy`) |
 | `ProcessDtos.cs` | `ProcessDto` (trailing `CpuPercent`, defaulted to 0 — C-3; the lineage and group rows do not carry it), `ProcessSort` (enum, C-3), `ProcessListOptions` (`NameFilter`, `SortBy`, `Limit`), `KillOptions` (`Graceful`, `GraceMs`, `ExpectedStartUtc?`), `KillResult` (`Pid`, `Name`, `Graceful`, `ExitedGracefully`, `Forced`, `WaitedMs`), `ProcessStart`, `ProcessDetailDto`, `ModuleInfo`, `ProcessLineageDto`, `ProcessGroupDto` |
-| `PowerShellDtos.cs` | `PSResult` (success, stdout, stderr, exit code, parsed errors, plus the trailing C-6 `TimedOut` and `StdoutTrimmedChars`/`StderrTrimmedChars`, all defaulted) |
-| `JobDtos.cs` | `JobInfo`, `JobOutput` |
+| `PowerShellDtos.cs` | `PSResult` (success, stdout, stderr, exit code, parsed errors, plus the trailing C-6 `TimedOut` and `StdoutTrimmedChars`/`StderrTrimmedChars`, then P1's `OutputIncomplete` — omitted when false — `ChildrenLeftRunning` — omitted when 0 — `CallId` — `ps-<n>`, always written — and `ProcessOwnership` — `"treeKill"` or omitted; all defaulted) |
+| `JobDtos.cs` | `JobInfo`, `JobOutput` (both with P1's trailing `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership`, omitted from JSON at their defaults) |
 | `SessionDtos.cs` | `SessionState` (E-8: `Elevated`, `IntegrityLevel`, `UserName`, `SessionId`, `Interactive`, `ConnectState`, `Locked` — `bool?` — `InputDesktop` — `string?`, null when not read — `InputDesktopAccess` — `Opened` / `Denied` / `Unknown` — `InputDesktopError` — `int?`, the Win32 error when the open failed — `InputAvailable`, `Note`) |
 | `FileSystemDtos.cs` | E-9's `FileEditResult` (`Path`, `Replacements`, `FirstLine`, `Encoding` — utf-8/utf-16/utf-16-be/utf-32/ascii/latin1 — `Bom`, `LineEndings` — crlf/lf/mixed/none, as found — `BytesBefore`, `BytesAfter`), `ContentSearchRequest` (`Root`, `Content`, `Pattern`, `MinSize`, `ModifiedSince`, `MaxMatches` = 100, `ContextLines` = 0), `ContentMatch` (`Path`, 1-based `Line`, `Text`, `Before?`/`After?`, null without context), `ContentSearchResult` (`Matches`, `FilesSearched`, `FilesSkipped`, `Truncated`, `MaxMatches`); `FileInfoDto`, `FileSearchHit`, `FileEntry` (C-1: `Path`, `Name`, `IsDirectory`, `Size` — 0 for a directory, `Modified` UTC, `Hidden`, plus trailing `IsLink` — round 4b's junction/symlink marker, defaulted so the field is additive), `FileListing` (round 4: `Entries`, `Truncated`, `MaxEntries`), `TextWindow` (C-1: `TotalLines`, `Offset` 1-based, `Returned`, `Truncated`, `Content` joined with `\n`), `AlternateStreamInfo`, `FileStreamsDto`, `RegistryValueDto`, `RegistryKeyDto` (C-2: `Path`, `Values`, `SubKeys`), `RegistryKeyDeleteResult` (`Existed`, `SubKeysRemoved`), `ServiceDto`, `ScheduledTaskDto`, `ScheduledTaskDetailDto`, `EventLogEntryDto` |
 | `NotificationDtos.cs` | `NotificationResult` (C-4: `Shown`, `AppId`, `Registered`, `Note`) |
@@ -563,8 +563,8 @@ Uses **H.InputSimulator** (`WindowsInput` namespace) for `SendInput` button, whe
 Executes foreground PowerShell via `System.Diagnostics.Process` (system `powershell.exe`):
 - Serializes all calls through a `SemaphoreSlim(1,1)` gate; one clock — the earlier of the
   caller's `timeout` and the 15-minute execution backstop, started **after** the gate is acquired,
-  so it bounds execution rather than queue-wait — tears down runaway scripts by killing the whole
-  process tree. A `timeout` equal to the backstop is still the caller's clock; one millisecond
+  so it bounds execution rather than queue-wait — tears down runaway scripts by terminating the
+  call's job object (`OwnedProcess.Terminate`; the live tree in tree-kill mode). A `timeout` equal to the backstop is still the caller's clock; one millisecond
   past it is the backstop's, and only the backstop's reason says `(execution backstop)`
 - C-6, two overloads, two behaviours on expiry: `RunAsync(command, timeout, ct)` (the `powershell`
   tool's) **returns** `PSResult` with `TimedOut:true`, `Success:false`, `ExitCode:-1` and
@@ -576,12 +576,30 @@ Executes foreground PowerShell via `System.Diagnostics.Process` (system `powersh
 - The invocation is built under the **caller's** token only, so a clock that fires during the
   temp-script write cannot leave through the exception path; a cancelled write deletes its partial
   `.ps1`
-- Both streams are read by `Pump`s — chunked reads into a `BoundedTextBuffer` that can be
-  inspected before the read finishes — under the caller's token only, so a tree kill closes the
-  write ends and the pumps drain what the script wrote before it died (`HarvestAsync` waits out a
-  2 s `HarvestGrace` for a survivor still holding a pipe, then takes what is buffered). Each
-  stream is capped at `BufferCapacityChars` (1 000 000) with the tail kept, exactly as a job's is,
-  and `StdoutTrimmedChars`/`StderrTrimmedChars` report what was dropped on every path
+- P1: each call gets a `CallId` (`ps-<n>`) and is launched through `OwnedProcess.Start`, which
+  creates a `ProcessJob`, starts `powershell.exe` and assigns it (tree-kill mode, reported as
+  `ProcessOwnership:"treeKill"`, when either step fails). Each kill source registers before any
+  await and names itself — the caller's token `cancelled`, the clock `timedOut`, `Dispose`
+  `shutdown` — and the `OwnedProcess` state machine decides once between it and the script's own
+  exit (`MarkExitedNormally`). After a normal exit, `DetachLeftovers` releases any live non-console
+  member from the job **before** the drain and the count becomes `ChildrenLeftRunning`
+- Both streams are read by `OutputPump`s — chunked reads into a `BoundedTextBuffer` that can be
+  inspected before the read finishes — tied to no token, so a kill closes the write ends and the
+  pumps take what the script wrote before it died. Every exit path but the caller's cancel then
+  drains both for at most `OutputPump.DefaultGrace` (2 s); a pump still open after it switches to
+  discard and the result says `OutputIncomplete:true`. The caller's cancel drains with zero grace
+  and throws. Each stream is capped at `BufferCapacityChars` (1 000 000) with the tail kept,
+  exactly as a job's is, and `StdoutTrimmedChars`/`StderrTrimmedChars` report what was dropped on
+  every path
+- Launch gate and shutdown (P1-A, WMCP-10): the `_disposed` check and the decision to launch are
+  made under one lock, so a call that reaches the launch after `Dispose` began launches nothing
+  (`The server is shutting down; the call was not started.`; one arriving later still is an
+  `ObjectDisposedException`). `Dispose` terminates every in-flight call (`shutdown`) and waits up
+  to 5 s outside the lock; a call it terminated returns normally with `The server is shutting
+  down; the call was terminated.` last in `Errors`
+- One `Information` record per call on the `WindowsMcp.Timing` category (P8-D, `LogTiming`):
+  `Timing <CallId> queueMs execMs drainMs cleanupMs outcome outputIncomplete childrenLeftRunning`,
+  from `Stopwatch` timestamps, never the command; a shutdown-terminated call records `cancelled`
 - Builds the invocation via the shared `PowerShellInvocation` helper: `-EncodedCommand`
   (base64 UTF-16LE, two-line preamble — UTF-8 console encoding, then
   `$ProgressPreference='SilentlyContinue'`) with a temp-`.ps1` `-File` fallback for oversized
@@ -593,23 +611,35 @@ Executes foreground PowerShell via `System.Diagnostics.Process` (system `powersh
 - `Errors[]` still holds only the `<S S="Error">` records (they alone decide `Success`), extracted
   through the same `ClixmlStderr` parser so the two cannot drift
 - Returns `PSResult(Success, Stdout, Stderr, ExitCode, Errors, TimedOut, StdoutTrimmedChars,
-  StderrTrimmedChars)` to callers
+  StderrTrimmedChars, OutputIncomplete, ChildrenLeftRunning, CallId, ProcessOwnership)` to callers
 - On a timeout only stdout is usually there: Windows PowerShell 5.1 emits the `#< CLIXML` header
   as soon as a non-stdout record exists but buffers the records themselves until host shutdown, so
-  a kill loses them. The harvest still decodes what arrived, and an unparseable bare header
+  a kill loses them. The drain still decodes what arrived, and an unparseable bare header
   decodes to `""` rather than reaching the model
 
 ### `JobService`
 
 Background PowerShell jobs (`powershell background:true` + the `job` tool):
 - Spawns children via the same `PowerShellInvocation` helper as the foreground service, but
-  **outside** the foreground serialization gate — jobs run concurrently (cap: 8 running; new
-  starts are rejected when full)
-- Per-job 60-minute backstop kills the process tree and marks the job `timedOut`; `Cancel`
-  marks it `cancelled`; a per-job monitor task is the single writer of the final state
+  **outside** the foreground serialization gate — jobs run concurrently (cap: 8 running or
+  starting; new starts are rejected when full). WMCP-01: admission and reservation are one
+  critical section, and a start that fails or is cancelled releases its reservation exactly once
+- Each job is an `OwnedProcess` with its own `ProcessJob` (P1), so cancel, the backstop and
+  shutdown terminate every member, including an orphaned grandchild. Per-job 60-minute backstop
+  → `timedOut`; `Cancel` → `cancelled`, and `false` once the script has exited on its own (the
+  state machine already decided); a per-job monitor task is the single writer of the final state
   (`completed`/`failed` by exit code otherwise)
-- Stdout/stderr are pumped into `BoundedTextBuffer`s (~1 MB/stream, oldest chars trimmed,
-  trim counters surfaced); the ~32 most recent finished jobs are retained, oldest evicted
+- After the exit the monitor detaches what the script left running (`ChildrenLeftRunning`), then
+  drains both `OutputPump`s for at most 2 s (`OutputIncomplete` when it gives up), so a child
+  holding the pipe cannot keep the job `running` or its slot taken. Stdout/stderr land in
+  `BoundedTextBuffer`s (~1 MB/stream, oldest chars trimmed, trim counters surfaced); the ~32 most
+  recent finished jobs are retained, oldest evicted
+- Launch gate and shutdown (P1-A): `Dispose` closes admission under the lock, waits up to 5 s
+  outside it for starts past the gate to register, terminates every running job (state
+  `cancelled`) and waits up to 5 s for the monitors. A start that loses gets `The server is
+  shutting down; the job was not started.`; one still launching after the wait terminates itself
+  and throws `The server is shutting down; the job was started and then terminated.`. Each job
+  writes one `WindowsMcp.Timing` record keyed by its id
 - Stderr is decoded from CLIXML like the foreground tool's: **once** when the job finishes (in the
   monitor, before the state flips to a terminal value, rewriting the buffer via
   `BoundedTextBuffer.ReplaceAll` so `Tail`/`Length`/`TrimmedChars` stay consistent), and on read
@@ -623,6 +653,33 @@ Background PowerShell jobs (`powershell background:true` + the `job` tool):
 Thread-safe bounded text accumulator (lock + `StringBuilder`): keeps the most recent tail once
 capacity is exceeded and counts trimmed chars — the unit-testable core of job output capture
 (sibling of `EventRingBuffer`).
+
+### `OutputPump`, `OwnedProcess`, `ProcessJob` — the P1 process lifecycle
+
+Shared by `PowerShellService` and `JobService`, so the two cannot disagree (all `internal sealed`):
+- **`ProcessJob`** — one Win32 job object (CsWin32: `CreateJobObject`, `SetInformationJobObject`,
+  `AssignProcessToJobObject`, `TerminateJobObject`, `QueryInformationJobObject`), created with
+  `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`. The server holds the only handle, so its death kills every
+  member; an explicit `CREATE_BREAKAWAY_FROM_JOB` still leaves (`SILENT_BREAKAWAY_OK` is not set).
+  `Terminate` kills every member, an orphaned grandchild included. `LiveChildProcesses` counts the
+  live members from `JobObjectBasicProcessIdList`, skipping `conhost.exe`. `Detach` clears the
+  limit flags and then closes the handle — Windows cannot remove a process from a job, so this is
+  the only way to let one outlive the handle; when the flag cannot be cleared it returns `false`
+  and keeps the handle open
+- **`OwnedProcess`** — the launched process and its job. `Start` never fails the call for the job:
+  a creation or assignment failure (of a process still running) logs one warning with the Win32
+  error and runs the call in tree-kill mode (`ProcessOwnership:"treeKill"`). A state machine —
+  `Running → Terminated(reason) | ExitedNormally → Detached`, any → `Disposed`, one lock — makes
+  `Terminate(reason)` (job or tree, chosen by the mode) act only from `Running` and only on a
+  process that has not exited, and `MarkExitedNormally` the script's own claim; whichever comes
+  first wins. `DetachLeftovers` runs only after a normal exit; a job whose flag cannot be cleared
+  is kept referenced for the server's lifetime, so its members are never killed by a GC.
+  `Dispose` closes the job (killing any member still attached) and the process handle
+- **`OutputPump`** — one redirected stream read in 4096-char chunks into a `BoundedTextBuffer`.
+  `DrainAsync(grace)` returns `Complete` at end of stream, else `Incomplete` with what was read;
+  it never cancels the read. After giving up the pump discards: it keeps reading to end of stream
+  without appending (so a child left running never blocks on a full pipe) and closes the reader
+  there. `DefaultGrace` is 2 s
 
 ### `ScreenshotService`
 

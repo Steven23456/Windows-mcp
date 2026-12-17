@@ -232,6 +232,15 @@ failure modes, and each fix was scoped to the reported symptom.
   trust matters — most Windows components are catalog-signed, not embedded-signed.
 - **WinRT async in PowerShell** (PowerShellService): never call `GetResults()` directly; resolve
   via `AsTask().Wait(-1)`.
+- **Process lifecycle (P1):** every `powershell` call and background job is an `OwnedProcess` in
+  its own `ProcessJob` (Win32 job object, `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`; the job-object APIs
+  are in `NativeMethods.txt`). `OwnedProcess.Terminate(reason)` is the only kill path (timeout,
+  backstop, caller cancel, `job cancel`, shutdown), and its state machine decides once against the
+  script's own exit. A normal exit detaches what is left running **before** the 2 s `OutputPump`
+  drain and never kills it (decision 1). Never read a child's stream without the drain bound, and
+  never cancel a pump's read: after the drain gives up it discards to end of stream, so a leftover
+  child cannot block on a full pipe. A failed job create/assign runs the call in tree-kill mode
+  (`ProcessOwnership:"treeKill"`); it never fails the call.
 
 ## Windows Defender / cold-start
 

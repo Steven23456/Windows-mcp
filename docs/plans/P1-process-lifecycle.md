@@ -374,4 +374,67 @@ nesting before Windows 8; Windows 10+ nests), log once to stderr and fall back t
 
 ## Experiment results
 
-*(Filled in by step 0.)*
+Run on 2026-12-16 on the development box (Windows 11, Windows PowerShell 5.1). Scripts in the
+session scratchpad, not committed; the fixture became `tests/WindowsMcp.Tests/Assets/pipe-holding-fixture.ps1`.
+
+- **P1-X1 (the fixture is reliable).** `cmd /c "start /b powershell ... Start-Sleep 20"` plus a
+  CIM poll for the marker printed `FIXTURE-CHILD pid=… created=…` 20 of 20 runs. Stdout reached
+  end-of-stream 19.5-19.6 s after the parent exited: the grandchild holds the pipe.
+- **P1-X2 (tree kill misses the orphan).** `Kill(entireProcessTree:true)` on a parent that has
+  already exited leaves the `start /b` grandchild alive. A job object is required.
+- **P1-X3 (how to stop a reader).** A pending `StreamReader.ReadAsync(buffer, ct)` on the
+  redirected pipe throws `OperationCanceledException` about 1.0 s after `ct` fires.
+  `Process.Dispose` does not complete the read. `OutputPump` therefore stops its reader through
+  its own token, and abandons a reader that ignores it.
+- **P1-X4 (stdio concurrency).** Not run: its outcome does not change the fix.
+- **P1-X5 (job-object lifetime).** A job with `KILL_ON_JOB_CLOSE` kills the child and its
+  `start /b` grandchild when the owner is killed with `taskkill /F`. Clearing the flag with
+  `SetInformationJobObject` and then closing the handle lets the child survive a later owner kill.
+
+Found while writing the RED tests:
+
+- **Console hosts are job members.** A child started with its own console brings a
+  `conhost.exe` into the job, and the script's own conhost can still be exiting just after the
+  script does. The raw `ActiveProcesses` count would report a child that is not there and detach
+  for nothing. `childrenLeftRunning` and the detach decision count the job's live members from
+  `JobObjectBasicProcessIdList`, excluding `conhost.exe`.
+- **Redirecting a child to `NUL` does not release the pipe.** `start /b … >NUL 2>NUL <NUL` still
+  held the pipe for 19.5 s, because the child inherits every inheritable handle whatever its own
+  standard handles are. The "closes the pipe, stays alive" fixtures use
+  `Start-Process -WindowStyle Hidden` instead (no inherited handles); the rows above that say
+  "redirected to `NUL`" mean that variant.
+- **JSON names.** The new fields follow the records' existing PascalCase serialization
+  (`OutputIncomplete`, `ChildrenLeftRunning`, `CallId`, `ProcessOwnership`); the camelCase
+  spellings in this plan are the same fields.
+
+## As built (0.7.5)
+
+Where the code differs from the steps above, the code is what shipped:
+
+- **The review rounds added three mechanisms.** `Services/OwnedProcess.cs` (not in the file list)
+  holds the process and its `ProcessJob` for both services and is a state machine: `Running →
+  Terminated(reason) | ExitedNormally → Detached`, any → `Disposed`, under one lock. The script's
+  own exit (`MarkExitedNormally`) and every kill source (clock, backstop, caller cancel,
+  `job cancel`, shutdown) are decided once, and `OwnedProcess.Terminate(reason)` is the single
+  termination path that step 4 calls `TerminateOwned(job)`. A normal exit **detaches** what is
+  still alive **before** the drain, not after it, so a kill source or a server death during the
+  2 s cannot reach it. And the drain never cancels the read: after it gives up, `OutputPump`
+  switches to **discard**, reading on to end of stream without appending, so a child left running
+  never blocks on a full pipe, and closes our end there. This replaces step 1's "stop the reader"
+  options and the P1-X3 conclusion that the pump stops its reader through a token. The constant
+  is `OutputPump.DefaultGrace` (2 s), not `OutputDrainGrace`.
+- **`BREAKAWAY_OK`.** The job is created with `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`, so a script's
+  explicit `CREATE_BREAKAWAY_FROM_JOB` still succeeds as before P1; `SILENT_BREAKAWAY_OK` is not
+  set, so plain `Start-Process` children stay in the job.
+- **`job cancel` after a normal exit returns `false`**, even while the job is still `running`
+  through its drain: the state machine has already recorded the exit, and what the script left
+  running is not the job's to kill (decision 1).
+- **A caller's cancel during the drain after a normal exit returns the completed result**
+  instead of killing anything or throwing; only a cancel that wins before the exit throws.
+- **The shutdown timing outcome is `cancelled`.** A `powershell` call that shutdown terminated
+  records `outcome=cancelled` (its result still carries `The server is shutting down; the call
+  was terminated.`), and a job terminated by shutdown ends in state `cancelled`.
+- **Version 0.7.5**, not 0.7.4 (plan verification step 4): P6 took 0.7.4.
+- **Live acceptance 2** returned `ChildrenLeftRunning:2` with `OutputIncomplete` absent: the
+  MSBuild and compiler server nodes stayed alive but did not hold the pipe. The live results are
+  rows POWERSHELL-11, POWERSHELL-12, JOB-11 and JOB-12 in `docs/testing/e2e-test-plan.md`.
