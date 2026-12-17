@@ -99,6 +99,7 @@ internal static class WindowsMcpHost
             });
         }
 
+        services.AddSingleton<IDesktopCoordinator, DesktopCoordinator>();   // P4-A: one desktop interaction at a time, both transports
         services.AddSingleton<IInputService, InputService>();
         services.AddSingleton<IScreenshotService, ScreenshotService>();
         services.AddSingleton<IOcrService, OcrService>();

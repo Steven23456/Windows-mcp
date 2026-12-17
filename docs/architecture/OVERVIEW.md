@@ -20,7 +20,7 @@ The primary goal of Windows-MCP is to provide AI agents with the ability to:
 | Feature | Description |
 |---------|-------------|
 | **Native Windows Integration** | Direct access to Windows UI Automation API via `FlaUI.UIA3` |
-| **Dependency Injection** | All 41 services are singleton-scoped, registered in `Hosting/WindowsMcpHost.AddWindowsMcp` via `Microsoft.Extensions.Hosting` |
+| **Dependency Injection** | All 42 services are singleton-scoped, registered in `Hosting/WindowsMcpHost.AddWindowsMcp` via `Microsoft.Extensions.Hosting` |
 | **Source-Generated Tool Discovery** | `[McpServerTool]` attributes are discovered at compile time by the MCP SDK source generator |
 | **Annotated Tools** | Every tool declares a title and all four MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so clients can auto-approve reads and confirm destructive calls |
 | **Interface-Driven Architecture** | Every service backed by an `IXxxService` interface in a separate Abstractions assembly |
@@ -29,7 +29,8 @@ The primary goal of Windows-MCP is to provide AI agents with the ability to:
 | **Dual Transport** | stdio (default) or Streamable HTTP/HTTPS on a TCP port, gated by a bearer API key — opt-in via `--transport http` |
 | **Tool Filter** | `--tools`, `--exclude-tools` and named `--toolset`s (`ui`, `files`, `admin`, `forensics`; env `WINDOWSMCP_TOOLS` / `_EXCLUDE_TOOLS` / `_TOOLSET`) serve a subset of the 71 tools on either transport (S-1 / E-10, `Hosting/Toolsets.cs`); a filtered tool is absent from the tool list and from `sequence`. By name, not capability: excluding `powershell` leaves `start_process`, `launch`, `scheduled_task` and `service` |
 | **Act and Observe** | `click`, `type`, `key`, `shortcut`, `scroll`, `drag` and `interact_element` take `observe` (`none` default \| `foreground` \| `window`) and `settle_ms`: after the action the tool waits, takes a snapshot — including the observed process's open menus, dropdowns and tooltips — and appends it to the same result, so one UI step is one call (E-5, `Tools/Observation.cs`) |
-| **Batched UI Steps** | `sequence` runs up to 20 allowlisted input, UI Automation and wait steps in one call, validated whole before the first runs and stopping at the first failure, unsatisfied `wait_for`, failed `assert_element` or takeover (E-6, `Tools/SequenceTools.cs`) |
+| **Batched UI Steps** | `sequence` runs up to 20 allowlisted input, UI Automation, wait and (P4) `focus` / `switch_to_window` steps in one call, validated whole before the first runs and stopping at the first failure, unsatisfied `wait_for`, failed `assert_element`, failed activation or takeover (E-6, `Tools/SequenceTools.cs`) |
+| **One Actor at a Time** | Every tool call that changes focus or the foreground, or injects input, holds the `IDesktopCoordinator` lease for its whole call (P4-A, strict FIFO across callers on both transports, re-entrant inside a `sequence`); a queued call waits up to 30 s and then gets a "desktop is busy" error with nothing performed. Observations never wait for it |
 | **Server Instructions** | The `initialize` result carries a sub-2 000-character playbook (`Hosting/ServerInstructions.cs`) on both transports — the snapshot → act → confirm loop and the safety rails — so a client without the plugin skill still gets them |
 | **Visible Control** | While a tool drives the mouse or keyboard, a person at the machine sees a ring around the pointer and a banner naming the takeover hotkey (default Ctrl+Alt+Shift+Backspace); pressing it hides them and the agent's next result says so. Never in a capture, never refuses or blocks anything — only a `sequence` batch stops before its next step; `--control-indicator off` turns it off |
 
@@ -91,11 +92,11 @@ Windows-MCP exposes **71 MCP tools** across 20 tool classes:
 |------|---------|
 | `Click` | Click at coordinates *or* on a snapshot element (`element_id` → its centre): left/right/middle, single/double/triple, `clicks:0` = hover only; `modifiers` (`ctrl`/`shift`/`alt`, e.g. `shift` for a range select, `ctrl` to add to a selection) are held around the click and always released |
 | `Drag` | Drag from a point, an element, or the current cursor to a point or an element — a nudge past the drag threshold then `steps` interpolated moves over `duration_ms` |
-| `Hover` | Hover cursor at coordinates with optional duration |
-| `Type` | Type into a target (`x`/`y`, `element_id`) or the focused input: optional `clear`, `caret` (start/end), `press_enter`; keys or a clipboard paste for long text |
+| `Hover` | Hover cursor at coordinates with an optional dwell (`duration_ms` 0-10000) |
+| `Type` | Type into a target (`x`/`y`, `element_id`) or the focused input: optional `clear`, `caret` (start/end), `press_enter`, `pace_ms` (0-1000); keys or a clipboard paste for long text. The paste borrows the clipboard only when it holds text or nothing (P4): a newer value copied during the paste is kept, and `clipboardRestored` / `clipboardNote` say what happened |
 | `Key` | Press one key: a character (`a`, `7`, `/`), `f1`-`f24`, or a name (enter, tab, esc, arrows, win, printscreen, …); `repeat` (1-100) presses it N times in one call, or `hold_ms` (0-10000) holds a non-modifier key down and releases it |
 | `Shortcut` | Press a chord (`ctrl+c`, `ctrl+shift+s`, `win+r`); a single key such as `win` also works |
-| `Scroll` | Scroll the mouse wheel (up/down/left/right) at a point, an element's centre, or wherever the cursor is; `shift_wheel` for sideways scrolling with the vertical wheel |
+| `Scroll` | Scroll the mouse wheel (up/down/left/right, `amount` -100 to 100 notches) at a point, an element's centre, or wherever the cursor is; `shift_wheel` for sideways scrolling with the vertical wheel |
 | `Wait` | Pause for `seconds` (more than 0, at most 60) in-process, instead of a PowerShell sleep; returns `{"waited": seconds}` |
 | `MultiSelect` | Click a JSON array of `{x,y}` / `{element_id}` targets in one call with Ctrl held for the whole batch (`ctrl:false` to click without it); every target is resolved before the first click, and the batch stops at the first failure reporting `failedIndex`/`error` with the results so far |
 | `MultiEdit` | Click and type a JSON array of entries — a target plus `text` and the optional `clear`/`press_enter` — through the same path as `type`; same resolve-first and stop-at-first-failure rules, `method` per entry |
@@ -243,7 +244,7 @@ the result, never an error.
 ### Sequence Tool (`SequenceTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Sequence` | Run up to 20 UI steps in order in one call (E-6): `steps_json` is a JSON array of `{"tool", "args"}` steps drawn from `click`, `type`, `key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element` only, each run through that tool's own method. The whole array is validated before step 0; the batch stops at the first step that throws, a `wait_for` not satisfied, an `assert_element` not `PASS`, or a takeover between steps, returning `{count, completed, results, failedIndex, error, stoppedBy}`. `observe:foreground` appends one snapshot after the batch; `observe:window` is refused |
+| `Sequence` | Run up to 20 UI steps in order in one call (E-6): `steps_json` is a JSON array of `{"tool", "args"}` steps drawn from `click`, `type`, `key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element`, `focus`, `switch_to_window` only, each run through that tool's own method. The whole array, each step's argument values included, is validated before step 0; the batch holds the desktop lease for its whole run and stops at the first step that throws, a `wait_for` not satisfied, an `assert_element` not `PASS`, a `focus` / `switch_to_window` whose window did not become the foreground, or a takeover between steps, returning `{count, completed, results, failedIndex, error, stoppedBy}`. `observe:foreground` appends one snapshot after the batch; `observe:window` is refused |
 
 ## Core NuGet Dependencies
 

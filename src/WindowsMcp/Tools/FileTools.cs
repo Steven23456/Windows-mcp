@@ -14,11 +14,15 @@ public sealed partial class FileTools
     private readonly IInputService _input;
     private readonly IFileStreamService _streams;
 
-    public FileTools(IFileSystemService fs, IInputService input, IFileStreamService streams)
+    /// <summary>P4-A: file_dialog types, so it holds a lease from this; the private one when constructed directly.</summary>
+    private readonly IDesktopCoordinator _desk;
+
+    public FileTools(IFileSystemService fs, IInputService input, IFileStreamService streams, IDesktopCoordinator? coordinator = null)
     {
         _fs = fs;
         _input = input;
         _streams = streams;
+        _desk = coordinator ?? new Services.DesktopCoordinator();
     }
 
     [McpServerTool(Title = "Search files", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Search for files. root: starting directory. pattern: glob (e.g. '*.txt'). min_size: bytes. " +
@@ -265,10 +269,13 @@ public sealed partial class FileTools
     }
 
     [McpServerTool(Title = "Type into file dialog", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Type a file path into a focused open/save dialog.")]
+    [DesktopAction]
     public async Task<string> FileDialog(
-        [Description("File path to type into the active open/save dialog")] string path)
+        [Description("File path to type into the active open/save dialog")] string path,
+        CancellationToken ct = default)
     {
-        await _input.TypeAsync(path);
+        using var lease = await _desk.AcquireAsync("file_dialog", ct);
+        await _input.TypeAsync(path, ct);
         return "typed path into focused dialog";
     }
 

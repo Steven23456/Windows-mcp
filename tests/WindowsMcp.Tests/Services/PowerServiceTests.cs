@@ -63,6 +63,80 @@ public class PowerServiceTests
         native.Calls.Should().Equal(expected, "the privilege is enabled BEFORE ExitWindowsEx, and nothing else is called");
     }
 
+    // ---- review N5 (round 3): Actions and ExecuteAsync are one list ------------------------------
+
+    public static TheoryData<string> ListedActions => new(PowerService.Actions);
+
+    [Theory]
+    [MemberData(nameof(ListedActions))]
+    public async Task Every_listed_action_is_handled_by_ExecuteAsync(string action)
+    {
+        // CheckAction (run before the lease) accepts exactly PowerService.Actions; each must then be a
+        // case ExecuteAsync handles, with one terminal native call - never the unknown-action refusal.
+        var native = new FakePowerNative();
+
+        await new PowerService(native).ExecuteAsync(action);
+
+        native.Calls.Where(c => c != "privilege").Should().ContainSingle("{0} makes exactly one power call", action);
+    }
+
+    /// <summary>The (Name, Run) entries of PowerService's one dispatch table, read by reflection.</summary>
+    private static (string Name, Func<IPowerNative, (bool Ok, int Error)> Run)[] DispatchTable()
+    {
+        var field = typeof(PowerService).GetField("Table", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        field.Should().NotBeNull("PowerService keeps one action -> native-call table that Actions and ExecuteAsync both come from");
+        var table = field!.GetValue(null) as (string Name, Func<IPowerNative, (bool Ok, int Error)> Run)[];
+        table.Should().NotBeNull("the table is (string Name, Func<IPowerNative, (bool Ok, int Error)> Run)[]");
+        return table!;
+    }
+
+    [Fact]
+    public void Actions_and_the_dispatch_table_are_the_same_list()
+    {
+        // Review N5 (round 3): one source of truth. Every table key is a listed action and every listed
+        // action is a table key - in the same order, each once - so CheckAction (before the lease) and
+        // ExecuteAsync (after it) can never disagree.
+        var names = DispatchTable().Select(t => t.Name).ToArray();
+
+        names.Should().Equal(PowerService.Actions);
+        names.Should().OnlyHaveUniqueItems();
+        names.Should().OnlyContain(n => n == n.ToLowerInvariant(), "ExecuteAsync lower-cases the caller's action before the lookup");
+    }
+
+    [Fact]
+    public void Each_dispatch_entry_makes_exactly_one_power_call()
+    {
+        foreach (var (name, run) in DispatchTable())
+        {
+            var native = new FakePowerNative();
+
+            var (ok, _) = run(native);
+
+            ok.Should().BeTrue();
+            native.Calls.Where(c => c != "privilege").Should().ContainSingle("{0} makes exactly one power call", name);
+        }
+    }
+
+    [Theory]
+    [InlineData("restart")]
+    [InlineData("standby")]
+    [InlineData("suspend")]
+    [InlineData("poweroff")]
+    [InlineData("logout")]
+    [InlineData("signout")]
+    [InlineData("unlock")]
+    [InlineData("hybrid")]
+    public async Task ExecuteAsync_refuses_a_plausible_action_that_is_not_listed(string action)
+    {
+        var native = new FakePowerNative();
+
+        Func<Task> act = () => new PowerService(native).ExecuteAsync(action);
+
+        await act.Should().ThrowAsync<ArgumentException>();
+        native.Calls.Should().BeEmpty();
+        FluentActions.Invoking(() => PowerService.CheckAction(action)).Should().Throw<ArgumentException>("the pre-lease check agrees");
+    }
+
     // ---- the OS refuses: a caller-facing refusal carrying the action and the reason ----------
 
     [Theory]

@@ -1258,6 +1258,60 @@
   note (that a per-user override was not checked, or which SID's registration it is), not as
   `[UNVERIFIED]`. Tests: `StartupFlagsTests`, `StartupFlagsReviewTests`,
   `StartupReportRendererTests` (all new), `StartupHelpersTests`, `StartupReportServiceTests`.
+- **One desktop interaction at a time: `IDesktopCoordinator`** (P4-A, plan P4 decision 12; still
+  71 tools, one new service, 41 → 42 singletons; closes parity D-28). Client A could focus an
+  editor, client B a terminal, and A's keystrokes then landed in the terminal; nothing ordered two
+  callers' input, focus changes or held keys. The new `Services/DesktopCoordinator.cs` singleton,
+  registered in `Hosting/WindowsMcpHost.AddWindowsMcp` and so shared by both transports, grants
+  one lease at a time in strict arrival order (an explicit `TaskCompletionSource` queue, not
+  `SemaphoreSlim`). Every tool call that changes focus or the foreground, or injects input, holds
+  it for its **whole** call, its focus step, settle and observation included: `click`, `drag`,
+  `hover`, `type`, `key`, `shortcut`, `scroll`, `multi_select`, `multi_edit`, `interact_element`,
+  `file_dialog`, `focus`, `switch_to_window`, `launch`, `start_process`, `power_action`, `window`
+  `minimize`/`maximize`/`restore`/`close`/`move`/`resize`/`set_bounds`, `clipboard` `set`, and a
+  whole `sequence`. They are marked with the new `[DesktopAction]` attribute
+  (`Tools/DesktopActionAttribute.cs`). Observations (`snapshot`, `screenshot`, `find_element`,
+  `wait_for`, `clipboard` `get`, …) take none and stay concurrent. A call that already holds the
+  lease gets a nested no-op one (an `AsyncLocal`), so `sequence` steps never wait on their own
+  batch. A queued call honours its token and waits at most 30 s, then fails with a caller-facing
+  `TimeoutException`: `the desktop is busy with another call (<action>, running for N s); nothing
+  was performed. …`. Every argument refusal that needs no lookup runs **before** the lease, so a
+  bad call comes back at once instead of queueing. The lease is released after the tool's own key
+  and button releases, on success, failure, cancellation and takeover. **Not across calls, by
+  decision:** a `focus` in one call does not protect a `type` in the next; the `focus`/`sequence`
+  `[Description]`s and the server instructions (`Hosting/ServerInstructions.cs`, still under 2 000
+  characters) say to put dependent steps in one `sequence`. New `IDesktopCoordinator`
+  (`AcquireAsync(action, ct)` → `DesktopLease`, `Models/DesktopLease.cs`); the tool classes that
+  act take it as an optional constructor argument. Tests: `DesktopCoordinatorTests`,
+  `PreLeaseValidatorTests` (both new), `SequenceToolsTests`, `ObservationToolsTests`.
+- **`sequence` runs `focus` and `switch_to_window` steps** (P4-A; the allowlist grows from 10 to 12
+  tools). The focus change the input steps depend on can now be in the same batch, under the same
+  lease. A `focus` or `switch_to_window` step whose window did not become the foreground stops the
+  batch (`stoppedBy:"focus"` or `"switch_to_window"`, error `… activation failed; '<title>' did
+  not become the foreground window, so the remaining steps were not run.`), so no later input
+  lands in the wrong window; one that throws (no window matching) is `stoppedBy:"error"` with the
+  error prefixed `activation failed for <hwnd N | 'title'>: `. `hwnd` binds as a JSON whole number
+  (`long`). A `SequenceTools` built without the window services refuses an activation step at
+  parse (`Tools/SequenceSteps.cs`, `Tools/SequenceTools.cs`). Tests: `SequenceToolsTests`,
+  `SequenceStepsTests`, `SequenceSurfaceTests`, `SequenceServedTests`.
+- **`type` reports `clipboardNote`, and its paste keeps the clipboard out of history** (WMCP-04,
+  plan P4; additive). `TypeResult` gains a trailing, defaulted `ClipboardNote`: why the clipboard
+  was not borrowed or not put back (`clipboard held non-text content; typed instead of pasting`,
+  `clipboard holds protected content; typed instead of pasting`, `clipboard text could not be
+  read; typed instead of pasting`, `the clipboard changed during the paste; left as is`, an open
+  or restore failure), null otherwise. **Privacy:** the text the paste puts on the clipboard, and
+  the previous text it puts back, carry the three Windows clipboard-history exclusion formats —
+  `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 and
+  `CanUploadToCloudClipboard` = 0, each a zeroed DWORD — so neither is added to clipboard history
+  (Win+V), synced to the cloud clipboard or passed to clipboard monitors that honour them, and a
+  restore does not add the user's text to history a second time. The `clipboard` tool's `set` does
+  not add them. New `IClipboardService` members `SequenceNumber`, `HoldsOnlyText`, `IsEmpty`,
+  `BorrowForPaste` → `ClipboardLease?` and `ReturnAfterPaste` → `ClipboardReturn`
+  (`Models/ClipboardDtos.cs`), over the internal `IClipboardNative` seam
+  (`Services/IClipboardNative.cs`). Tests: `ClipboardServiceTests` (Unit over
+  `FakeClipboardNative`; the real-clipboard rows are `UIAutomation`), `ClipboardStationTests`
+  (new, Integration: the real Win32 borrow and return in a child process on a private window
+  station), `InputServiceTypeTests`.
 
 ### Changed
 
@@ -1834,6 +1888,36 @@
   readable profiles.
 - **Version 0.11.0** (plan P7; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
   summary layout change and the `Trusted` type change.
+- **`type`'s `clipboardRestored` is `null` when the clipboard was not borrowed** (WMCP-04, plan
+  P4; **meaning change**). It was `false` both for "the clipboard held no text" and for "the
+  restore failed". Now `true` means the clipboard holds what it held before the paste (or is empty
+  again), `false` means it does not and `clipboardNote` says why, and `null` means no paste
+  borrowed it. A clipboard holding an image, files, rich text, text someone else marked as
+  protected, or unreadable text is **not borrowed**: the text is typed key by key instead (slower
+  for long text) and `method` is `keys`. That keyed fallback types like keys mode (`\n` as Enter,
+  `\t` as Tab, `pace_ms` apart). The `type` `[Description]` states the `null` meaning, that
+  non-text, protected or unreadable clipboard content is never borrowed, that a value copied during
+  the paste is kept, and that the paste text is kept out of clipboard history and cloud sync; the
+  `sequence` `[Description]` says a value the step's tool would refuse is refused at parse.
+- **New bounds on input parameters** (plan P4 review F4; **behaviour change**; closes parity D-50).
+  `type` `pace_ms` must be 0–1000 (`pace_ms must be between 0 and 1000, got N`; it was "0 or
+  more"), `hover` `duration_ms` 0–10000 (a negative value used to be accepted), and `scroll`
+  `amount` -100 to 100 notches (`int.MinValue` refused). `drag` refuses `button:"middle"` at the
+  tool, before anything is resolved.
+- **Argument refusals come before the desktop lease, and some messages changed** (plan P4 review
+  F7). A refused call returns at once even while another call holds the desktop. Callers may see:
+  `scroll` checks the direction before `shift_wheel`, and the message is now `Invalid direction:
+  '<d>'; expected up|down|left|right`; `start_process` with a null or blank `command` is refused
+  naming `command`; a null `action` on `interact_element` or `power_action` is an
+  `ArgumentException` (it was a masked fault). `PowerService` builds its action list and its
+  dispatch from one table (`PowerService.CheckAction`).
+- **`sequence` checks every step's values before step 0** (plan P4 review N4). Each step's bound
+  arguments go through that tool's own refusals (`InputTools.CheckClick`/`CheckType`/`CheckKey`/
+  `CheckScroll`/`CheckDrag`, `UIAutomationService.CheckInteract`), so `pace_ms:5000` or an unknown
+  `direction` in step 3 refuses the batch with `steps_json[3]: <tool>: <the tool's message>` and
+  nothing is performed.
+- **Version 0.12.0** (plan P4; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `clipboardRestored` meaning change, the new parameter bounds and the desktop lease.
 
 ### Removed
 
@@ -1973,6 +2057,50 @@
   flattened only in driver lines, and are now flattened in every flagged line and in the text
   format's scheduled-task lines, so a registry value, file name or task definition cannot forge a
   report line (`Startup/StartupFlags.cs`, `Startup/StartupReportRenderer.cs`).
+- **A long `type` no longer overwrites a value copied during its paste, or destroys non-text
+  clipboard content** (WMCP-04, plan P4). The paste read the clipboard's text, set its own, sent
+  Ctrl+V and put the old text back unconditionally: an image or file list on the clipboard was
+  replaced by text, and anything the user copied during the paste was overwritten. Now the paste
+  runs in two clipboard-open sessions (`ClipboardService.BorrowForPaste` / `ReturnAfterPaste`, on
+  Win32 directly), with the clipboard released between them for the target's Ctrl+V. The borrow
+  takes the clipboard only when it holds text or nothing (read up to the first NUL); a clipboard
+  carrying exclusion markers that are not exactly ours (a password manager's) is never borrowed.
+  The return restores only when the sequence number moved by at most 3 since our write (the
+  `CF_LOCALE`, `CF_TEXT` and `CF_OEMTEXT` that Windows synthesizes at our close, because we set
+  only `CF_UNICODETEXT`) **and** the clipboard still holds exactly our text; otherwise it is left
+  as is. A failed `RegisterClipboardFormat` for the markers is retried on the next use, not
+  cached. A paste cancelled before Ctrl+V sends no paste and returns the clipboard; after Ctrl+V
+  the 150 ms settle and the return always run (`Services/ClipboardService.cs`,
+  `Services/InputService.cs`).
+- **Input tools honour cancellation and always release what they hold** (WMCP-08, plan P4; closes
+  parity D-40). `drag`, `type`, `shortcut`, `scroll` and `hover` passed `CancellationToken.None`,
+  so a cancelled call ran to the end; six more tools — `multi_select`, `multi_edit`,
+  `interact_element`, `file_dialog`, `window` and `clipboard` — now take the request's token too.
+  The keyboard sink types one character at a time with the token checked before each and an
+  interruptible pace wait; `scroll` checks it between notches; `hover`'s dwell ends on cancel.
+  Held keys and buttons (modifiers, `multi_select`'s Ctrl, Shift for `shift_wheel`, the drag
+  button) are released in a `finally` on an uncancellable token. **A drag that does not reach its
+  destination** (cancelled, or a move that threw) moves the pointer back to the origin and releases
+  there, so nothing is dropped on the way — but only if the top-level window under the origin is
+  still the one recorded at button-down (`GetAncestor(WindowFromPoint(origin), GA_ROOT)`, review
+  R1; `WindowFromPoint` joins `NativeMethods.txt`). If a different window is there, or either check
+  fails, it does not go back: it sends `esc` (which ends an OLE drag loop whatever has the focus)
+  and releases where the pointer is. `esc` is also sent, best effort, if the move back throws. A
+  cancel after the pointer reached the destination releases there. Mouse input goes
+  through the new internal `IMouseSink` (`Services/IMouseSink.cs`, `SimulatorMouseSink`). Tests:
+  `InputServiceDragTests`, `InputServiceScrollTests`, `InputServiceHoverTests`,
+  `InputServiceShortcutTests`, `SimulatorKeyboardSinkTests`, `SimulatorMouseSinkTests` (all new),
+  `InputServiceTypeTests`, `InputServiceKeyHoldTests`, `InputToolsTests` and the other
+  `InputTools*Tests`.
+- **Known limits of P4** (not fixed): `esc`, when the drag does not go back (another window now
+  under the origin, a failed check or a failed move), goes to whatever window has the focus, and
+  the button is released where the pointer stopped; a drag cancelled between button-down and its
+  first move is a click at the origin; `launch`, `start_process` and a program that raises a UAC prompt can hold
+  the desktop lease while they run, so a queued call can reach its 30 s bound; a long text typed
+  key by key because the clipboard was not borrowed is slow; a delayed-render clipboard is treated
+  like a non-text one (typed, not borrowed); the +3 sequence threshold assumes the paste sets only
+  `CF_UNICODETEXT`. The attended acceptance steps (Paint and Notepad, a cancelled 5 s drag, two HTTP
+  clients) were **not run**; they are e2e rows TYPE-09 to TYPE-12, DRAG-09 and SEQUENCE-07.
 - **A redirect can no longer carry `scrape` or `http_request` to a private address** (the SSRF
   guard was one hop deep; recorded by C-5's review as pre-existing). The private-address check ran
   on the URL as given and `HttpClient` then followed redirects on its own, so a public page

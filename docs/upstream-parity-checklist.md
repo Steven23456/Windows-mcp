@@ -19,11 +19,11 @@ D-10/D-11 review, D-19…D-22, logged 2026-11-12 during E-1, D-23…D-27, logged
 during E-2, D-28…D-32, logged 2026-11-12 by the E-3 review, D-33…D-38, logged 2026-11-12
 during E-4, D-39…D-48, logged 2026-11-12 during E-5 and its review, D-49…D-53, logged
 2026-11-13 by the E-6 review, D-54…D-65, logged 2026-11-13 during E-7 and its review, D-66…D-73, logged 2026-11-13 during E-8 and its review, and D-74…D-85, logged 2026-11-13/14 during E-9 and its review, all still open except D-31, which E-3's
-review round fixed, D-20, which E-4 fixed, D-67, which E-8's review fixed, and D-74, D-78 and D-83, which plan P2 fixed; section A's phase 1 — A-7, A-9, A-8, A-11 and A-13 — is done, phase 2 shipped A-1,
+review round fixed, D-20, which E-4 fixed, D-67, which E-8's review fixed, D-74, D-78 and D-83, which plan P2 fixed, and D-28, D-40 and D-50, which plan P4 fixed; section A's phase 1 — A-7, A-9, A-8, A-11 and A-13 — is done, phase 2 shipped A-1,
 phase 3 shipped A-2 with A-3 and A-4 inside it, phase 4 shipped A-6, and phase 5 shipped A-14,
 A-12 phase 1, A-10 and A-5 phase 1 — so every section-A row is ticked, with only A-5's Firefox
 phase left open and A-12's phase 2 deliberately not planned; section B is ticked too, and
-C-5/C-6 close section C — section S and D-12…D-85 (less D-20, D-31, D-67, D-74, D-78 and D-83) are the work that is left, and
+C-5/C-6 close section C — section S and D-12…D-85 (less D-20, D-28, D-31, D-40, D-50, D-67, D-74, D-78 and D-83) are the work that is left, and
 section E is resolved (E-1…E-10 shipped; E-11 closed, not built, 2026-12-15); section E
 is not upstream parity but an agent-efficiency backlog from a review of this server's own tools).
 Each item carries enough context to write a design note and an implementation plan without re-reading
@@ -140,7 +140,7 @@ function names are the stable anchor.
 | D-25 | A Win32 child clipped out of its parent, or never shown, reads as on screen (`scroll_into_view`, `click` by element) | P2 | S–M | E-2 | ☐ |
 | D-26 | `MissingPattern` / `Refusing` re-probe liveness after a pattern lookup timed out on a hung provider | P3 | S | D-10 | ☐ |
 | D-27 | The pattern-not-supported, D-10-translated and `select` no-item refusals quote a name or value unclipped | P3 | S | E-2 | ☐ |
-| D-28 | Nothing serialises overlapping input-driving calls: one call's key-up can release a modifier another still holds | P2 | M | E-3 | ☐ |
+| D-28 | Nothing serialises overlapping input-driving calls: one call's key-up can release a modifier another still holds | P2 | M | E-3 | ☑ |
 | D-29 | The takeover hotkey does not interrupt a `key` hold/repeat, a long `type` or a `drag` in progress | P2 | M | S-11, E-3 | ☐ |
 | D-30 | A key held by `key(hold_ms)` is not released when the host stops mid-hold | P3 | S | E-3 | ☐ |
 | D-31 | Cancellation between two modifier key-downs sends a key-up for a modifier that never went down | P3 | S | E-3 | ☑ |
@@ -152,7 +152,7 @@ function names are the stable anchor.
 | D-37 | No seam for the find's UIA condition factory: a failure to build a condition cannot be tested | P3 | S | E-4 | ☐ |
 | D-38 | `snapshot(root:<id>)` — walk one element's subtree — is unbuilt | P3 | S–M | E-4 | ☐ |
 | D-39 | `snapshot` leaves out a window's open popups (menu, dropdown, tooltip); only an `observe` shows them | P2 | S | E-5 | ☐ |
-| D-40 | `type`, `shortcut`, `scroll`, `drag` and `interact_element` take no cancellation token: their up-to-5 s settle wait and observation snapshot cannot be cancelled | P3 | S | E-5 | ☐ |
+| D-40 | `type`, `shortcut`, `scroll`, `drag` and `interact_element` take no cancellation token: their up-to-5 s settle wait and observation snapshot cannot be cancelled | P3 | S | E-5 | ☑ |
 | D-41 | A snapshot whose call was cancelled still completes on the UIA thread and evicts the previous snapshot's ids | P3 | S | — | ☐ |
 | D-42 | An observation takes no `max_elements` and no `use_dom` | P3 | S | E-5 | ☐ |
 | D-43 | In desktop scope an owned dialog's rows appear twice: inside its owner and as its own window | P3 | S | — | ☐ |
@@ -162,7 +162,7 @@ function names are the stable anchor.
 | D-47 | The popup pass reads every desktop window's handle and process id through UI Automation; finding the observed process's popups natively would not touch unrelated applications | P3 | S | E-5 | ☐ |
 | D-48 | A dialog or message box that is the foreground window is observed as the target, so `observe:"foreground"` does not return its question | P2 | S | E-5 | ☐ |
 | D-49 | `wait_for` and `assert_element` take no cancellation token: a `wait_for` of up to 120 s cannot be cancelled, standalone or as a `sequence` step | P3 | S | D-40, E-6 | ☐ |
-| D-50 | `type`'s `pace_ms` has no upper bound: a huge value is an uncancellable wait that holds the indicator up | P3 | S | — | ☐ |
+| D-50 | `type`'s `pace_ms` has no upper bound: a huge value is an uncancellable wait that holds the indicator up | P3 | S | — | ☑ |
 | D-51 | Two concurrent `type` calls race each other's `pace_ms` on the shared keyboard sink | P3 | S | D-28 | ☐ |
 | D-52 | A takeover during a `sequence` step does not interrupt that step; the batch stops before the next one | P3 | S | E-6, D-29, D-45 | ☐ |
 | D-53 | A takeover recorded and delivered to another call before a `sequence` arrives does not stop that sequence | P3 | S | E-6 | ☐ |
@@ -1012,7 +1012,11 @@ remedy; `select` with a 200-character value likewise.
 **Done when.** No UI refusal quotes more than 80 characters of a name or a caller's value.
 
 ### D-28 — Overlapping input-driving calls are not serialised  `P2 · M`
-- [ ] Not started
+- [x] Done 2026-12-17 — fixed by [plan P4](plans/P4-desktop-input.md) (P4-A); in
+  `CHANGELOG.md [Unreleased]` under *Added*. Every tool call that changes focus or injects input
+  holds the `IDesktopCoordinator` lease for its whole call, strict FIFO across callers; a queued
+  call waits (its token honoured, at most 30 s, then a caller-facing busy error), it is not
+  refused. Tests: `DesktopCoordinatorTests`, `InputServiceTypeTests.Overlapping_pastes_serialize`.
 
 **Found by the E-3 review (2026-11-12), read from the source; pre-existing since B-3/B-7, widened
 by E-3.**
@@ -1313,7 +1317,10 @@ the desktop scope is unchanged (or changes as the note decides).
 **Done when.** `snapshot` after opening a menu lists the menu's items.
 
 ### D-40 — Five observing tools cannot cancel their settle wait or observation  `P3 · S`
-- [ ] Not started
+- [x] Done 2026-12-17 — fixed by [plan P4](plans/P4-desktop-input.md) (WMCP-08); in
+  `CHANGELOG.md [Unreleased]` under *Fixed*. `type`, `shortcut`, `scroll`, `drag` and
+  `interact_element` take the request's token and pass it to `Observation.AroundAsync` and to the
+  service. Test: `InputToolsTests.Every_input_tool_passes_its_cancellation_token`.
 
 **Found during E-5 (2026-11-12), read from the source.**
 
@@ -1548,7 +1555,11 @@ the way it already does for `click`, `key` and `wait`.
 interval.
 
 ### D-50 — `type`'s `pace_ms` has no upper bound  `P3 · S`
-- [ ] Not started
+- [x] Done 2026-12-17 — fixed by [plan P4](plans/P4-desktop-input.md) (review F4); in
+  `CHANGELOG.md [Unreleased]` under *Changed*. `pace_ms` is 0–1000, refused outside it before any
+  keystroke (and at parse inside a `sequence`), and the pace between characters is an
+  interruptible wait. Tests: `DesktopCoordinatorTests` (the pre-lease refusal rows `type: pace_ms
+  over 1000` and the accepted `type: pace_ms 1000`), `SimulatorKeyboardSinkTests`.
 
 **Found by the E-6 review (2026-11-13), read from the source.**
 

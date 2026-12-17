@@ -15,12 +15,17 @@ public sealed class ProcessTools
     private readonly ITaskSchedulerService _scheduler;
     private readonly IEventLogService _eventLog;
 
+    /// <summary>P4-A: start_process holds a lease from this (a GUI program can take the foreground); the private one when constructed directly.</summary>
+    private readonly IDesktopCoordinator _desk;
+
     public ProcessTools(
         IProcessService process,
         IServiceControlService service,
         ITaskSchedulerService scheduler,
-        IEventLogService eventLog)
+        IEventLogService eventLog,
+        IDesktopCoordinator? coordinator = null)
     {
+        _desk = coordinator ?? new DesktopCoordinator();
         _process = process;
         _service = service;
         _scheduler = scheduler;
@@ -186,6 +191,7 @@ public sealed class ProcessTools
     }
 
     [McpServerTool(Title = "Start process", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = true), Description("Start a process detached from the MCP server. Either one command line (exe + args, split at the first space or after a quoted exe) or, with args_json, the executable plus a JSON array of arguments passed verbatim with no quoting; cwd sets the working directory and must exist; use_shell_execute launches through the shell. Returns {pid, executable, args, cwd}.")]
+    [DesktopAction]
     public async Task<string> StartProcess(
         [Description("Command line to execute (exe + args), or the executable alone when args_json is given")] string command,
         [Description("Arguments as a JSON array of strings, e.g. [\"/c\",\"echo hi\"]; each item is passed verbatim, no quoting needed")] string? args_json = null,
@@ -193,8 +199,12 @@ public sealed class ProcessTools
         [Description("Launch through the shell (ShellExecute) instead of directly")] bool use_shell_execute = false,
         CancellationToken ct = default)
     {
-        var args = ArgvJson.Parse(args_json);   // refused by name before anything is spawned
+        // Refused by name before anything is spawned, and before the wait for the desktop (review F7).
+        if (string.IsNullOrWhiteSpace(command))
+            throw new ArgumentException("command is required: the executable to start (with its arguments, or alone when args_json is given).", nameof(command));
+        var args = ArgvJson.Parse(args_json);
         var spec = new ProcessStart(command, args, string.IsNullOrWhiteSpace(cwd) ? null : cwd, use_shell_execute);
+        using var lease = await _desk.AcquireAsync("start_process", ct);
         int pid = await _process.StartDetachedAsync(spec, ct);
         return JsonSerializer.Serialize(new { pid, executable = command, args = args ?? [], cwd = spec.Cwd });
     }

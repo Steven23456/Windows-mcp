@@ -109,8 +109,10 @@ stdio without touching the registered server — spawn the exe, `initialize` →
   `shortcut` · `hover` · `drag` · `scroll` · `focus` · `launch` · `window` · `switch_to_window` ·
   `snapshot` · `get_state` · `get_element` · `find_element` · `interact_element` · `assert_element` ·
   `wait_for` · `get_text` · `get_table` · `ocr` · `file_dialog` · `multi_select` · `multi_edit` ·
-  `sequence` (E-6; plan rows SEQUENCE-01…04 — its done-when bar, Save As in one call, is
-  SEQUENCE-01). E-7's window/element targets on `screenshot` and `ocr` and `ocr(format:"json")`
+  `sequence` (E-6; plan rows SEQUENCE-01…07 — its done-when bar, Save As in one call, is
+  SEQUENCE-01; P4's activation steps and value checks are SEQUENCE-05/06, its two-client HTTP
+  acceptance SEQUENCE-07). P4's clipboard borrow, drag cancel and bounds are TYPE-09…12,
+  DRAG-09, HOVER-01/05 and SCROLL-04. E-7's window/element targets on `screenshot` and `ocr` and `ocr(format:"json")`
   are unverified live too: plan rows SCREENSHOT-20…24 and OCR-08…10 — its done-when bar, a
   clicked OCR word centre landing on the word, is OCR-10. E-8's session warning and
   `system_info(category:"session")` are unverified live too: SYSTEM_INFO-03 (a normal desktop),
@@ -125,6 +127,11 @@ stdio without touching the registered server — spawn the exe, `initialize` →
   [P7](docs/plans/P7-startup-report.md) (0.11.0, PR pending; live rows STARTUP_REPORT-09 to -11
   not yet run; P7-X1 not run, so elevated per-user and 32-bit-only `LocalServer32` handlers are
   reported uncertain).
+- [x] **Desktop input: clipboard borrow/return, cancellable input, one desktop actor at a time:**
+  implemented in [P4](docs/plans/P4-desktop-input.md) (0.12.0, PR pending; WMCP-04, WMCP-08,
+  P4-A). **The attended acceptance steps were not run and need Steve:** Paint image + Notepad
+  (TYPE-09), text restore and Win+V history (TYPE-10), Ctrl+C during a paste (TYPE-11), a
+  cancelled 5 s drag (DRAG-09) and two HTTP clients racing a focus (SEQUENCE-07).
 
 ## ⚪ Deliberately out of scope (decisions, not todos)
 
@@ -141,8 +148,10 @@ stdio without touching the registered server — spawn the exe, `initialize` →
 - `UIAutomationServiceTests.GetStateAsync_returns_tree_with_notepad_root` — needs an interactive
   foreground desktop with Notepad; fails headless. (Fixture documents this.)
 - `ClipboardServiceTests.SetTextAsync_then_GetTextAsync_roundtrips` — TextCopy `OpenClipboard`
-  access-denied when another app holds the clipboard; transient. Gate headlessly with
-  `dotnet test --filter "Category!=UIAutomation"` and treat a lone clipboard failure as environmental.
+  access-denied when another app holds the clipboard; transient. Since P4 it and the other
+  real-clipboard rows are `Category=UIAutomation` (they overwrite what the user copied), so
+  `dotnet test --filter "Category!=UIAutomation"` no longer runs them; treat a lone clipboard
+  failure in the attended run as environmental.
 - `ScreenshotServiceTests.CaptureAsync_returns_non_empty_png_with_dimensions` — fails only under
   full-suite contention (no/contended desktop surface during a parallel run); **passes in isolation**
   (`--filter FullyQualifiedName~ScreenshotServiceTests`). Same screen-capture environmental class as

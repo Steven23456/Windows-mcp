@@ -81,6 +81,7 @@ VIRTUAL_KEY
 CreateFile
 GetFinalPathNameByHandle
 GetAncestor
+WindowFromPoint
 GetWindow
 CreateJobObject
 SetInformationJobObject
