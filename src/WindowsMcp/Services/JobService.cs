@@ -11,26 +11,26 @@ public sealed class JobService : IJobService
     {
         public required string Id { get; init; }
         public required string CommandPreview { get; init; }
-        public required Process Process { get; init; }
+        public required OwnedProcess Owned { get; init; }
         public required int Pid { get; init; }
         public required DateTime StartedAtUtc { get; init; }
-        public required BoundedTextBuffer Stdout { get; init; }
-        public required BoundedTextBuffer Stderr { get; init; }
+        public required OutputPump Stdout { get; init; }
+        public required OutputPump Stderr { get; init; }
         public required string? TempScript { get; init; }
         public required CancellationTokenSource Backstop { get; init; }
-        public required Task StdoutPump { get; init; }
-        public required Task StderrPump { get; init; }
+        public required PowerShellService.CallTiming Timing { get; init; }
 
         // Mutable state below is only touched under the service lock.
         public string State = "running";
-        public string? PendingReason;     // "cancelled"/"timedOut" recorded by the killer; the
-                                          // monitor task is the single writer of the final State.
         public DateTime? EndedAtUtc;
         public int? ExitCode;
+        public bool OutputIncomplete;
+        public int ChildrenLeftRunning;
         public Task Monitor = Task.CompletedTask;
     }
 
     private readonly ILogger _log;
+    private readonly ILogger _timing;
     private readonly Dictionary<string, Job> _jobs = new();
     private readonly object _lock = new();
     private readonly TimeSpan _backstop;
@@ -38,98 +38,211 @@ public sealed class JobService : IJobService
     private readonly int _maxFinishedRetained;
     private readonly int _bufferCapChars;
     private int _seq;
-    private bool _disposed;
+
+    // WMCP-01 / P1-A, all under _lock: reserved starts count against the limit, and starts past
+    // the launch gate are what Dispose waits for before it snapshots the jobs.
+    private int _starting;
+    private int _launching;
+    private TaskCompletionSource? _launchDrained;
+    private bool _shutdownWaitOver;
+    private volatile bool _disposed;
 
     // Generous by design: background jobs exist FOR the long stuff (installers, DISM). The
     // backstop only guards against a genuinely runaway/hung child holding a process slot forever.
     private static readonly TimeSpan DefaultBackstop = TimeSpan.FromMinutes(60);
 
-    public JobService(ILogger<JobService> log) : this((ILogger)log) { }
+    public JobService(ILogger<JobService> log, ILoggerFactory loggers)
+        : this((ILogger)log, timingLog: loggers.CreateLogger(PowerShellService.TimingCategory)) { }
 
-    // Test ctor accepting non-generic ILogger + tunable limits.
+    // Test ctor accepting non-generic ILogger + tunable limits; timingLog receives the per-job
+    // timing record (when null, log does).
     internal JobService(
         ILogger log,
         TimeSpan? backstop = null,
         int maxRunning = 8,
         int maxFinishedRetained = 32,
-        int bufferCapChars = 1_000_000)
+        int bufferCapChars = 1_000_000,
+        ILogger? timingLog = null)
     {
         _log = log;
+        _timing = timingLog ?? log;
         _backstop = backstop ?? DefaultBackstop;
         _maxRunning = maxRunning;
         _maxFinishedRetained = maxFinishedRetained;
         _bufferCapChars = bufferCapChars;
     }
 
+    // ---- P1 test seams (internal; null = the default behaviour) -----------------------------
+
+    /// <summary>Default <c>ProcessJob.Create</c>; throwing = creation failure, the job runs in treeKill mode.</summary>
+    internal Func<ProcessJob>? JobFactory { get; set; }
+
+    /// <summary>Default <c>job.Assign(p)</c>; non-zero = Win32 error (not a failure when the process has exited).</summary>
+    internal Func<ProcessJob, Process, int>? Assigner { get; set; }
+
+    /// <summary>Default <c>Process.Start</c>.</summary>
+    internal Func<ProcessStartInfo, Process>? Launcher { get; set; }
+
+    /// <summary>Awaited right after the reservation, before the launch gate (arg = job id).</summary>
+    internal Func<string, Task>? AfterReserve { get; set; }
+
+    /// <summary>Awaited after Process.Start and before registration (arg = job id).</summary>
+    internal Func<string, Task>? AfterLaunch { get; set; }
+
+    /// <summary>Awaited right after the registration lock, before StartAsync returns (arg = job id).</summary>
+    internal Func<string, Task>? AfterRegister { get; set; }
+
+    /// <summary>How long Dispose waits for starts that won the launch gate to register.</summary>
+    internal TimeSpan ShutdownLaunchWait { get; set; } = TimeSpan.FromSeconds(5);
+
     public async Task<JobInfo> StartAsync(string command, CancellationToken ct = default)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(JobService));
         ct.ThrowIfCancellationRequested();
 
+        var timing = new PowerShellService.CallTiming(Stopwatch.GetTimestamp());
+
+        // WMCP-01: admission and reservation in one critical section, so starts in flight count
+        // against the limit and a burst of concurrent starts cannot all pass the check.
         string id;
         lock (_lock)
         {
-            int running = _jobs.Values.Count(j => j.State == "running");
+            if (_disposed) throw new ObjectDisposedException(nameof(JobService));
+            int running = _jobs.Values.Count(j => j.State == "running") + _starting;
             if (running >= _maxRunning)
                 throw new InvalidOperationException(
                     $"Job limit reached ({running} running, max {_maxRunning}). " +
                     "Cancel a job ('job cancel') or wait for one to finish.");
+            _starting++;
             id = "j" + (++_seq);
         }
+        timing.GateAcquired = Stopwatch.GetTimestamp();
 
-        // Same invocation build as the foreground Powershell tool — see PowerShellInvocation.
-        var (arguments, tempScript) = await PowerShellInvocation.BuildArgumentsAsync(command, ct);
-
-        var proc = new Process { StartInfo = PowerShellInvocation.CreateStartInfo(arguments) };
-        var backstopCts = new CancellationTokenSource(_backstop);
+        bool reserved = true, launching = false, registered = false;
+        string? tempScript = null;
+        OwnedProcess? owned = null;
+        OutputPump? stdout = null, stderr = null;
+        CancellationTokenSource? backstopCts = null;
         try
         {
-            proc.Start();
-        }
-        catch
-        {
-            backstopCts.Dispose();
-            proc.Dispose();
-            if (tempScript is not null)
+            if (AfterReserve is { } afterReserve) await afterReserve(id);
+            ct.ThrowIfCancellationRequested();
+
+            // Same invocation build as the foreground Powershell tool — see PowerShellInvocation.
+            string arguments;
+            (arguments, tempScript) = await PowerShellInvocation.BuildArgumentsAsync(command, ct);
+
+            // P1-A launch gate: the final decision to launch and the transition to shutdown are
+            // both made under _lock. Process.Start itself runs outside it.
+            lock (_lock)
             {
-                try { File.Delete(tempScript); } catch { /* best-effort */ }
+                if (_disposed)
+                    throw new InvalidOperationException("The server is shutting down; the job was not started.");
+                _launching++;
+                launching = true;
             }
-            throw;
+
+            owned = OwnedProcess.Start(
+                PowerShellInvocation.CreateStartInfo(arguments), JobFactory, Assigner, Launcher, _log, id);
+            timing.Started = Stopwatch.GetTimestamp();
+
+            if (AfterLaunch is { } afterLaunch) await afterLaunch(id);
+
+            // GREEN A2: a caller that cancelled while the process was launching gets no job; the
+            // finally block terminates what was launched and releases the reservation.
+            ct.ThrowIfCancellationRequested();
+
+            // Close stdin immediately — the script rides the command line; an open pipe would make
+            // PowerShell wait for input that never comes (and stdin is redirected to keep the child
+            // off our MCP JSON-RPC channel).
+            owned.Process.StandardInput.Close();
+
+            stdout = new OutputPump(owned.Process.StandardOutput, new BoundedTextBuffer(_bufferCapChars));
+            stderr = new OutputPump(owned.Process.StandardError, new BoundedTextBuffer(_bufferCapChars));
+            backstopCts = new CancellationTokenSource(_backstop);
+
+            var job = new Job
+            {
+                Id = id,
+                CommandPreview = command.Length <= 120 ? command : command[..120],
+                Owned = owned,
+                Pid = owned.Process.Id,
+                StartedAtUtc = DateTime.UtcNow,
+                Stdout = stdout,
+                Stderr = stderr,
+                TempScript = tempScript,
+                Backstop = backstopCts,
+                Timing = timing,
+            };
+
+            // The backstop (and Cancel, and Dispose) only ask the OwnedProcess to kill; it decides
+            // once between that and the script's own exit, and the monitor task alone writes the
+            // final state after the process actually exits, so no state is ever written twice.
+            // Registered BEFORE the job becomes visible (review N2): once it is, its monitor can
+            // finish and dispose the backstop at any moment.
+            backstopCts.Token.Register(() => KillJob(job, "timedOut"));
+
+            bool lateWinner;
+            JobInfo info = null!;
+            lock (_lock)
+            {
+                _starting--;
+                reserved = false;
+                _launching--;
+                launching = false;
+                if (_launching == 0) _launchDrained?.TrySetResult();
+
+                // A winner that registers while Dispose is still waiting is in its snapshot and is
+                // terminated by it. One that arrives after the wait gave up terminates itself.
+                lateWinner = _shutdownWaitOver;
+                if (!lateWinner)
+                {
+                    _jobs[id] = job;
+                    // Review F8a: the monitor is in place in the same critical section that makes
+                    // the job visible, so Dispose never snapshots a job it cannot wait for. Run on
+                    // the pool so none of the monitor's body executes under this lock.
+                    job.Monitor = Task.Run(() => MonitorAsync(job));
+                    registered = true;
+                    // Taken under the lock: the monitor writes the same fields under it.
+                    info = Snapshot(job);
+                }
+            }
+
+            if (lateWinner)
+                throw new InvalidOperationException(
+                    "The server is shutting down; the job was started and then terminated.");
+
+            if (AfterRegister is { } afterRegister) await afterRegister(id);
+            return info;
         }
-
-        // Close stdin immediately — the script rides the command line; an open pipe would make
-        // PowerShell wait for input that never comes (and stdin is redirected to keep the child
-        // off our MCP JSON-RPC channel).
-        proc.StandardInput.Close();
-
-        var stdout = new BoundedTextBuffer(_bufferCapChars);
-        var stderr = new BoundedTextBuffer(_bufferCapChars);
-        var job = new Job
+        finally
         {
-            Id = id,
-            CommandPreview = command.Length <= 120 ? command : command[..120],
-            Process = proc,
-            Pid = proc.Id,
-            StartedAtUtc = DateTime.UtcNow,
-            Stdout = stdout,
-            Stderr = stderr,
-            TempScript = tempScript,
-            Backstop = backstopCts,
-            StdoutPump = PumpAsync(proc.StandardOutput, stdout),
-            StderrPump = PumpAsync(proc.StandardError, stderr),
-        };
-
-        // The backstop (and Cancel) only RECORD intent and kill; the monitor task alone writes
-        // the final state after the process actually exits, so no state is ever written twice.
-        backstopCts.Token.Register(() => KillJob(job, "timedOut"));
-
-        lock (_lock)
-        {
-            _jobs[id] = job;
+            if (!registered)
+            {
+                // Exactly once, on every path that did not register: the reservation, the launch
+                // count, the process tree (job or tree mode), the pumps and the temp script.
+                lock (_lock)
+                {
+                    if (reserved) _starting--;
+                    if (launching)
+                    {
+                        _launching--;
+                        if (_launching == 0) _launchDrained?.TrySetResult();
+                    }
+                }
+                if (owned is not null)
+                {
+                    owned.Terminate("cancelled");
+                    if (stdout is not null) _ = stdout.DrainAsync(TimeSpan.Zero);
+                    if (stderr is not null) _ = stderr.DrainAsync(TimeSpan.Zero);
+                    try { await owned.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+                    catch { /* best effort */ }
+                    owned.Dispose();
+                }
+                backstopCts?.Dispose();
+                DeleteTempScript(tempScript);
+            }
         }
-        job.Monitor = MonitorAsync(job);
-
-        return Snapshot(job);
     }
 
     public JobInfo? GetStatus(string id)
@@ -145,25 +258,30 @@ public sealed class JobService : IJobService
         Job? job;
         string state;
         int? exitCode;
+        bool outputIncomplete;
+        int childrenLeft;
         lock (_lock)
         {
             if (!_jobs.TryGetValue(id, out job)) return null;
             state = job.State;
             exitCode = job.ExitCode;
+            outputIncomplete = job.OutputIncomplete;
+            childrenLeft = job.ChildrenLeftRunning;
         }
         // A finished job's buffer was decoded once by the monitor, so Tail() is already text. A
         // running job's has not been — decode a copy on the way out (D-9). PowerShell flushes whole
         // <Objs> documents, and the decoder drops a trailing partial one, so this usually succeeds
         // mid-run; when it cannot, the raw stream passes through exactly as before.
         var stderrText = state == "running"
-            ? TailOf(ClixmlStderr.Decode(job.Stderr.Snapshot()), tailChars)
-            : job.Stderr.Tail(tailChars);
+            ? TailOf(ClixmlStderr.Decode(job.Stderr.Buffer.Snapshot()), tailChars)
+            : job.Stderr.Buffer.Tail(tailChars);
 
         return new JobOutput(
             job.Id, state,
-            job.Stdout.Tail(tailChars), stderrText,
+            job.Stdout.Buffer.Tail(tailChars), stderrText,
             exitCode,
-            job.Stdout.TrimmedChars, job.Stderr.TrimmedChars);
+            job.Stdout.Buffer.TrimmedChars, job.Stderr.Buffer.TrimmedChars,
+            outputIncomplete, childrenLeft, job.Owned.ProcessOwnership);
     }
 
     private static string TailOf(string text, int chars) =>
@@ -192,8 +310,9 @@ public sealed class JobService : IJobService
         {
             if (!_jobs.TryGetValue(id, out job) || job.State != "running") return false;
         }
-        KillJob(job, "cancelled");
-        return true;
+        // False once the script has exited on its own: what it left running is not the job's to
+        // kill (decision 1; review F4), even while the monitor is still draining.
+        return KillJob(job, "cancelled");
     }
 
     public JobInfo[] List()
@@ -213,35 +332,51 @@ public sealed class JobService : IJobService
         }
     }
 
-    private void KillJob(Job job, string reason)
-    {
-        lock (_lock)
-        {
-            if (job.State == "running" && job.PendingReason is null)
-                job.PendingReason = reason;
-        }
-        try { job.Process.Kill(entireProcessTree: true); } catch { /* already exited/disposed */ }
-    }
+    // The OwnedProcess state machine decides between this kill and the script's own exit; true
+    // iff this call did the kill. The monitor reads the winner when it writes the final state.
+    private static bool KillJob(Job job, string reason) => job.Owned.Terminate(reason);
 
     private async Task MonitorAsync(Job job)
     {
+        bool outputIncomplete = false;
+        int childrenLeft = 0;
+        string outcome = "failed";
         try
         {
-            await job.Process.WaitForExitAsync(CancellationToken.None);
-            int exitCode = job.Process.ExitCode;
-            await Task.WhenAll(job.StdoutPump, job.StderrPump);
+            await job.Owned.Process.WaitForExitAsync(CancellationToken.None);
+            job.Timing.Exited = Stopwatch.GetTimestamp();
+            int exitCode = job.Owned.Process.ExitCode;
+
+            // Decided once: the script exited on its own unless a kill (cancel, backstop,
+            // shutdown) won first. On its own, what it left running is released right now,
+            // before the drain, so no later kill source and no server death can reach it.
+            bool exitedOnItsOwn = job.Owned.MarkExitedNormally();
+            if (exitedOnItsOwn) childrenLeft = job.Owned.DetachLeftovers();
+
+            // WMCP-03: the drain is bounded on every path, so a process the script started that
+            // still holds the pipe cannot keep the job "running" or its slot taken.
+            var drains = await Task.WhenAll(
+                job.Stdout.DrainAsync(OutputPump.DefaultGrace),
+                job.Stderr.DrainAsync(OutputPump.DefaultGrace));
+            job.Timing.Drained = Stopwatch.GetTimestamp();
+            outputIncomplete = drains.Any(d => d == DrainOutcome.Incomplete);
 
             // D-9: decode the now-complete CLIXML stderr ONCE, before the state flips to a terminal
             // value — so no reader can ever observe a finished job together with raw XML. After this
             // the buffer holds readable text, which keeps Tail(), Length and TrimmedChars consistent
             // with what `job output` returns, at no per-read cost.
-            DecodeStderr(job.Stderr);
+            DecodeStderr(job.Stderr.Buffer);
 
             lock (_lock)
             {
                 job.ExitCode = exitCode;
                 job.EndedAtUtc = DateTime.UtcNow;
-                job.State = job.PendingReason ?? (exitCode == 0 ? "completed" : "failed");
+                job.OutputIncomplete = outputIncomplete;
+                job.ChildrenLeftRunning = childrenLeft;
+                job.State = exitedOnItsOwn
+                    ? (exitCode == 0 ? "completed" : "failed")
+                    : job.Owned.TerminationReason ?? "failed";
+                outcome = job.State;
                 EvictFinishedOverRetentionLocked();
             }
         }
@@ -254,32 +389,28 @@ public sealed class JobService : IJobService
                 if (job.State == "running")
                 {
                     job.EndedAtUtc = DateTime.UtcNow;
-                    job.State = job.PendingReason ?? "failed";
+                    job.State = job.Owned.TerminationReason ?? "failed";
                 }
+                outcome = job.State;
             }
         }
         finally
         {
-            if (job.TempScript is not null)
-            {
-                try { File.Delete(job.TempScript); }
-                catch (Exception ex) { _log.LogWarning(ex, "Failed to delete temp script {Path}", job.TempScript); }
-            }
+            job.Timing.Exited ??= Stopwatch.GetTimestamp();
+            job.Timing.Drained ??= job.Timing.Exited;
+            job.Owned.Dispose();
+            DeleteTempScript(job.TempScript);
             try { job.Backstop.Dispose(); } catch { /* best-effort teardown */ }
-            try { job.Process.Dispose(); } catch { /* best-effort teardown */ }
+            job.Timing.CleanedUp = Stopwatch.GetTimestamp();
+            PowerShellService.LogTiming(_timing, job.Id, job.Timing, outcome, outputIncomplete, childrenLeft);
         }
     }
 
-    private static async Task PumpAsync(StreamReader reader, BoundedTextBuffer buffer)
+    private void DeleteTempScript(string? path)
     {
-        var chunk = new char[4096];
-        try
-        {
-            int n;
-            while ((n = await reader.ReadAsync(chunk, 0, chunk.Length)) > 0)
-                buffer.Append(chunk.AsSpan(0, n));
-        }
-        catch { /* stream torn down with the process */ }
+        if (path is null) return;
+        try { File.Delete(path); }
+        catch (Exception ex) { _log.LogWarning(ex, "Failed to delete temp script {Path}", path); }
     }
 
     // Caller must hold _lock.
@@ -298,24 +429,40 @@ public sealed class JobService : IJobService
     private static JobInfo Snapshot(Job j) => new(
         j.Id, j.State, j.Pid, j.CommandPreview,
         j.StartedAtUtc, j.EndedAtUtc, j.ExitCode,
-        j.Stdout.Length, j.Stderr.Length,
-        j.Stdout.TrimmedChars, j.Stderr.TrimmedChars);
+        j.Stdout.Buffer.Length, j.Stderr.Buffer.Length,
+        j.Stdout.Buffer.TrimmedChars, j.Stderr.Buffer.TrimmedChars,
+        j.OutputIncomplete, j.ChildrenLeftRunning, j.Owned.ProcessOwnership);
 
+    /// <summary>
+    /// WMCP-10 / P1-A. Sets <c>_disposed</c> under the lock (no reservation is admitted and no
+    /// reserved start passes the launch gate from here), waits OUTSIDE the lock — bounded by
+    /// <see cref="ShutdownLaunchWait"/> — for starts past the gate to register, then terminates
+    /// every running job by its ownership mode and waits (same bound) for the monitors to finish
+    /// their cleanup. A start still launching after the bound terminates itself.
+    /// </summary>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        Job[] jobs;
+        Task launchDrained;
         lock (_lock)
         {
-            jobs = _jobs.Values.ToArray();
-            _jobs.Clear();
+            if (_disposed) return;
+            _disposed = true;
+            _launchDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_launching == 0) _launchDrained.TrySetResult();
+            launchDrained = _launchDrained.Task;
         }
-        foreach (var job in jobs)
+
+        try { launchDrained.Wait(ShutdownLaunchWait); } catch { /* best effort */ }
+
+        Job[] running;
+        lock (_lock)
         {
-            try { job.Process.Kill(entireProcessTree: true); } catch { /* best-effort teardown */ }
-            try { job.Backstop.Dispose(); } catch { /* best-effort teardown */ }
-            try { job.Process.Dispose(); } catch { /* best-effort teardown */ }
+            _shutdownWaitOver = true;
+            running = _jobs.Values.Where(j => j.State == "running").ToArray();
         }
+
+        foreach (var job in running) KillJob(job, "cancelled");
+        try { Task.WhenAll(running.Select(j => j.Monitor)).Wait(ShutdownLaunchWait); }
+        catch { /* best effort */ }
     }
 }

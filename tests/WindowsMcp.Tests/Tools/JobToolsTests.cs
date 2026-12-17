@@ -90,4 +90,71 @@ public class JobToolsTests
 
         tools.Job("list").Should().Contain("\"Id\":\"j1\"");
     }
+
+    // ---- P1: the process-lifecycle signals on the wire (additive JSON) --------------------------
+
+    [Fact]
+    public void Job_status_and_output_json_omit_the_P1_signals_at_their_defaults()
+    {
+        var jobs = new Mock<IJobService>();
+        jobs.Setup(j => j.GetStatus("j1")).Returns(SampleJob);
+        jobs.Setup(j => j.GetOutput("j1", 0)).Returns(new JobOutput("j1", "completed", "hello", "", 0, 0, 0));
+        var tools = MakeTools(jobs.Object);
+
+        foreach (var json in new[] { tools.Job("status", id: "j1"), tools.Job("output", id: "j1"), tools.Job("list") })
+        {
+            json.Should().NotContain("OutputIncomplete", "false is omitted");
+            json.Should().NotContain("ChildrenLeftRunning", "0 is omitted");
+            json.Should().NotContain("ProcessOwnership", "null is omitted");
+        }
+    }
+
+    [Fact]
+    public void Job_status_and_output_json_report_the_P1_signals_when_set()
+    {
+        var jobs = new Mock<IJobService>();
+        jobs.Setup(j => j.GetStatus("j1")).Returns(SampleJob with
+        {
+            OutputIncomplete = true,
+            ChildrenLeftRunning = 1,
+            ProcessOwnership = "treeKill",
+        });
+        jobs.Setup(j => j.GetOutput("j1", 0)).Returns(
+            new JobOutput("j1", "completed", "hello", "", 0, 0, 0, OutputIncomplete: true, ChildrenLeftRunning: 1, ProcessOwnership: "treeKill"));
+        var tools = MakeTools(jobs.Object);
+
+        foreach (var json in new[] { tools.Job("status", id: "j1"), tools.Job("output", id: "j1") })
+        {
+            json.Should().Contain("\"OutputIncomplete\":true");
+            json.Should().Contain("\"ChildrenLeftRunning\":1");
+            json.Should().Contain("\"ProcessOwnership\":\"treeKill\"");
+        }
+    }
+
+    [Fact]
+    public void Job_description_explains_the_output_and_children_signals()
+    {
+        var description = typeof(JobTools).GetMethod(nameof(JobTools.Job))!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), false)
+            .Cast<System.ComponentModel.DescriptionAttribute>().Single().Description;
+
+        description.Should().ContainEquivalentOf("OutputIncomplete");
+        description.Should().ContainEquivalentOf("ChildrenLeftRunning");
+        description.Should().ContainEquivalentOf("left running");
+    }
+
+    /// <summary>
+    /// P1-R2 N4, the sibling: a background job in tree-kill mode reports ChildrenLeftRunning 0 for
+    /// the same reason as a foreground call (JobInfo/JobOutput carry ProcessOwnership too), so the
+    /// job tool's description carries the same caveat.
+    /// </summary>
+    [Fact]
+    public void Job_description_says_ChildrenLeftRunning_is_not_counted_in_treeKill_mode()
+    {
+        var description = typeof(JobTools).GetMethod(nameof(JobTools.Job))!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), false)
+            .Cast<System.ComponentModel.DescriptionAttribute>().Single().Description;
+
+        ShellToolsTests.ShouldSayChildrenAreNotCountedInTreeKillMode(description);
+    }
 }

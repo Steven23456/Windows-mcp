@@ -77,7 +77,7 @@ Windows-MCP follows a four-layer architecture built on .NET 10 with dependency i
 The MCP SDK (`ModelContextProtocol.Server`) handles all protocol concerns:
 
 - **Transport** — selected by `Hosting/ServerOptions` from the command line (`WINDOWSMCP_*` env fallbacks):
-  - **stdio** (default, no arguments): `WithStdioServerTransport()` — JSON-RPC on stdin/stdout, for hosts that spawn the exe.
+  - **stdio** (default, no arguments): `WithStdioServerTransport()` — JSON-RPC on stdin/stdout, for hosts that spawn the exe. Built by `Hosting/WindowsMcpHost.BuildStdioHost` (H-3), which creates the generic host with **no args**, as the HTTP host is created, so `ServerOptions.Parse` is the only command-line reader on both transports; `StdioHostTests` drives it without starting it.
   - **Streamable HTTP** (`--transport http`): `WithHttpTransport(o => o.Stateless = true)` + `MapMcp("/mcp")` on Kestrel, built by `Hosting/WindowsMcpHost.BuildHttpApp`. `--port`/`--bind` choose the endpoint, `--cert-thumbprint` (resolved by `Hosting/CertificateLocator`) makes it HTTPS-only, and `--api-key` installs a constant-time bearer gate ahead of every route. Stateless so a restart stays invisible to clients — the one tool that would use a session, `scrape(summarize:true)`'s sampling request, is told so by the `TransportOptions` record and returns the page text with a note instead (C-5).
 - **Tool Discovery**: `WithToolsFromAssembly()` — discovers all `[McpServerTool]` methods, registering them with their parameter schemas automatically
 - **Server Info**: `ServerInfo = new() { Name = "Windows-mcp", Version = Program.ServerVersion }` — the version comes from `<Version>` in `Directory.Build.props`
@@ -262,8 +262,8 @@ public static IMcpServerBuilder AddWindowsMcp(this IHostApplicationBuilder build
     return builder.Services.AddMcpServer(...).WithRequestFilters(...).WithToolsFromAssembly(...);
 }
 
-// Program.cs — stdio
-var builder = Host.CreateApplicationBuilder(args);
+// Program.cs — stdio (WindowsMcpHost.BuildStdioHost)
+var builder = Host.CreateApplicationBuilder();   // no args: ServerOptions.Parse reads the command line
 builder.AddWindowsMcp(options).WithStdioServerTransport();
 await builder.Build().RunAsync();
 
@@ -386,8 +386,12 @@ Windows-mcp.slnx
 │   │   │   │                               in-process WinRT toast seam)
 │   │   │   ├── WebService.cs              (+ DomPage, ScrapeSummary, TextCap — C-5's pure
 │   │   │   │                               page render, sampling prompt and text cut)
+│   │   │   ├── PowerShellService.cs       (+ OutputPump, OwnedProcess, ProcessJob — P1's
+│   │   │   │                               bounded drain, kill/exit state machine and
+│   │   │   │                               per-call Win32 job object, shared with JobService)
 │   │   │   └── ...
-│   │   └── Startup/                       (startup-report renderer + approval decoding)
+│   │   └── Startup/                       (startup-report renderer + approval decoding;
+│   │                                       P7's ComHandlerResolver and StartupFlags tiers)
 │   └── WindowsMcp.Abstractions/           ← Contracts assembly
 │       ├── WindowsMcp.Abstractions.csproj
 │       ├── IInputService.cs
@@ -417,6 +421,6 @@ The `Program.cs` static `Main` returns `Task<int>`. It parses `ServerOptions` fi
 ## Security Considerations
 
 1. **Transport exposure** — by default (stdio) no network port is opened; only the MCP client process can communicate. `--transport http` deliberately opens one, and every tool is reachable through it, so: the server refuses to start on a non-loopback bind without `--api-key`/`WINDOWSMCP_API_KEY` (constant-time bearer check applied to every path, 401 otherwise); `--cert-thumbprint` makes the port HTTPS-only; plain HTTP off-loopback is allowed but warned about at startup. Kestrel endpoints are configured explicitly, so `ASPNETCORE_URLS` cannot add an unauthenticated listener. `--tools` / `--exclude-tools` / `--toolset` shrink the reachable set on either transport, but by tool name, not by capability: excluding `powershell` leaves `start_process`, `launch`, `scheduled_task` and `service` able to run programs (README "Serve a subset of tools").
-2. **PowerShell execution guards** — there is no command blocklist. `PowerShellService` serializes foreground calls through a gate, kills the process tree at the earlier of the caller's `timeout_seconds` (C-6, 1–900 s) and the 15-minute execution backstop, bounds each captured stream at 1 000 000 characters, redirects and closes stdin, and passes scripts whole via `-EncodedCommand`. Destructive *tools* are gated by `confirm:true` (README "Safety rails"); `scrape`/`http_request` fetch http/https only and reject private address ranges — on the URL as given and again on every redirect hop before it is requested (`WebService` follows redirects itself, at most 10).
+2. **PowerShell execution guards** — there is no command blocklist. `PowerShellService` serializes foreground calls through a gate, terminates the call's processes at the earlier of the caller's `timeout_seconds` (C-6, 1–900 s) and the 15-minute execution backstop, bounds each captured stream at 1 000 000 characters, redirects and closes stdin, and passes scripts whole via `-EncodedCommand`. Every foreground call and background job runs in its own Win32 job object with `KILL_ON_JOB_CLOSE` (P1, WMCP-10), so a timeout, a cancel, shutdown or the server's own death — even a hard kill — reaches every process in the job, an orphaned grandchild included; the server owns only processes in the job (a descendant started before assignment escapes, and a call whose job object could not be created or assigned falls back to the old tree kill, reported as `ProcessOwnership:"treeKill"`). What a script leaves running after a normal exit is detached on purpose and reported as `ChildrenLeftRunning`, and output waits at most 2 s after the script exits (`OutputIncomplete`). Destructive *tools* are gated by `confirm:true` (README "Safety rails"); `scrape`/`http_request` fetch http/https only and reject private address ranges — on the URL as given and again on every redirect hop before it is requested (`WebService` follows redirects itself, at most 10).
 3. **DPI-aware coordinates** — `SetProcessDpiAwarenessContext` ensures coordinates are in physical pixels, preventing misclicks on HiDPI displays
 4. **Concurrency** — services are singletons shared across concurrent tool calls; the ones that hold state (`UIAutomationService` STA queue, `PowerShellService` gate, `JobService`/`WatchService` registries) synchronize internally

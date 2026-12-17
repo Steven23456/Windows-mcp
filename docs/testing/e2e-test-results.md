@@ -41,7 +41,7 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | CLICK | 10 | 7 | 7 | 0 | 0 | 0 |  |
 | CLIPBOARD | 8 | 7 | 7 | 0 | 0 | 1 |  |
 | DEFENDER_STATUS | 1 | 1 | 0 | 1 | 0 | 0 |  |
-| DISK_INSPECT | 6 | 5 | 4 | 1 | 0 | 1 |  |
+| DISK_INSPECT | 8 | 5 | 4 | 1 | 0 | 1 |  |
 | DRAG | 8 | 7 | 6 | 1 | 0 | 1 |  |
 | DRIVER_LIST | 2 | 2 | 1 | 1 | 0 | 0 |  |
 | ENV | 10 | 9 | 7 | 2 | 1 | 0 |  |
@@ -51,7 +51,7 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | FILE_INFO | 3 | 3 | 3 | 0 | 0 | 0 |  |
 | FILE_MANAGE | 18 | 17 | 17 | 0 | 0 | 1 |  |
 | FILE_READ | 11 | 11 | 10 | 1 | 0 | 0 |  |
-| FILE_SEARCH | 13 | 6 | 5 | 1 | 0 | 0 |  |
+| FILE_SEARCH | 15 | 6 | 5 | 1 | 0 | 0 |  |
 | FILE_STREAMS | 2 | 2 | 1 | 1 | 0 | 0 |  |
 | FILE_WRITE | 8 | 8 | 8 | 0 | 0 | 0 |  |
 | FIND_ELEMENT | 12 | 8 | 8 | 0 | 0 | 0 |  |
@@ -64,10 +64,10 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | GET_TEXT | 5 | 5 | 4 | 1 | 0 | 0 |  |
 | HOST | 48 | 47 | 46 | 1 | 1 | 0 |  |
 | HOVER | 7 | 7 | 5 | 2 | 0 | 0 |  |
-| HTTP_REQUEST | 8 | 8 | 4 | 4 | 0 | 0 |  |
+| HTTP_REQUEST | 10 | 8 | 4 | 4 | 0 | 0 |  |
 | INTEGRITY | 9 | 9 | 7 | 2 | 0 | 0 |  |
 | INTERACT_ELEMENT | 12 | 8 | 5 | 3 | 0 | 0 |  |
-| JOB | 10 | 10 | 10 | 0 | 0 | 0 |  |
+| JOB | 12 | 10 | 10 | 0 | 0 | 0 |  |
 | KEY | 10 | 7 | 7 | 0 | 0 | 0 |  |
 | LAUNCH | 9 | 9 | 7 | 2 | 0 | 0 |  |
 | MULTI_EDIT | 7 | 7 | 7 | 0 | 0 | 0 |  |
@@ -77,7 +77,7 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | NOTIFICATION | 6 | 5 | 5 | 0 | 1 | 0 |  |
 | OCR | 10 | 6 | 6 | 0 | 0 | 1 |  |
 | POWER_ACTION | 6 | 5 | 5 | 0 | 0 | 1 |  |
-| POWERSHELL | 10 | 10 | 9 | 1 | 0 | 0 |  |
+| POWERSHELL | 12 | 10 | 9 | 1 | 0 | 0 |  |
 | PROCESS | 12 | 12 | 12 | 0 | 0 | 0 |  |
 | PROCESS_INSPECT | 5 | 5 | 4 | 1 | 0 | 0 |  |
 | REGISTRY_DELETE | 11 | 11 | 11 | 0 | 0 | 0 |  |
@@ -85,15 +85,15 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | REGISTRY_SET | 9 | 9 | 7 | 2 | 0 | 0 |  |
 | RELIABILITY | 3 | 3 | 2 | 1 | 0 | 0 |  |
 | SCHEDULED_TASK | 11 | 6 | 5 | 1 | 5 | 0 |  |
-| SCRAPE | 12 | 11 | 11 | 0 | 0 | 1 |  |
+| SCRAPE | 13 | 11 | 11 | 0 | 0 | 1 |  |
 | SCREENSHOT | 24 | 18 | 17 | 1 | 0 | 1 |  |
 | SCROLL | 7 | 7 | 7 | 0 | 0 | 0 |  |
 | SECURITY_AUDIT | 2 | 2 | 2 | 0 | 0 | 0 |  |
-| SERVICE | 9 | 8 | 8 | 0 | 1 | 0 |  |
+| SERVICE | 12 | 8 | 8 | 0 | 1 | 0 |  |
 | SHORTCUT | 8 | 7 | 7 | 0 | 1 | 0 |  |
 | SNAPSHOT | 10 | 8 | 8 | 0 | 0 | 0 |  |
 | START_PROCESS | 9 | 9 | 7 | 2 | 0 | 0 |  |
-| STARTUP_REPORT | 5 | 5 | 5 | 0 | 0 | 0 |  |
+| STARTUP_REPORT | 11 | 5 | 5 | 0 | 0 | 0 |  |
 | STORAGE_HEALTH | 4 | 4 | 3 | 1 | 0 | 0 |  |
 | SWITCH_TO_WINDOW | 5 | 4 | 4 | 0 | 0 | 1 |  |
 | SYSTEM_INFO | 3 | 2 | 2 | 0 | 0 | 0 |  |
@@ -101,7 +101,7 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | VERIFY_SIGNATURE | 4 | 4 | 3 | 1 | 0 | 0 |  |
 | WAIT | 6 | 6 | 6 | 0 | 0 | 0 |  |
 | WAIT_FOR | 10 | 9 | 9 | 0 | 0 | 0 |  |
-| WATCH | 9 | 8 | 6 | 2 | 0 | 1 |  |
+| WATCH | 12 | 8 | 6 | 2 | 0 | 1 |  |
 | WINDOW | 10 | 10 | 10 | 0 | 0 | 0 |  |
 | WMI_QUERY | 9 | 9 | 6 | 3 | 0 | 0 |  |
 | OBSERVE | 10 | 0 | 0 | 0 | 0 | 0 |  |
@@ -723,6 +723,29 @@ of the deciding field, or a path under the evidence folder.
 | FILE_SEARCH-12 | T0 | L | NOT RUN | | |
 | FILE_SEARCH-13 | T0 | L | NOT RUN | | |
 | FILE_EDIT-08 | T1 | L | NOT RUN | | |
+| FILE_SEARCH-14 | T0 | L | NOT RUN | | |
+| FILE_SEARCH-15 | T0 | L | NOT RUN | | |
+| WATCH-10 | T1 | L | NOT RUN | | |
+| WATCH-11 | T0 | L | NOT RUN | | |
+| WATCH-12 | T1 | L | NOT RUN | | |
+| DISK_INSPECT-07 | T0 | L | NOT RUN | | |
+| DISK_INSPECT-08 | T0 | L | NOT RUN | | |
+| POWERSHELL-11 | T1 | S | NOT RUN | | |
+| POWERSHELL-12 | T0 | H | NOT RUN | | |
+| JOB-11 | T1 | S | NOT RUN | | |
+| JOB-12 | T1 | S | NOT RUN | | |
+| SERVICE-10 | T0 | L | NOT RUN | | |
+| SERVICE-11 | T0 | L | NOT RUN | | |
+| SERVICE-12 | T0 | L | NOT RUN | | |
+| HTTP_REQUEST-09 | T0 | L | NOT RUN | | |
+| HTTP_REQUEST-10 | T0 | L | NOT RUN | | |
+| SCRAPE-13 | T0 | L | NOT RUN | | |
+| STARTUP_REPORT-06 | T0 | L | NOT RUN | | |
+| STARTUP_REPORT-07 | T0 | L | NOT RUN | | |
+| STARTUP_REPORT-08 | T0 | L | NOT RUN | | |
+| STARTUP_REPORT-09 | T0 | L | NOT RUN | | |
+| STARTUP_REPORT-10 | T0 | L | NOT RUN | | |
+| STARTUP_REPORT-11 | T0 | L | NOT RUN | | |
 
 ## 4. Defects
 

@@ -5,7 +5,13 @@ against the upstream Python server, plus the agent-efficiency backlog in its sec
 items, all resolved: ten shipped, E-11 closed unbuilt), is
 `docs/upstream-parity-checklist.md` — new capability work starts there, not here.
 
-## 🧪 Live e2e coverage sweep — ACTIVE (20/71 tools ever exercised against a live server)
+## Plans
+
+The open findings of Astra's reliability review (WMCP-01 to WMCP-12) and the remaining items below
+are planned in [`docs/plans/README.md`](docs/plans/README.md) (P1 to P8), with their order, decisions
+and tracking table. The live e2e sweep below is P8's job.
+
+## 🧪 Live e2e coverage sweep — ACTIVE, owned by [P8](docs/plans/P8-live-validation.md) (20/71 tools ever exercised against a live server)
 
 **Why this exists:** all prior e2e testing was ad-hoc and unrecorded. A transcript audit
 (2026-07-12) found **no checklist ever existed** — 20 of the tools have been invoked against a
@@ -33,7 +39,7 @@ invisible to the unit suite. This table is the resumable record so the sweep sur
 > smoke here. (2) `OcrService`'s real path (`BitmapDecoder` → `OcrEngine`) has never run under
 > a test — `OcrServiceTests` stop at the mocked capture. Add a `UIAutomation` OCR test when A-8
 > touches the shared region parser. *(Closed 2026-09-04: `OcrServiceLiveTests` runs the real
-> chain; the stdio seam is still open.)* A-13 adds a third: `get_table`'s GridPattern/TablePattern
+> chain. The stdio seam closed in P6: `WindowsMcpHost.BuildStdioHost` + `StdioHostTests`.)* A-13 adds a third: `get_table`'s GridPattern/TablePattern
 > reads have no live test at all — the Notepad fixture has no grid — so exercise `get_table` on an
 > Explorer details view or Task Manager grid in the sweep; the string projection (`BuildTable`) is
 > unit-tested, the pattern reads are not.
@@ -115,21 +121,10 @@ stdio without touching the registered server — spawn the exe, `initialize` →
 - [x] **OVERVIEW.md tool-catalog reconciliation** — done 2026-09-04: all four `docs/architecture/`
   docs re-aligned to the 64-tool / 36-interface surface (Integrity, USN, Watch, Job sections added;
   Window/Web/Network rows corrected; interface and DTO tables regenerated from the code).
-- [ ] **Plugin delivery from a fresh clone.** Decided 2026-09-04: **no binaries in the repo** —
-  `bundle/` is gitignored and `scripts/build-release.ps1` writes the single-file exe there locally.
-  `.mcp.json` still launches `${CLAUDE_PLUGIN_ROOT}/bundle/WindowsMcp.exe`, so a clone cannot be
-  installed as a plugin until either a build step precedes install or the manifest points at
-  another delivery mechanism (release asset, remote host). Meanwhile register
-  `bundle/WindowsMcp.exe` directly (README "Register with Claude Code").
-- [ ] **`.claude/settings.json` hooks are Python-era.** The `PostToolUse` hook runs `ruff` on every
-  Edit/Write; it is a silent no-op on `.cs` files but spawns a process each time. Replace with
-  `dotnet format` on `*.cs`, or drop it.
-- [ ] **`startup_report` — scheduled-task COM-handler resolution.** ComHandler tasks (NGEN,
-  CertificateServicesClient, …) expose a CLSID, not an exec path; currently reported with no
-  action path (and excluded from summary flags). Could resolve the CLSID → handler DLL for
-  fuller coverage. Low priority.
-- [ ] **`startup_report` — summary severity tiers.** The `summary` flagged list could rank
-  untrusted-third-party vs missing-target vs MS-file-missing, instead of a flat list. Nice-to-have.
+- [x] **`startup_report` COM-handler resolution and summary severity tiers:** implemented in
+  [P7](docs/plans/P7-startup-report.md) (0.11.0, PR pending; live rows STARTUP_REPORT-09 to -11
+  not yet run; P7-X1 not run, so elevated per-user and 32-bit-only `LocalServer32` handlers are
+  reported uncertain).
 
 ## ⚪ Deliberately out of scope (decisions, not todos)
 

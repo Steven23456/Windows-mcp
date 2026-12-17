@@ -710,19 +710,21 @@ so a failed guard could touch nothing else. Never probe a root guard against a r
 
 | ID | Tier | Ch | Call | Expected | Cleanup |
 |---|---|---|---|---|---|
-| FILE_SEARCH-01 | T0 | L | `{"root":"<scratch>","pattern":"*.txt"}` | Every `.txt` including `deep\a\b\c\leaf.txt` (always recursive); hits carry `Path, Size, Modified`. | — |
+| FILE_SEARCH-01 | T0 | L | `{"root":"<scratch>","pattern":"*.txt"}` | Every `.txt` including `deep\a\b\c\leaf.txt` (always recursive); the reply is `{hits, truncated:false, maxResults:1000, skipped:{inaccessible, links, cloudOnly}}` (P2, 0.8.0) and each hit carries `Path, Size, Modified`; `link-junction` is not entered (`skipped.links` ≥ 1), so `leaf.txt` appears once. | — |
 | FILE_SEARCH-02 | T0 | L | `min_size:1000` with a 999-byte and a 1000-byte file present | Only the 1000-byte file (inclusive boundary). | — |
-| FILE_SEARCH-03 | T0 | L | `modified_since:"not-a-date"`; `modified_since:"2099-01-01T00:00:00Z"` | `'modified_since' must be a valid ISO 8601 datetime, got: 'not-a-date'`; `[]`. | — |
-| FILE_SEARCH-04 | T0 | L | `find_duplicates:true`; again with `dup1.txt` locked | `dup1.txt` and `dup2.txt` grouped, nothing else; with the lock the search still returns (the locked file silently omitted — record). | — |
+| FILE_SEARCH-03 | T0 | L | `modified_since:"not-a-date"`; `modified_since:"2099-01-01T00:00:00Z"` | `'modified_since' must be an ISO 8601 date or datetime, optionally with an offset or Z (2026-12-01T10:00:00-05:00), got: 'not-a-date'` (P2: `12/01/2026` is refused the same way); `hits:[]`. | — |
+| FILE_SEARCH-04 | T0 | L | `find_duplicates:true`; again with `dup1.txt` locked | `dup1.txt` and `dup2.txt` grouped, nothing else; with the lock the search still returns, the locked file omitted and counted in `skipped.inaccessible` (P2; hashed with SHA-256). | — |
 | FILE_SEARCH-05 | T0 | L | `root:"relative"`; `root:"<scratch>\\missing"` | Absolute-path refusal; `DirectoryNotFoundException` text naming the path. | — |
-| FILE_SEARCH-06 | T0 | L | `root:"C:\\Windows\\System32\\drivers\\etc"` | Every file, no cap, no `Truncated` field: **`file_search` is the one uncapped enumerator in the family** — record as S3 candidate against XC-05 (a search of `C:\` would return the whole volume in one response). | — |
+| FILE_SEARCH-06 | T0 | L | `root:"C:\\Windows\\System32\\drivers\\etc"` | Every file under the default cap: `truncated:false`, `maxResults:1000`. P2 added `max_results` (1–10,000) and `truncated`; before it this was the one uncapped enumerator in the family (Appendix C). | — |
 | FILE_SEARCH-07 | T0 | L | E-9 content, basic: `{"root":"<scratch>","pattern":"*.txt","content":"needle"}`; `content:"(?i)NEEDLE"` | `{matches:[{path, line, text}], filesSearched, filesSkipped, truncated:false, maxMatches:100}` with 1-based lines and no `before`/`after` keys; the `(?i)` form finds the same lines. | — |
 | FILE_SEARCH-08 | T0 | L | Context: `content:"needle", context_lines:2`; `context_lines:6` | `before`/`after` with up to two lines each; `'context_lines' must be between 0 and 5, got 6` (also without `content`). | — |
 | FILE_SEARCH-09 | T0 | L | Cap: a file with 5 matching lines; `content:"needle", max_matches:3`; `max_matches:0` | 3 matches, `truncated:true`; `'max_matches' must be between 1 and 1000, got 0`. | — |
 | FILE_SEARCH-10 | T0 | L | Binary skipped: a scratch `.bin` containing a NUL and the word `needle`; `pattern:"*"`, `content:"needle"` | The `.bin` is not in `matches` and `filesSkipped` counts it; a UTF-16 text file containing `needle` (with BOM) is matched. | — |
-| FILE_SEARCH-11 | T0 | L | Invalid and conflicting: `content:"("`; `content:"x", find_duplicates:true`; `content:"x", pattern:"deep\\*.txt"` | `'content' is not a valid regular expression: …`; `'content' and 'find_duplicates' are two different searches; pass one of them`; a refusal naming `pattern` and saying to put the folder in `root` — all before anything is enumerated. (The same `pattern` without `content` is accepted — D-74.) | — |
+| FILE_SEARCH-11 | T0 | L | Invalid and conflicting: `content:"("`; `content:"x", find_duplicates:true`; `content:"x", pattern:"deep\\*.txt"` | `'content' is not a valid regular expression: …`; `'content' and 'find_duplicates' are two different searches; pass one of them`; a refusal naming `pattern` and saying to put the folder in `root` — all before anything is enumerated. (The same `pattern` without `content` is accepted on purpose: the name search joins the folder to `root` — P2; a rooted pattern or one with `:` is refused there.) | — |
 | FILE_SEARCH-12 | T0 | L | Links and cloud files: a file symlink in scratch (`New-Item -ItemType SymbolicLink`, needs Developer Mode or elevation — SKIPPED otherwise) pointing at a file containing `needle`; and, if OneDrive is configured, an online-only file containing `needle` under a `root` there | Neither is in `matches`; `filesSkipped` counts both; the online-only file is still online-only afterwards (not downloaded — check its attribute). Hidden and system files under `root` are searched. | delete the link |
 | FILE_SEARCH-13 | T0 | L | Output cap: a file of 1,000 lines of 400 `x` characters each; `content:"x", max_matches:1000` | Stops well before 1,000 matches with `truncated:true`: the returned `text` values total about 60,000 characters. | — |
+| FILE_SEARCH-14 | T0 | L | P2 (WMCP-09), fresh bundle 0.8.0: `{"root":"C:\\","pattern":"*.log","max_results":50}` | Completes with no error: 50 hits, `truncated:true`, `incomplete.reason:"maxResults"`, `skipped.inaccessible` > 0 (folders it could not list are counted, not fatal). **P2 run 2026-12-16:** 50 hits, `truncated:true`, `inaccessible` 42, `links` 40. | — |
+| FILE_SEARCH-15 | T0 | L | P2 (WMCP-05), fresh bundle 0.8.0: the same name search twice with equivalent `modified_since` cutoffs, one `…-05:00` and one `…Z` for the same instant | Identical hits. **P2 run 2026-12-16:** byte-identical results. | — |
 
 #### file_info, file_hash, file_streams (ReadOnly)
 
@@ -760,15 +762,18 @@ so a failed guard could touch nothing else. Never probe a root guard against a r
 
 | ID | Tier | Ch | Call | Expected | Cleanup |
 |---|---|---|---|---|---|
-| WATCH-01 | T1 | L | `{"mode":"start","path":"<scratch>"}`; `list` | `{Id:"wN", Path, Filter:"*", IncludeSubdirectories:false, Buffered:0, Dropped:0}`; `list` contains it. | stop |
+| WATCH-01 | T1 | L | `{"mode":"start","path":"<scratch>"}`; `list` | `{Id:"wN", Path, Filter:"*", IncludeSubdirectories:false, Buffered:0, Dropped:0, Status:"ok", Overflows:0, LastError:null}` (the last three since P3); `list` contains it. | stop |
 | WATCH-02 | T1 | L | `file_write` `<scratch>\\ev.txt`; `wait 1`; `poll id:wN`; `poll` again | At least one event `{Kind:"created", Path:…ev.txt}`; the second poll `[]` (drained). | stop, delete |
 | WATCH-03 | T1 | L | `start path:<scratch> filter:"*.log" subdirs:true`; create `deep\\a.txt` and `deep\\b.log`; poll | Only `b.log` events. | stop, delete |
-| WATCH-04 | T0 | L | `poll id:"w999"`; `stop id:"w999"` | `[]` and `{stopped:false}` — silent misses. Record as S3 candidate: an unknown session id answers like an idle one (compare `job status` which returns `found:false`). | — |
+| WATCH-04 | T0 | L | `poll id:"w999"`; `stop id:"w999"` | Since P3 (0.9.0): `poll` is the error `No watch session 'w999' (it was never started, or it was stopped).` followed by the open ids or `No sessions are open.`; `stop` still `{stopped:false}`. (Before P3: `[]`, a silent miss.) | — |
 | WATCH-05 | T1 | L | `stop id:wN`; `list` | `{stopped:true}`; the session gone. | — |
 | WATCH-06 | T0 | L | `start` without `path`; `start path:"<scratch>\\missing"`; `poll` without `id`; `mode:"pause"` | `start mode requires 'path'`; `Watch path not found: <path>`; `poll mode requires 'id'`; `Unknown mode 'pause'; expected start\|poll\|stop\|list`. | — |
 | WATCH-07 | T1 | L | `start path:"relative-dir"` | Record: if accepted (resolved against the server's working directory) file S3 — `watch` does not apply the C-1 absolute-path rule the eight file tools enforce. | stop if started |
-| WATCH-08 | T1 | L | `start`; `powershell` creates 2 500 files in `<scratch>\\flood`; `list`; `poll max:100`; `poll max:0` | `Dropped > 0`, `Buffered ≤ 2000`; 100 events; `max:0` coerced to 500. | stop, delete `flood` |
-| WATCH-09 | T1 | L | `start path:"<scratch>\\watched"`; `file_manage delete` that directory `recursive:true confirm:true` while watched | Record: deletion succeeds or an `IOException` (the watcher holds a handle); either way `stop` afterwards returns `true` and the directory can then be deleted. | stop, delete |
+| WATCH-08 | T1 | L | `start`; `powershell` creates 2 500 files in `<scratch>\\flood`; `list`; `poll max:100`; `poll max:0` | `Dropped > 0`, `Buffered ≤ 2000`; 101 entries: one leading `{Kind:"dropped", Count:<n>}` (P3) and 100 events; `max:0` coerced to 500, with no second `dropped` entry unless more were dropped meanwhile. An `overflow` entry may also appear (record). | stop, delete `flood` |
+| WATCH-09 | T1 | L | `start path:"<scratch>\\watched"`; `file_manage delete` that directory `recursive:true confirm:true` while watched | Record: deletion succeeds or an `IOException` (the watcher holds a handle). Since P3, when it succeeds: the next `poll` ends with `{Kind:"error", Message:…}`, `list` shows `Status:"failed"` and `LastError`, and every later `poll` repeats the error. Either way `stop` afterwards returns `true` and the directory can then be deleted. | stop, delete |
+| WATCH-10 | T1 | L | P3 (WMCP-06), fresh bundle 0.9.0: `start path:<scratch>\\burst`; `powershell` creates 20,000 files there; `poll`; `list` | An `{Kind:"overflow"}` entry and `Status:"degraded"`, `Overflows` ≥ 1 — or neither, if the 64 KiB buffer kept up; either way `list` agrees with what `poll` returned, and later file events still arrive. | stop, delete `burst` |
+| WATCH-11 | T0 | L | P3 (WMCP-06), fresh bundle 0.9.0: `poll id:"w-made-up"` | The caller-facing error text naming the id and listing the open ids (not masked, not `[]`). | — |
+| WATCH-12 | T1 | L | P3 (WMCP-06), fresh bundle 0.9.0: `start path:<scratch>\\mv`; rename `mv` to `mv2` with `file_manage move`; `poll`; `list` | `poll` ends with `{Kind:"error"}` whose `Message` says the directory was moved or renamed and names `mv2`; `list` shows `Status:"failed"`. | stop, delete `mv2` |
 
 #### disk_inspect (ReadOnly)
 
@@ -776,10 +781,12 @@ so a failed guard could touch nothing else. Never probe a root guard against a r
 |---|---|---|---|---|---|
 | DISK_INSPECT-01 | T0 | L | `{"mode":"usage","path":"<scratch>\\du"}` with `big\` (3 KB) and `small\` (1 KB); then 12 sub-directories | `big` first, `SizeHuman` like `3.0 KB` (1023 B → `1023 B`, 1024 B → `1.0 KB`); 12 dirs → exactly 10 entries. | — |
 | DISK_INSPECT-02 | T0 | L | `mode:"file_types"` on a tree with `.txt`, `.log` and an extensionless file | Three groups; the extensionless one labelled `(none)`; top-10 cap. | — |
-| DISK_INSPECT-03 | T0 | L | `mode:"stale"` with one file back-dated 400 days, one 364 days, one fresh | Only the 400-day file (threshold 365, hard-coded). | — |
+| DISK_INSPECT-03 | T0 | L | `mode:"stale"` with one file back-dated 400 days, one 364 days, one fresh | Only the 400-day file (threshold 365, hard-coded). P2: at most the 1,000 oldest, oldest first. | — |
 | DISK_INSPECT-04 | T0 | L | `mode:"reclaimable"` twice; `powershell` counts Recycle Bin items before and after | Four non-negative longs, `TotalBytes == Temp + InetCache + RecycleBin`; the Recycle Bin count unchanged (report only, nothing emptied). | — |
 | DISK_INSPECT-05 | T0 | L | `mode:"cleanup"`; `mode:"usage" path:"<scratch>\\missing"`; `mode:"usage" path:"relative"` | `Unknown mode 'cleanup'; expected usage\|reclaimable\|file_types\|stale`; `DirectoryNotFoundException` text; relative: record — S3 candidate if accepted (no absolute-path rule). | — |
-| DISK_INSPECT-06 | T0 | L | `mode:"usage"` with no `path` (defaults to `C:\`) | **SKIPPED by default** — it walks the whole system drive through the uncapped search. Run only if the operator opts in, with the elapsed time recorded as a documented cost. | — |
+| DISK_INSPECT-06 | T0 | L | `mode:"usage"` with no `path` (defaults to `C:\`) | **SKIPPED by default** — it walks the whole system drive (P2: streamed, never capped, unlistable folders and cloud-only files left out of the totals). Run only if the operator opts in, with the elapsed time recorded as a documented cost. | — |
+| DISK_INSPECT-07 | T0 | L | P2 (WMCP-09), fresh bundle 0.8.0: `{"mode":"usage","path":"C:\\Users"}` | Completes with no error (folders that cannot be listed, such as another user's profile, are left out of the totals). **P2 run 2026-12-16:** completed. | — |
+| DISK_INSPECT-08 | T0 | L | P2, fresh bundle 0.8.0: `{"mode":"stale","path":"C:\\Program Files"}` | Exactly 1,000 entries, oldest first (before P2 the reply was unbounded, about 9 MB). **P2 run 2026-12-16:** 1000. | — |
 
 #### storage_health (ReadOnly)
 
@@ -833,6 +840,8 @@ Verbatim messages come from `Tools/ShellTools.cs`, `Services/PowerShellService.c
 | POWERSHELL-08 | T0 | S | HOST-33 (heartbeats) | ≥ 2 `notifications/progress`, `progress` ascending. | — |
 | POWERSHELL-09 | T0 | L | `{"command":"[Console]::OutputEncoding.WebName; 'ünïcødé 日本語 🎉'"}` | `utf-8` and the string intact in `Stdout`. | — |
 | POWERSHELL-10 | T1 | L | A 40 000-character script (`'x'` repeated in comments) that prints `big-ok` | `Stdout` has `big-ok` (the oversize `-File` fallback); `file_manage list %TEMP% pattern:"winmcp-*.ps1"` afterwards → none left. | — |
+| POWERSHELL-11 | T1 | S | P1 (WMCP-03), fresh `bundle/WindowsMcp.exe` 0.7.5: `{"command":"dotnet build <scratch project>"}` on a small project in scratch, then `{"command":"'next'"}` sent right after it returns | The build call returns within build time + 3 s (MSBuild and compiler server nodes left running do not hold it); the second call starts within 1 s of the build ending; nodes left running appear as `ChildrenLeftRunning:N`, and `OutputIncomplete` only when one held the pipe. **P1 run 2026-12-16:** build 1.15 s, the call returned 4.5 s after it was sent (cold start included), the second call started 0.47 s after the build ended, `ChildrenLeftRunning:2` (MSBuild/compiler server nodes, left running on purpose), `OutputIncomplete` absent. | `dotnet build-server shutdown`; delete the project |
+| POWERSHELL-12 | T0 | H | P1 (P8-D), `--transport http --bind 127.0.0.1`, stderr captured: two overlapping `powershell` calls, each command carrying a `wmcp-secret-<guid>` string | Each result's `CallId` (`ps-1`, `ps-2`) matches exactly one `Timing <CallId> queueMs=… execMs=… drainMs=… cleanupMs=… outcome=…` record (`WindowsMcp.Timing`) on stderr; the queued call's `queueMs` ≥ the other's `execMs + drainMs + cleanupMs` (50 ms slack); the secret appears nowhere on stderr. **P1 run 2026-12-16:** `ps-1` and `ps-2` each matched one record; the queued call's `queueMs` 3688 ≥ 3684 + 1 + 2; the secret never appeared. | stop the server |
 
 #### job
 
@@ -848,6 +857,8 @@ Verbatim messages come from `Tools/ShellTools.cs`, `Services/PowerShellService.c
 | JOB-08 | T1 | L | Start 8 sleeping jobs; a 9th `powershell background:true` | `Job limit reached (8 running, max 8). Cancel a job ('job cancel') or wait for one to finish.` | cancel all 8 |
 | JOB-09 | T1 | L | `{"mode":"list"}` | Every id the run created is present with a `State`. | — |
 | JOB-10 | T1 | L | Background job that fails (`exit 3`) | `State:"failed", ExitCode:3`. | — |
+| JOB-11 | T1 | S | P1 (WMCP-03), fresh bundle 0.7.5: a background job whose `start /b` child holds the pipe after the script exits (as `tests/WindowsMcp.Tests/Assets/pipe-holding-fixture.ps1` does); poll `status`; then `job list` | `State:"completed"` within about 2 s of the script exiting, with `OutputIncomplete:true` and `ChildrenLeftRunning:1`; `job list` shows no running job (the slot is free). **P1 run 2026-12-16:** `completed` 2.2 s after it started, `OutputIncomplete:true`, `ChildrenLeftRunning:1`; no running job in `job list`. | kill the child by PID plus creation time |
+| JOB-12 | T1 | S | P1 (WMCP-10), fresh bundle 0.7.5: a background job whose script starts a `start /b` grandchild through `cmd` (the `cmd` exits, orphaning it) and keeps running; record the PID and creation time of every process of the job; then, from a `powershell` call on the same server, `Stop-Process` that server's own `WindowsMcp.exe` while the job runs | No process from the job survives the hard kill, the orphaned grandchild included — checked with `Get-CimInstance Win32_Process` by PID plus creation time and by command line. **P1 run 2026-12-16:** none survived. | — (the harness server is gone) |
 
 #### process (list/orphans read-only; kill only on `<child>`)
 
@@ -899,10 +910,13 @@ Verbatim messages come from `Tools/ShellTools.cs`, `Services/PowerShellService.c
 | SERVICE-03 | T0 | L | `{"action":"status"}`; `{"action":"start"}`; `{"action":"frobnicate"}` | `'status' requires name`; `'start' requires name` (**`start` has no confirm gate** — record as S3 by inspection); `Unknown action 'frobnicate'; expected list\|status\|start\|stop\|restart`. | — |
 | SERVICE-04 | T0 | L | `{"action":"stop","name":"Spooler"}` (no confirm); then `status Spooler` | `'confirm: true' is required for stop/restart actions`; status unchanged. | — |
 | SERVICE-05 | T0 | L | `{"action":"stop","confirm":true}`; `{"action":"restart","confirm":true}` (no name) | `'stop' requires name`; `'restart' requires name` — the confirm gate passed but nothing was named; nothing touched. | — |
-| SERVICE-06 | T0 | L | `{"action":"start","name":"WindowsMcpE2E-NoSuchService"}` | An error naming the service (caller-visible) or the masked text — record. Nothing exists to start. | — |
-| SERVICE-07 | T3 | L | Opted-in only: `restart` of the one benign service the operator named, `confirm:true` | `restarted '<name>'`; `status` `Running` afterwards. An AI operator records BLOCKED. | — |
-| SERVICE-08 | T0 | L | By inspection: `WaitForStatus` throws `System.ServiceProcess.TimeoutException`, not `System.TimeoutException` | S3 by inspection (a 15 s start/stop that does not reach the state would be masked); not executed. | — |
+| SERVICE-06 | T0 | L | `{"action":"start","name":"WindowsMcpE2E-NoSuchService"}` | Since P5 (0.10.0), caller-visible: `Could not start service 'WindowsMcpE2E-NoSuchService': The specified service does not exist as an installed service. Its current state could not be read (…).` (Before P5: the SCM's `Cannot start service … on computer '.'`, or masked — record.) Nothing exists to start. | — |
+| SERVICE-07 | T3 | L | Opted-in only: `restart` of the one benign service the operator named, `confirm:true` | `restarted '<name>'`; `status` `Running` afterwards. Since P5 this is the **only** coverage of a real start and stop that succeed (the unit rows script the SCM), and it is never automated: an AI operator records BLOCKED. A failure must name the Windows reason and end with the state the service was left in. | — |
+| SERVICE-08 | T0 | L | By inspection: a start/stop that does not reach its state within 15 s | **Fixed by P5** (SVC-1, 0.10.0): `WaitForStatus` is gone; the polled wait throws a caller-facing `System.TimeoutException` `Service 'X' did not reach Running within 15 s; it is now StartPending.` Not reachable live without a hung service; proven by `ServiceControlServiceWaitTests` and `ProcessToolsTests.Service_start_timeout_reaches_the_client` (X channel). Was: S3 by inspection, masked. | — |
 | SERVICE-09 | T0 | L | By inspection: no protected-service denylist | Record; not executed. | — |
+| SERVICE-10 | T0 | L | P5 (SVC-1), fresh bundle 0.10.0, only when `status Spooler` is `Running` (otherwise record SKIPPED: the call would start it): `{"action":"start","name":"Spooler"}` | The refusal `Could not start service 'Spooler': An instance of the service is already running. It is now Running.` — the Windows reason and the state, not `Cannot start service Spooler on computer '.'`, not masked. Nothing changes. | — |
+| SERVICE-11 | T0 | L | P5 (SVC-2), fresh bundle 0.10.0: pick a service whose `StartType` is `Disabled` from `service list`; `{"action":"restart","name":"<it>","confirm":true}`; then `status <it>` | `Service '<it>' is Disabled, so it could not be started again after a stop; nothing was changed. Change its start type first, then restart it.`; `status` unchanged. No `Disabled` service on the box: record SKIPPED. | — |
+| SERVICE-12 | T0 | L | P5 (SVC-3), fresh bundle 0.10.0: `service list`, then `status` of every listed name (a `powershell` loop over the harness) | Every `status` succeeds and its `Status` agrees with the listed row (a service changing state meanwhile excepted); no `Cannot open … service` error, including for services that deny `SERVICE_QUERY_STATUS`. | — |
 
 #### scheduled_task (list/get and refusals; create/run/delete are T3)
 
@@ -1120,9 +1134,11 @@ restore the captured values with `audio set` and an even number of toggles at th
 | HTTP_REQUEST-03 | T0 | L | `{"url":"http://127.0.0.1:8765/"}`; `{"url":"http://10.0.0.1/"}`; `{"url":"http://localhost/"}`; `{"url":"file:///C:/Windows/win.ini"}`; `{"url":"ftp://example.com/"}` | Private-IP refusals naming the resolved address; `localhost` refused (resolves to loopback); unsupported scheme refusals (record verbatim). | — |
 | HTTP_REQUEST-04 | T0 | L | `{"url":"https://example.com/definitely-missing"}` (404); `{"url":"https://no-such-host-<runid>.invalid/"}`; `{"url":"https://example.com:81/"}` (connection refused/timeout) | Record each: the 404 is a `Status: 404` result; the unresolvable host is `<url> could not be fetched: …` and the refused/silent port either that or `<url> did not respond within 100s.` (caller-facing since the redirect/SSRF fix mirrored `scrape`'s wrapping; was masked as **`An error occurred invoking 'http_request'.`** — file S2 if still masked). Liveness probe after each. | — |
 | HTTP_REQUEST-05 | T0 | L | `method:"BREW"`; `headers_json:"not json"`; `headers_json:"[1]"` | Record: `method` is unvalidated (a framework error or a 405); malformed headers → a refusal naming `headers_json` or a masked `JsonException` — file S3 if masked. | — |
-| HTTP_REQUEST-06 | T0 | L | `{"url":"https://httpbin.org/bytes/2000000"}` | 2 MB body returned uncapped — record size; S3 candidate against XC-05. | — |
+| HTTP_REQUEST-06 | T0 | L | `{"url":"https://httpbin.org/bytes/2000000"}` | Since P3 (0.9.0): `BodyTruncated:false` (under the 4 MiB default) and `BytesRead` = the body size — record it. (Before P3 the body was uncapped, DEF-033.) | — |
 | HTTP_REQUEST-07 | T0 | L | `{"url":"https://httpbin.org/redirect-to?url=http://127.0.0.1:8765/"}`; the same with an `http://` start URL | https start: `Status: 302` with `Location: http://127.0.0.1:8765/`, unfollowed (https→http is never followed). http start: refused before the hop is requested — `Redirect from http://httpbin.org/redirect-to?… refused. It redirected to http://127.0.0.1:8765/, which targets a private IP address (resolved: 127.0.0.1).` File S2 if the loopback body is returned. | — |
 | HTTP_REQUEST-08 | T0 | L | `{"url":"https://httpbin.org/delay/10"}` | Returns after ≈ 10 s (under the 100 s per-fetch budget, which covers every redirect hop and the body). | — |
+| HTTP_REQUEST-09 | T0 | L | P3 (WMCP-07), fresh bundle 0.9.0: GET of a public file over 10 MB (any download URL that allows GET); `process list` on the server's own PID before and after | `BodyTruncated:true`, `BytesRead:4194304`; the working set rises by less than 40 MB. | — |
+| HTTP_REQUEST-10 | T0 | L | P3, fresh bundle 0.9.0: `{"url":"https://example.com","max_bytes":1024}`; `max_bytes:1023`; `max_bytes:67108865` | `BodyTruncated:true`, `BytesRead:1024`; then a refusal starting `max_bytes must be between 1024 (1 KiB) and 67108864 (64 MiB), got 1023.`, and the same with `67108865`, before anything is sent. | — |
 
 #### scrape (ReadOnly, OpenWorld)
 
@@ -1140,6 +1156,7 @@ restore the captured values with `audio set` and an even number of toggles at th
 | SCRAPE-10 | T0 | S | `--max-tree-elements 20 --flash off`, `owned:Edge` in front, `--call scrape '{"source":"dom"}'` | `Truncated:true` and `Note` containing `the page walk stopped at the element budget (20 elements)`; or the walk-hit-budget-before-a-page refusal naming `--max-tree-elements` — record which. | — |
 | SCRAPE-11 | T0 | L | A page nested > 300 levels: `<scratch>\page-deep.html` cannot be fetched (private IP) — use `https://httpbin.org/html` is shallow, so SKIPPED on L; on S run `WebServiceScrapeTests`' `/deep/400` equivalent via `LocalHttpServerFixture` (X channel) and record | Refusal `… nests its elements 400 levels deep, past the 300-level limit …. Read the raw HTML with http_request instead.`; the server alive after (XC-11). | — |
 | SCRAPE-12 | T0 | L | `{"url":"https://example.com","max_chars":50}` twice | Identical (idempotent). | — |
+| SCRAPE-13 | T0 | L | P3 (WMCP-07), fresh bundle 0.9.0: `{"url":"https://example.com"}` | `DownloadTruncated:false` and `BytesRead` > 0 (the page's size). The 8 MiB cut itself needs a page larger than that, so it is proven by `WebServiceScrapeTests.Large_chunked_page_is_read_to_the_budget` (X channel), not live. | — |
 
 #### firewall (list and refusals only)
 
@@ -1169,6 +1186,12 @@ restore the captured values with `audio set` and an even number of toggles at th
 | STARTUP_REPORT-03 | T0 | L | `{"format":"xml"}`; `{"format":""}` | `Unknown format 'xml'; expected summary\|json\|text\|both` (and for `''`). | — |
 | STARTUP_REPORT-04 | T0 | L | JSON: `Header.Elevated` and `Errors` shape; a `Services` entry for a Microsoft binary | `Elevated:false` (unelevated server); every `Errors` string shaped `section: ExceptionType: message`; the Microsoft entry `Trusted:true` (`Signer` may be null — catalog-signed). | — |
 | STARTUP_REPORT-05 | T0 | L | Second call timing | Materially faster than the first (Authenticode cache). | — |
+| STARTUP_REPORT-06 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{}` (summary) | The counts line reads `… services=N drivers=M hosts=…` with M > 0; no `[driver] … [UNTRUSTED]` line for a Microsoft driver (the catalog check works); any `[driver]` line is `[UNTRUSTED]`, `[MISSING]` or `[UNREADABLE]` — record each. | — |
+| STARTUP_REPORT-07 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{"format":"json"}` | Every key STARTUP_REPORT-01 checks is still there, plus `Drivers`: every entry's `StartType` is `Boot`, `System`, `Automatic` or `Unknown`; `Tcpip` is present with `StartType:"Boot"`, an `ImagePath` ending `\System32\drivers\tcpip.sys` (absolute), `TargetExists:true`, `Trusted:true`, `ImageUnreadable:false`. Any `Status:"NotLoaded"` entry is a driver written to the registry but not loaded — record it. | — |
+| STARTUP_REPORT-08 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{"format":"text"}` | A `== Drivers (M) ==` section after `== Auto-start services (` and before `== Hosts file (`; each line `  <name> (<display>) [<status>/<start>] -> <path>  target=Y\|N trusted=…`, or `[image unreadable]` in place of the two flags. | — |
+| STARTUP_REPORT-09 | T0 | L | P7 (SR-2), fresh bundle 0.11.0: `{}` (summary) | `== Flagged (H high, M medium, L low) ==` followed by `-- High (H) --`, `-- Medium (M) --` and `-- Low (L) --` in that order, every heading present even at 0, each block's line count matching its heading; no `[task]` line for a Microsoft-signed COM handler under `-- High`; every `[UNVERIFIED: <reason>]` line under `-- Low`; no flagged line spans two lines. Record H/M/L and each High line. | — |
+| STARTUP_REPORT-10 | T0 | L | P7 (SR-1), fresh bundle 0.11.0: `{"format":"json"}` | `ScheduledTasks` has COM-handler entries (`ComClassId` set, `ActionArguments` `(COM handler {…})`), NGEN-style ones with a resolved absolute `ActionPath` and a `ComResolution.Source`; every entry with `ComResolution.Certain:false` has `"Trusted": null` and `"Signer": null`; exec tasks still have a boolean `Trusted`. `Flagged` is present and every element has `Kind`, `Line`, `Tag`, `Path` and a `Severity` of `High`, `Medium` or `Low`, the counts agreeing with STARTUP_REPORT-09. Record each distinct `Reason` and any `CheckedProfiles`. | — |
+| STARTUP_REPORT-11 | T0 | L | P7 (SR-1), fresh bundle 0.11.0: `{"format":"text"}` | Each COM-handler task in `== Scheduled tasks (` with `Trusted:null` in STARTUP_REPORT-10 shows `[unverified: <reason>]` in place of `target=… trusted=…`; every other task line keeps the two flags. Record first-call elapsed against STARTUP_REPORT-01's. | — |
 | VERIFY_SIGNATURE-01 | T0 | L | `C:\Windows\System32\notepad.exe`; `C:\Windows\System32\drivers\tcpip.sys`; `C:\Windows\System32\drivers\etc\hosts` | `{Trusted:true, Signer:"CN=Microsoft Windows, …"}`; `{Trusted:true, Signer:null}` (catalog); `{Trusted:false, Signer:null}`. | — |
 | VERIFY_SIGNATURE-02 | T0 | L | `C:\no-such-file-<runid>.exe`; `""`; `C:\Windows` (a directory); `notepad.exe` (relative) | **All** `{Trusted:false, Signer:null}` with no error — file S3 (a missing file is indistinguishable from an unsigned one; the tool should raise `FileNotFoundException` naming the path, and apply the absolute-path rule). | — |
 | VERIFY_SIGNATURE-03 | T0 | L | A `Services` entry from `startup_report` JSON with `Trusted:true` re-verified here | Agrees. | — |
@@ -1436,7 +1459,7 @@ several.
 | http_request, scrape | The private-address check runs on the URL as given; a public host redirecting to a private address is fetched (documented pre-existing hole, C-5). | HTTP_REQUEST-07 | S2 | **Fixed by the redirect/SSRF fix** (`AllowAutoRedirect = false`; `WebService` validates every hop's scheme and address before requesting it, at most 10). Was: re-check every redirect hop, or disable auto-redirect and surface `Location`. |
 | scheduled_task | `create` parses `trigger` with `DateTime.Parse`; the description's own examples `'daily'`, `'onlogon'` raise `FormatException` → masked, and nothing is created. | SCHEDULED_TASK-04 | S2 | **Fixed by D-10** the refusal way: a non-date trigger is an `ArgumentException` naming `trigger`, and the description no longer offers named triggers (named triggers themselves are not built). Was: accept named triggers (`daily`, `onlogon`, `atstartup`) and datetimes; refuse anything else with an `ArgumentException` naming the accepted forms; fix the description. |
 | scheduled_task | `run` of a missing task throws `KeyNotFoundException(name)` — the message is the bare name. | SCHEDULED_TASK-02 | S4 | Use the same `Scheduled task '{name}' not found` text as `get`. |
-| service | `WaitForStatus` throws `System.ServiceProcess.TimeoutException`, not `System.TimeoutException` → a 15 s state timeout would be masked. `start` has no confirm gate. No protected-service denylist. | SERVICE-03, SERVICE-08, SERVICE-09 | S3 | Catch the ServiceProcess type and rethrow `System.TimeoutException`; gate `start` like `stop`; consider a denylist for core services. |
+| service | `WaitForStatus` throws `System.ServiceProcess.TimeoutException`, not `System.TimeoutException` → a 15 s state timeout would be masked. `start` has no confirm gate. No protected-service denylist. | SERVICE-03, SERVICE-08, SERVICE-09 | S3 | The timeout: **fixed by P5** (SVC-1): a polled wait with a caller-facing `System.TimeoutException` naming the state, SERVICE-08. Still open: gate `start` like `stop`; consider a denylist for core services. |
 | process | No self-pid / ancestor / system-process kill guard; the OS ACL is the only backstop and it surfaces masked. | PROCESS-11 | S3 | Refuse the server's own pid and its ancestors, and `System`/`csrss`/`wininit`/`services`/`lsass` by name, before any kill. |
 | process_inspect | A pid that does not exist returns an all-null DTO with `isError:false`. | PROCESS_INSPECT-03 | S3 | Throw `ArgumentException` (`Process with an Id of N is not running`) when both WMI and `GetProcessById` find nothing. |
 | registry_set | `kind` is silently defaulted to `String` for unknown or mis-cased values; `Binary` and `MultiString` can never succeed from a string `data`. | REGISTRY_SET-04, REGISTRY_SET-05 | S3 | Parse `kind` case-insensitively and refuse unknown values naming the six; decode hex for `Binary` and split lines for `MultiString`. |
@@ -1445,16 +1468,16 @@ several.
 | file_streams | A missing path returns an empty result — a typo and a clean file are indistinguishable. | FILE_STREAMS-02 | S3 | Throw `FileNotFoundException` naming the path. |
 | file_info | Behaviour on a missing path is unpinned (possibly a DTO of `-1` attributes and 1601 timestamps). | FILE_INFO-02 | S3 if the DTO | Throw `FileNotFoundException` naming the path. |
 | file_read, file_write | An unknown `encoding` is silently treated as UTF-8. | FILE_READ-08, FILE_WRITE-06 | S4 | Refuse unknown encodings naming the four. |
-| file_search | The one uncapped enumerator in the file family: a search of `C:\` returns every file in one response. | FILE_SEARCH-06 | S3 | Add `max_results` with `Truncated`, like `file_manage list`. |
+| file_search | The one uncapped enumerator in the file family: a search of `C:\` returns every file in one response. | FILE_SEARCH-06 | S3 | **Fixed by P2** (WMCP-09): `max_results` (default 1,000) with `truncated`, FILE_SEARCH-14. |
 | watch, disk_inspect | Both accept a relative `path` (resolved against the server's working directory); the C-1 absolute-path rule is not applied. | WATCH-07, DISK_INSPECT-05 | S3 | Call `RequireAbsolute` in both tools. |
-| watch | `poll`/`stop` with an unknown session id answer like an idle session. | WATCH-04 | S3 | Return `found:false` (as `job` does) or refuse naming the id. |
+| watch | `poll`/`stop` with an unknown session id answer like an idle session. | WATCH-04 | S3 | **Fixed by P3** (WMCP-06, decision 5): `poll` throws `KeyNotFoundException` naming the id and listing the open ids, WATCH-11. `stop` still answers `{stopped:false}`. |
 | integrity | A locked or unreadable watched file is reported `removed`; a corrupt `baseline.json` becomes "no baseline" silently. | INTEGRITY-07 | S3 | Distinguish `unreadable` from `removed`; surface a corrupt store as an error. |
 | verify_signature | A missing file, an empty path, a directory and a relative path all return `{Trusted:false, Signer:null}` — indistinguishable from an unsigned binary. | VERIFY_SIGNATURE-02 | S3 | Throw `FileNotFoundException` naming the path; apply `RequireAbsolute`. |
 | cert_store | `store_name` is not validated; an unknown store raises `CryptographicException` → masked. | CERT_STORE-03 | S3 | Validate against the `StoreName` names or catch and rethrow. |
 | audio | `get` reports `Muted:false` unconditionally and falls back to `50` when the cmdlet is absent; `mute`/`unmute` both send the same toggle; `level` is clamped rather than refused and the reply echoes the unclamped value; `set` drives the volume through zero with ~50 media-key presses. | AUDIO-01, AUDIO-04, AUDIO-05 | S3 | Use the CoreAudio endpoint API (`IAudioEndpointVolume`) for get/set/mute; refuse `level` outside 0-100. |
 | file_dialog | Validates nothing and always reports success; a wrong target types a path into whatever has focus. | FILE_DIALOG-03, FILE_DIALOG-04 | S3 | Refuse when the foreground window is not a file dialog (class `#32770` with a file-name Edit) and when `path` is blank. |
 | hover | `duration_ms` is uncapped and untokened (a ten-minute blocking call is accepted) while `wait` caps at 60 s. | HOVER-05 | S3 | Cap at 60 000 ms and pass the cancellation token. |
-| get_table, get_text, driver_list, cert_store, registry_get, wmi_query, http_request | No output cap while `snapshot`, `scrape` and `file_manage list` have one. | GET_TABLE-05, GET_TEXT-05, DRIVER_LIST-01, REGISTRY_GET-07, WMI_QUERY-07, HTTP_REQUEST-06 | S3 | A `max`/`max_chars` with a `Truncated` signal on each. |
+| get_table, get_text, driver_list, cert_store, registry_get, wmi_query, http_request | No output cap while `snapshot`, `scrape` and `file_manage list` have one. | GET_TABLE-05, GET_TEXT-05, DRIVER_LIST-01, REGISTRY_GET-07, WMI_QUERY-07, HTTP_REQUEST-06 | S3 | A `max`/`max_chars` with a `Truncated` signal on each. `http_request`: **fixed by P3** (WMCP-07): `max_bytes` (default 4 MiB) with `BodyTruncated`, HTTP_REQUEST-09/10. |
 | screenshot | With `annotate:true`, a budget-cut walk appends the note to the element text block but the metadata JSON has no truncation field. | SCREENSHOT-14 | S3 | Add `truncated`/`elementLimit` to the metadata. |
 | ocr | No image-size guard against `OcrEngine.MaxImageDimension` on `display:"all"`. | OCR-05 | S3 | Check the engine's maximum and refuse or tile. |
 | power_action | All nine native failure messages are `Win32Exception` → masked. | POWER_ACTION-04 | S3 (by inspection) | **Fixed by D-10** for the OS refusals; the token plumbing stays masked on purpose. Was: rethrow as `InvalidOperationException` with the message. |
@@ -1468,7 +1491,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 
 <!-- INDEX-START -->
 
-607 test ids, 74 features (generated; do not edit by hand).
+630 test ids, 74 features (generated; do not edit by hand).
 
 | Feature | Tests | Ids |
 |---|---|---|
@@ -1479,7 +1502,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | CLICK | 10 | CLICK-01, CLICK-02, CLICK-03, CLICK-04, CLICK-05, CLICK-06, CLICK-07, CLICK-08, CLICK-09, CLICK-10 |
 | CLIPBOARD | 8 | CLIPBOARD-01, CLIPBOARD-02, CLIPBOARD-03, CLIPBOARD-04, CLIPBOARD-05, CLIPBOARD-06, CLIPBOARD-07, CLIPBOARD-08 |
 | DEFENDER_STATUS | 1 | DEFENDER_STATUS-01 |
-| DISK_INSPECT | 6 | DISK_INSPECT-01, DISK_INSPECT-02, DISK_INSPECT-03, DISK_INSPECT-04, DISK_INSPECT-05, DISK_INSPECT-06 |
+| DISK_INSPECT | 8 | DISK_INSPECT-01, DISK_INSPECT-02, DISK_INSPECT-03, DISK_INSPECT-04, DISK_INSPECT-05, DISK_INSPECT-06, DISK_INSPECT-07, DISK_INSPECT-08 |
 | DRAG | 8 | DRAG-01, DRAG-02, DRAG-03, DRAG-04, DRAG-05, DRAG-06, DRAG-07, DRAG-08 |
 | DRIVER_LIST | 2 | DRIVER_LIST-01, DRIVER_LIST-02 |
 | ENV | 10 | ENV-01, ENV-02, ENV-03, ENV-04, ENV-05, ENV-06, ENV-07, ENV-08, ENV-09, ENV-10 |
@@ -1490,7 +1513,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | FILE_INFO | 3 | FILE_INFO-01, FILE_INFO-02, FILE_INFO-03 |
 | FILE_MANAGE | 18 | FILE_MANAGE-01, FILE_MANAGE-02, FILE_MANAGE-03, FILE_MANAGE-04, FILE_MANAGE-05, FILE_MANAGE-06, FILE_MANAGE-07, FILE_MANAGE-08, FILE_MANAGE-09, FILE_MANAGE-10, FILE_MANAGE-11, FILE_MANAGE-12, FILE_MANAGE-13, FILE_MANAGE-14, FILE_MANAGE-15, FILE_MANAGE-16, FILE_MANAGE-17, FILE_MANAGE-18 |
 | FILE_READ | 11 | FILE_READ-01, FILE_READ-02, FILE_READ-03, FILE_READ-04, FILE_READ-05, FILE_READ-06, FILE_READ-07, FILE_READ-08, FILE_READ-09, FILE_READ-10, FILE_READ-11 |
-| FILE_SEARCH | 13 | FILE_SEARCH-01, FILE_SEARCH-02, FILE_SEARCH-03, FILE_SEARCH-04, FILE_SEARCH-05, FILE_SEARCH-06, FILE_SEARCH-07, FILE_SEARCH-08, FILE_SEARCH-09, FILE_SEARCH-10, FILE_SEARCH-11, FILE_SEARCH-12, FILE_SEARCH-13 |
+| FILE_SEARCH | 15 | FILE_SEARCH-01, FILE_SEARCH-02, FILE_SEARCH-03, FILE_SEARCH-04, FILE_SEARCH-05, FILE_SEARCH-06, FILE_SEARCH-07, FILE_SEARCH-08, FILE_SEARCH-09, FILE_SEARCH-10, FILE_SEARCH-11, FILE_SEARCH-12, FILE_SEARCH-13, FILE_SEARCH-14, FILE_SEARCH-15 |
 | FILE_STREAMS | 2 | FILE_STREAMS-01, FILE_STREAMS-02 |
 | FILE_WRITE | 8 | FILE_WRITE-01, FILE_WRITE-02, FILE_WRITE-03, FILE_WRITE-04, FILE_WRITE-05, FILE_WRITE-06, FILE_WRITE-07, FILE_WRITE-08 |
 | FIND_ELEMENT | 12 | FIND_ELEMENT-01, FIND_ELEMENT-02, FIND_ELEMENT-03, FIND_ELEMENT-04, FIND_ELEMENT-05, FIND_ELEMENT-06, FIND_ELEMENT-07, FIND_ELEMENT-08, FIND_ELEMENT-09, FIND_ELEMENT-10, FIND_ELEMENT-11, FIND_ELEMENT-12 |
@@ -1503,10 +1526,10 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | GET_TEXT | 5 | GET_TEXT-01, GET_TEXT-02, GET_TEXT-03, GET_TEXT-04, GET_TEXT-05 |
 | HOST | 48 | HOST-01, HOST-02, HOST-03, HOST-04, HOST-05, HOST-06, HOST-07, HOST-08, HOST-09, HOST-10, HOST-11, HOST-12, HOST-13, HOST-14, HOST-15, HOST-16, HOST-17, HOST-18, HOST-19, HOST-20, HOST-21, HOST-22, HOST-23, HOST-24, HOST-25, HOST-26, HOST-27, HOST-28, HOST-29, HOST-30, HOST-31, HOST-32, HOST-33, HOST-34, HOST-35, HOST-36, HOST-37, HOST-40, HOST-41, HOST-42, HOST-43, HOST-44, HOST-45, HOST-46, HOST-47, HOST-48, HOST-49, HOST-50 |
 | HOVER | 7 | HOVER-01, HOVER-02, HOVER-03, HOVER-04, HOVER-05, HOVER-06, HOVER-07 |
-| HTTP_REQUEST | 8 | HTTP_REQUEST-01, HTTP_REQUEST-02, HTTP_REQUEST-03, HTTP_REQUEST-04, HTTP_REQUEST-05, HTTP_REQUEST-06, HTTP_REQUEST-07, HTTP_REQUEST-08 |
+| HTTP_REQUEST | 10 | HTTP_REQUEST-01, HTTP_REQUEST-02, HTTP_REQUEST-03, HTTP_REQUEST-04, HTTP_REQUEST-05, HTTP_REQUEST-06, HTTP_REQUEST-07, HTTP_REQUEST-08, HTTP_REQUEST-09, HTTP_REQUEST-10 |
 | INTEGRITY | 9 | INTEGRITY-01, INTEGRITY-02, INTEGRITY-03, INTEGRITY-04, INTEGRITY-05, INTEGRITY-06, INTEGRITY-07, INTEGRITY-08, INTEGRITY-09 |
 | INTERACT_ELEMENT | 12 | INTERACT_ELEMENT-01, INTERACT_ELEMENT-02, INTERACT_ELEMENT-03, INTERACT_ELEMENT-04, INTERACT_ELEMENT-05, INTERACT_ELEMENT-06, INTERACT_ELEMENT-07, INTERACT_ELEMENT-08, INTERACT_ELEMENT-09, INTERACT_ELEMENT-10, INTERACT_ELEMENT-11, INTERACT_ELEMENT-12 |
-| JOB | 10 | JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, JOB-10 |
+| JOB | 12 | JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, JOB-10, JOB-11, JOB-12 |
 | KEY | 10 | KEY-01, KEY-02, KEY-03, KEY-04, KEY-05, KEY-06, KEY-07, KEY-08, KEY-09, KEY-10 |
 | LAUNCH | 9 | LAUNCH-01, LAUNCH-02, LAUNCH-03, LAUNCH-04, LAUNCH-05, LAUNCH-06, LAUNCH-07, LAUNCH-08, LAUNCH-09 |
 | MULTI_EDIT | 7 | MULTI_EDIT-01, MULTI_EDIT-02, MULTI_EDIT-03, MULTI_EDIT-04, MULTI_EDIT-05, MULTI_EDIT-06, MULTI_EDIT-07 |
@@ -1517,7 +1540,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | OBSERVE | 10 | OBSERVE-01, OBSERVE-02, OBSERVE-03, OBSERVE-04, OBSERVE-05, OBSERVE-06, OBSERVE-07, OBSERVE-08, OBSERVE-09, OBSERVE-10 |
 | OCR | 10 | OCR-01, OCR-02, OCR-03, OCR-04, OCR-05, OCR-06, OCR-07, OCR-08, OCR-09, OCR-10 |
 | POWER_ACTION | 6 | POWER_ACTION-01, POWER_ACTION-02, POWER_ACTION-03, POWER_ACTION-04, POWER_ACTION-05, POWER_ACTION-06 |
-| POWERSHELL | 10 | POWERSHELL-01, POWERSHELL-02, POWERSHELL-03, POWERSHELL-04, POWERSHELL-05, POWERSHELL-06, POWERSHELL-07, POWERSHELL-08, POWERSHELL-09, POWERSHELL-10 |
+| POWERSHELL | 12 | POWERSHELL-01, POWERSHELL-02, POWERSHELL-03, POWERSHELL-04, POWERSHELL-05, POWERSHELL-06, POWERSHELL-07, POWERSHELL-08, POWERSHELL-09, POWERSHELL-10, POWERSHELL-11, POWERSHELL-12 |
 | PROCESS | 12 | PROCESS-01, PROCESS-02, PROCESS-03, PROCESS-04, PROCESS-05, PROCESS-06, PROCESS-07, PROCESS-08, PROCESS-09, PROCESS-10, PROCESS-11, PROCESS-12 |
 | PROCESS_INSPECT | 5 | PROCESS_INSPECT-01, PROCESS_INSPECT-02, PROCESS_INSPECT-03, PROCESS_INSPECT-04, PROCESS_INSPECT-05 |
 | REGISTRY_DELETE | 11 | REGISTRY_DELETE-01, REGISTRY_DELETE-02, REGISTRY_DELETE-03, REGISTRY_DELETE-04, REGISTRY_DELETE-05, REGISTRY_DELETE-06, REGISTRY_DELETE-07, REGISTRY_DELETE-08, REGISTRY_DELETE-09, REGISTRY_DELETE-10, REGISTRY_DELETE-11 |
@@ -1525,16 +1548,16 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | REGISTRY_SET | 9 | REGISTRY_SET-01, REGISTRY_SET-02, REGISTRY_SET-03, REGISTRY_SET-04, REGISTRY_SET-05, REGISTRY_SET-06, REGISTRY_SET-07, REGISTRY_SET-08, REGISTRY_SET-09 |
 | RELIABILITY | 3 | RELIABILITY-01, RELIABILITY-02, RELIABILITY-03 |
 | SCHEDULED_TASK | 11 | SCHEDULED_TASK-01, SCHEDULED_TASK-02, SCHEDULED_TASK-03, SCHEDULED_TASK-04, SCHEDULED_TASK-05, SCHEDULED_TASK-06, SCHEDULED_TASK-07, SCHEDULED_TASK-08, SCHEDULED_TASK-09, SCHEDULED_TASK-10, SCHEDULED_TASK-11 |
-| SCRAPE | 12 | SCRAPE-01, SCRAPE-02, SCRAPE-03, SCRAPE-04, SCRAPE-05, SCRAPE-06, SCRAPE-07, SCRAPE-08, SCRAPE-09, SCRAPE-10, SCRAPE-11, SCRAPE-12 |
+| SCRAPE | 13 | SCRAPE-01, SCRAPE-02, SCRAPE-03, SCRAPE-04, SCRAPE-05, SCRAPE-06, SCRAPE-07, SCRAPE-08, SCRAPE-09, SCRAPE-10, SCRAPE-11, SCRAPE-12, SCRAPE-13 |
 | SCREENSHOT | 24 | SCREENSHOT-01, SCREENSHOT-02, SCREENSHOT-03, SCREENSHOT-04, SCREENSHOT-05, SCREENSHOT-06, SCREENSHOT-07, SCREENSHOT-08, SCREENSHOT-09, SCREENSHOT-10, SCREENSHOT-11, SCREENSHOT-12, SCREENSHOT-13, SCREENSHOT-14, SCREENSHOT-15, SCREENSHOT-16, SCREENSHOT-17, SCREENSHOT-18, SCREENSHOT-19, SCREENSHOT-20, SCREENSHOT-21, SCREENSHOT-22, SCREENSHOT-23, SCREENSHOT-24 |
 | SCROLL | 7 | SCROLL-01, SCROLL-02, SCROLL-03, SCROLL-04, SCROLL-05, SCROLL-06, SCROLL-07 |
 | SECURITY_AUDIT | 2 | SECURITY_AUDIT-01, SECURITY_AUDIT-02 |
 | SEQUENCE | 4 | SEQUENCE-01, SEQUENCE-02, SEQUENCE-03, SEQUENCE-04 |
-| SERVICE | 9 | SERVICE-01, SERVICE-02, SERVICE-03, SERVICE-04, SERVICE-05, SERVICE-06, SERVICE-07, SERVICE-08, SERVICE-09 |
+| SERVICE | 12 | SERVICE-01, SERVICE-02, SERVICE-03, SERVICE-04, SERVICE-05, SERVICE-06, SERVICE-07, SERVICE-08, SERVICE-09, SERVICE-10, SERVICE-11, SERVICE-12 |
 | SHORTCUT | 8 | SHORTCUT-01, SHORTCUT-02, SHORTCUT-03, SHORTCUT-04, SHORTCUT-05, SHORTCUT-06, SHORTCUT-07, SHORTCUT-08 |
 | SNAPSHOT | 10 | SNAPSHOT-01, SNAPSHOT-02, SNAPSHOT-03, SNAPSHOT-04, SNAPSHOT-05, SNAPSHOT-06, SNAPSHOT-07, SNAPSHOT-08, SNAPSHOT-09, SNAPSHOT-10 |
 | START_PROCESS | 9 | START_PROCESS-01, START_PROCESS-02, START_PROCESS-03, START_PROCESS-04, START_PROCESS-05, START_PROCESS-06, START_PROCESS-07, START_PROCESS-08, START_PROCESS-09 |
-| STARTUP_REPORT | 5 | STARTUP_REPORT-01, STARTUP_REPORT-02, STARTUP_REPORT-03, STARTUP_REPORT-04, STARTUP_REPORT-05 |
+| STARTUP_REPORT | 11 | STARTUP_REPORT-01, STARTUP_REPORT-02, STARTUP_REPORT-03, STARTUP_REPORT-04, STARTUP_REPORT-05, STARTUP_REPORT-06, STARTUP_REPORT-07, STARTUP_REPORT-08, STARTUP_REPORT-09, STARTUP_REPORT-10, STARTUP_REPORT-11 |
 | STORAGE_HEALTH | 4 | STORAGE_HEALTH-01, STORAGE_HEALTH-02, STORAGE_HEALTH-03, STORAGE_HEALTH-04 |
 | SWITCH_TO_WINDOW | 5 | SWITCH_TO_WINDOW-01, SWITCH_TO_WINDOW-02, SWITCH_TO_WINDOW-03, SWITCH_TO_WINDOW-04, SWITCH_TO_WINDOW-05 |
 | SYSTEM_INFO | 3 | SYSTEM_INFO-01, SYSTEM_INFO-02, SYSTEM_INFO-03 |
@@ -1542,7 +1565,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | VERIFY_SIGNATURE | 4 | VERIFY_SIGNATURE-01, VERIFY_SIGNATURE-02, VERIFY_SIGNATURE-03, VERIFY_SIGNATURE-04 |
 | WAIT | 6 | WAIT-01, WAIT-02, WAIT-03, WAIT-04, WAIT-05, WAIT-06 |
 | WAIT_FOR | 10 | WAIT_FOR-01, WAIT_FOR-02, WAIT_FOR-03, WAIT_FOR-04, WAIT_FOR-05, WAIT_FOR-06, WAIT_FOR-07, WAIT_FOR-08, WAIT_FOR-09, WAIT_FOR-10 |
-| WATCH | 9 | WATCH-01, WATCH-02, WATCH-03, WATCH-04, WATCH-05, WATCH-06, WATCH-07, WATCH-08, WATCH-09 |
+| WATCH | 12 | WATCH-01, WATCH-02, WATCH-03, WATCH-04, WATCH-05, WATCH-06, WATCH-07, WATCH-08, WATCH-09, WATCH-10, WATCH-11, WATCH-12 |
 | WINDOW | 10 | WINDOW-01, WINDOW-02, WINDOW-03, WINDOW-04, WINDOW-05, WINDOW-06, WINDOW-07, WINDOW-08, WINDOW-09, WINDOW-10 |
 | WMI_QUERY | 9 | WMI_QUERY-01, WMI_QUERY-02, WMI_QUERY-03, WMI_QUERY-04, WMI_QUERY-05, WMI_QUERY-06, WMI_QUERY-07, WMI_QUERY-08, WMI_QUERY-09 |
 | XC | 12 | XC-01, XC-02, XC-03, XC-04, XC-05, XC-06, XC-07, XC-08, XC-09, XC-10, XC-11, XC-12 |

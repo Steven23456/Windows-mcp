@@ -54,7 +54,7 @@ public sealed class WebTools
         "'window', else the frontmost such window — with a scroll hint saying whether there is more " +
         "above or below. A dom read walks the browser as a snapshot does, so it replaces the previous " +
         "snapshot's element ids (el_N): take a new snapshot before acting on one. Returns JSON {Source, Url, Title, Chars, Truncated, Content, Summarized, " +
-        "Model, Note}: Chars is the size before max_chars cut it, and Truncated says the text was cut " +
+        "Model, Note, DownloadTruncated, BytesRead}: an http fetch reads at most 8 MiB of HTML (DownloadTruncated says the page was larger and was cut there; BytesRead is how many bytes were read). Chars is the size before max_chars cut it, and Truncated says the text was cut " +
         "by max_chars or by the element budget of a dom walk (Note then names --max-tree-elements). " +
         "summarize:true asks YOUR client's model to condense the page (and to answer 'query' from it, " +
         "if given), waiting up to 120s; clients without the sampling capability, and this server's " +
@@ -270,18 +270,28 @@ public sealed class WebTools
         return titles.Length == 0 ? "(none)" : string.Join(", ", titles);
     }
 
+    private const int MinBodyBytes = 1024;
+    private const int MaxBodyBytes = 64 * 1024 * 1024;
+
     [McpServerTool(Title = "HTTP request", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true), Description("Make an HTTP request to a URL (http/https only; private IPs rejected). Redirects are followed " +
         "(at most 10), and every hop is checked: one to a private address is refused. A redirect from https down to " +
         "http, or to another scheme (an app callback, mailto:), is not followed: that 3xx and its Location header " +
-        "are the answer, with an empty body.Authorization and Proxy-Authorization are not re-sent on a redirect, and Cookie is not sent " +
+        "are the answer, with an empty body. Authorization and Proxy-Authorization are not re-sent on a redirect, and Cookie is not sent " +
         "to another origin; Transfer-Encoding and Expect go only with a body. Any other header you set, an API-key " +
-        "header included, is sent to every hop.")]
+        "header included, is sent to every hop. The response body is read up to max_bytes (default 4 MiB, 1 KiB-64 MiB): " +
+        "BodyTruncated says the body was longer and was cut there, BytesRead is how many body bytes were read. A body that ends before its Content-Length is an error.")]
     public async Task<string> HttpRequest(
         string url,
         [Description("GET|POST|PUT|DELETE|PATCH")] string method = "GET",
         [Description("JSON object of header name->value, e.g. {\"Authorization\":\"Bearer ...\"}")] string? headers_json = null,
-        [Description("Request body for POST/PUT/PATCH")] string? body = null)
+        [Description("Request body for POST/PUT/PATCH")] string? body = null,
+        [Description("Stop reading the response body after this many bytes (1024-67108864; default 4194304)")] int max_bytes = 4 * 1024 * 1024,
+        CancellationToken ct = default)
     {
+        // P3 decision 1 (WMCP-07): checked before anything is sent.
+        if (max_bytes is < MinBodyBytes or > MaxBodyBytes)
+            throw new ArgumentException(
+                $"max_bytes must be between {MinBodyBytes} (1 KiB) and {MaxBodyBytes} (64 MiB), got {max_bytes}.", nameof(max_bytes));
         IDictionary<string, string>? headers = null;
         if (headers_json != null)
         {
@@ -297,7 +307,7 @@ public sealed class WebTools
                     nameof(headers_json));
             }
         }
-        var result = await _web.RequestAsync(url, method, headers, body);
+        var result = await _web.RequestAsync(url, method, headers, body, max_bytes, ct);
         return JsonSerializer.Serialize(result);
     }
 }

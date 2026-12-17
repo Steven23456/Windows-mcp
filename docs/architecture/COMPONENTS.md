@@ -9,7 +9,7 @@ This document provides detailed documentation for each component in the Windows-
 ## Program.cs — Host and DI Entry Point
 
 ### Purpose
-Parses the command line (`Hosting/ServerOptions`, with `WINDOWSMCP_*` env fallbacks) and starts the MCP server over stdio (default) or Streamable HTTP (`--transport http`, built by `Hosting/WindowsMcpHost.BuildHttpApp`). The service registrations and MCP wiring both transports share live in `Hosting/WindowsMcpHost.AddWindowsMcp`.
+Parses the command line (`Hosting/ServerOptions`, with `WINDOWSMCP_*` env fallbacks) and starts the MCP server over stdio (default) or Streamable HTTP (`--transport http`, built by `Hosting/WindowsMcpHost.BuildHttpApp`; the stdio host is built by `BuildStdioHost`). The service registrations and MCP wiring both transports share live in `Hosting/WindowsMcpHost.AddWindowsMcp`.
 
 ### Location
 `src/WindowsMcp/Program.cs`
@@ -39,25 +39,31 @@ public static async Task<int> Main(string[] args)
     //    line overrides as a unit), one "Windows-mcp: tool filter: serving N of 71 tools
     //    (chosen by …)" line on stderr — never stdout
     if (options.ToolFilterSummary() is { } toolFilter) Console.Error.WriteLine($"Windows-mcp: {toolFilter}");
-    return options.IsHttp ? await RunHttpAsync(options) : await RunStdioAsync(args, options);
+    return options.IsHttp ? await RunHttpAsync(options) : await RunStdioAsync(options);
 }
 
-static async Task<int> RunStdioAsync(string[] args, ServerOptions options)
+static async Task<int> RunStdioAsync(ServerOptions options)
 {
     // Force UTF-8 to prevent JSON-RPC response buffering on Windows (cp1252 default)
     Console.OutputEncoding = System.Text.Encoding.UTF8;
     Console.InputEncoding  = System.Text.Encoding.UTF8;
 
-    var builder = Host.CreateApplicationBuilder(args);
-    WindowsMcpHost.ConfigureStderrLogging(builder.Logging, http: false);
-    builder.AddWindowsMcp(options)      // Hosting/WindowsMcpHost: all singletons + AddMcpServer(ServerInfo, ServerInstructions)
-        .WithStdioServerTransport();    //   + call-tool filter (ToolErrors; S-11's indicator bracket
-                                        //   and takeover note) + WithToolsFromAssembly()
-                                        //   + (S-1, filtered only) a PostConfigure that drops every
-                                        //   unserved tool from McpServerOptions.ToolCollection
-    await builder.Build().RunAsync();
+    // H-3: the same seam StdioHostTests builds without running
+    await WindowsMcpHost.BuildStdioHost(options).RunAsync();
     return 0;
 }
+
+// Hosting/WindowsMcpHost.BuildStdioHost(options, configureServices = null)
+var builder = Host.CreateApplicationBuilder();    // no args: ServerOptions.Parse is the only
+                                                  //   command-line reader, as for HTTP
+WindowsMcpHost.ConfigureStderrLogging(builder.Logging, http: false);
+builder.AddWindowsMcp(options)      // Hosting/WindowsMcpHost: all singletons + AddMcpServer(ServerInfo, ServerInstructions)
+    .WithStdioServerTransport();    //   + call-tool filter (ToolErrors; S-11's indicator bracket
+                                    //   and takeover note) + WithToolsFromAssembly()
+                                    //   + (S-1, filtered only) a PostConfigure that drops every
+                                    //   unserved tool from McpServerOptions.ToolCollection
+configureServices?.Invoke(builder.Services);      // tests' overrides, after AddWindowsMcp
+return builder.Build();
 
 static async Task<int> RunHttpAsync(ServerOptions options)
 {
@@ -220,8 +226,8 @@ normalisation the service's containment guards rely on, and a model has no reaso
 | `FileWrite` | Write text to a file (`confirm:true`). C-1: `append:true` adds to the end (the reply says `appended`) instead of replacing; a missing parent directory is created unless `create_parents:false` refuses it by name |
 | `FileManage` | `copy` / `move` / `delete` (`confirm:true`) / `list`. C-1: `copy`/`move` refuse an existing `dst` unless `overwrite:true`, which **replaces** it through the aside/commit/restore path below (a directory `src` is copied as a tree, junctions and symlinks neither descended into nor recreated; a cross-volume move is a copy then a delete; a missing `dst` parent is created); `delete` refuses a non-empty directory unless `recursive:true`, replies `removed link '<path>' (its target is untouched)` for a reparse point and `nothing at '<path>' to delete` when there was nothing there; `list` returns `FileListing` — `pattern` is a case-insensitive name glob (a path separator in it is refused naming the parameter), `recursive` descends but never into a reparse point, hidden and system entries are skipped unless `include_hidden:true`, and the walk stops at `max_entries` (default 1000, range 1–100000 — the tool refuses `0`, which is not "all" here) with `Truncated:true` |
 | `FileInfo` | Get file or directory metadata |
-| `FileSearch` | Search for files by glob `pattern`, `min_size` and `modified_since` (unchanged: `SearchAsync`). E-9: with `content` (a .NET regex, validated in the tool before anything is enumerated) it calls `SearchContentAsync` and returns `{matches:[{path, line, text, before?, after?}], filesSearched, filesSkipped, truncated, maxMatches}` (`before`/`after` omitted without context); `max_matches` 1–1000 (default 100) and `context_lines` 0–5 are range-checked on every call; `content` with `find_duplicates` is refused |
-| `FileEdit` | E-9 (`confirm:true`; destructive, not idempotent): `EditTextAsync(path, old_string, new_string, replace_all, encoding)` — refused in the tool before the file is opened: no confirm, a relative path, an empty `old_string`, a null `new_string`, `old_string == new_string`, an encoding outside `auto`/`utf-8`/`utf-16`/`ascii`/`latin1`. Returns `{path, replacements, firstLine, encoding, bom, lineEndings, bytesBefore, bytesAfter}` |
+| `FileSearch` | Search for files by glob `pattern`, `min_size` and `modified_since` (`SearchAsync`). P2 (0.8.0): the name mode returns `{hits:[{Path, Size, Modified}], truncated, maxResults, skipped:{inaccessible, links, cloudOnly}, incomplete?}` (it was a bare array), `max_results` 1–10,000 (default 1,000) range-checked on every call; `modified_since` is parsed by `ParseCutoffUtc(s, TimeZoneInfo.Local)` — ISO 8601 / RFC 3339 only (`yyyy-MM-dd[(T|t| )HH:mm[:ss[(.|,)f]]][Z|z|±HH|±HHmm|±HH:mm]`, matched by the generated `IsoCutoff` regex and rewritten in one canonical spelling before parsing; US-style and other non-ISO forms refused), `T24:00` is 00:00 the next day, an offset or `Z` decides (a date alone with one is midnight at that offset), no offset is host local time (a date alone or `T24:00` is the start of that day — where midnight is skipped, as in Chile and Cuba, the end of the gap), an explicit spring-forward-gap time is an `ArgumentException`, a fall-back-hour time takes the earlier instant — and reaches the service as a `DateTimeKind.Utc` cutoff, compared inclusively. E-9: with `content` (a .NET regex, validated in the tool before anything is enumerated) it calls `SearchContentAsync` and returns `{matches:[{path, line, text, before?, after?}], filesSearched, filesSkipped, truncated, maxMatches}` (`before`/`after` omitted without context); `max_matches` 1–1000 (default 100) and `context_lines` 0–5 are range-checked on every call; `content` with `find_duplicates` is refused |
+| `FileEdit` | E-9 (`confirm:true`; destructive, not idempotent): `EditTextAsync(path, old_string, new_string, replace_all, encoding)` — refused in the tool before the file is opened: no confirm, a relative path, an empty `old_string`, a null `new_string`, `old_string == new_string`, an encoding outside `auto`/`utf-8`/`utf-16`/`ascii`/`latin1`. Returns `{path, replacements, firstLine, encoding, bom, lineEndings, bytesBefore, bytesAfter}`, plus `retainedBackup` and a `note` (both omitted otherwise) when P2's backup settle kept the displaced file because another program still had it open |
 | `FileHash` | Compute a file's SHA256/SHA1/MD5 hex digest |
 | `FileStreams` | NTFS alternate data streams + reparse (symlink/junction) target |
 | `FileDialog` | Interact with a native open/save dialog |
@@ -271,7 +277,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 | `Process` | actions `list\|orphans\|kill`. `list` is plain by default and carries `CpuPercent` (C-3: two `TotalProcessorTime` readings 250 ms apart, normalised across all cores), ordered and capped by `sort_by` (`memory` default\|`cpu`\|`name`\|`pid`) and `limit` (0 = all) — both **refused**, not ignored, with the shapes below; `includeLineage:true` adds recycle-aware parent lineage + signals (age, runtime kind, system-adjacency, root PID); `groupByRoot:true` collapses processes under their nearest-live root ancestor. `orphans` lists lineage rows whose parent is gone (recycle-aware). `kill` by PID or name (`confirm:true` required); `tree:true` kills descendants leaves-first; `startTime` guards against PID reuse; `graceful:true` posts `WM_CLOSE` to the pid's visible windows and waits `grace_ms` (default 3000, range 0–60000) before forcing, and is refused with `tree`. PID and name kills return `{killed:[{pid, name, graceful, exitedGracefully, forced, waitedMs}]}`; the tree kill keeps its text count. Data path: WMI bulk query → CIM datetime parse → pure lineage classifier. |
 | `ProcessInspect` | Deep per-process detail: parent PID, command line, start time, loaded modules |
 | `StartProcess` | `(string command, string? args_json=null, string? cwd=null, bool use_shell_execute=false)` — `command` alone keeps the old whole-command-line split; with `args_json` (a JSON array of strings, parsed by `ArgvJson`) it is the executable only and the items go to `ArgumentList` verbatim. A `cwd` that does not exist is a `DirectoryNotFoundException` raised before anything is spawned. Returns `{pid, executable, args, cwd}` |
-| `Service` | List/status/start/stop/restart Windows services. `StartType` comes from the SCM, else the registry's `Services\<name>\Start`, else `Unknown`, so one service whose DACL denies `SERVICE_QUERY_CONFIG` no longer fails `list` |
+| `Service` | List/status/start/stop/restart Windows services. `StartType` comes from the SCM, else the registry's `Services\<name>\Start`, else `Unknown`, so one service whose DACL denies `SERVICE_QUERY_CONFIG` no longer fails `list`. P5: `status` of a service that denies `SERVICE_QUERY_STATUS` answers from its enumerated row; `start`/`stop` wait up to 15 s for the request and up to 15 s more for `Running`/`Stopped`, and a timeout or a refusal says why and the state the service is in now; `stop` never stops dependants; `restart` refuses a Disabled service before sending anything and every failure says the state it was left in (see `ServiceControlService` below) |
 | `ScheduledTask` | List/get/run/create/delete scheduled tasks |
 | `EventLog` | Query the Windows Event Log |
 
@@ -296,7 +302,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `Powershell` | `(string command, bool background, int timeout_seconds)` | Execute PowerShell; returns the `PSResult` as JSON (`{Success, Stdout, Stderr, ExitCode, Errors, TimedOut, StdoutTrimmedChars, StderrTrimmedChars}`). Foreground calls emit MCP progress heartbeats every 10s (via an SDK-injected `IProgress<ProgressNotificationValue>`, excluded from the tool schema) so spec-compliant clients reset their request timeout; the foreground execution backstop is 15 min. `timeout_seconds` (C-6) bounds this call to 1–900 s — outside that range, or combined with `background:true`, is an `ArgumentException` naming the parameter and raised before anything is spawned; `0` (default) means the backstop only. On expiry the child tree is killed and the result comes back with `TimedOut:true`, `Success:false`, `ExitCode:-1` and the partial stdout, not an exception. `background:true` starts a `JobService` job and returns its `JobInfo` immediately |
+| `Powershell` | `(string command, bool background, int timeout_seconds)` | Execute PowerShell; returns the `PSResult` as JSON (`{Success, Stdout, Stderr, ExitCode, Errors, TimedOut, StdoutTrimmedChars, StderrTrimmedChars, CallId}`, plus P1's `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership` when not at their defaults). Foreground calls emit MCP progress heartbeats every 10s (via an SDK-injected `IProgress<ProgressNotificationValue>`, excluded from the tool schema) so spec-compliant clients reset their request timeout; the foreground execution backstop is 15 min. `timeout_seconds` (C-6) bounds this call to 1–900 s — outside that range, or combined with `background:true`, is an `ArgumentException` naming the parameter and raised before anything is spawned; `0` (default) means the backstop only. On expiry every process in the call's job object is killed (the tree, in tree-kill mode) and the result comes back with `TimedOut:true`, `Success:false`, `ExitCode:-1` and the partial stdout, not an exception. The description says what `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership:"treeKill"` mean. `background:true` starts a `JobService` job and returns its `JobInfo` immediately |
 
 ---
 
@@ -307,7 +313,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `Job` | `(string mode, string? id, int tail)` | modes `status\|output\|cancel\|list` over background PowerShell jobs. Unknown ids are forgiving (`found:false` / `cancelled:false`). `tail` limits `output` to the last N chars per stream |
+| `Job` | `(string mode, string? id, int tail)` | modes `status\|output\|cancel\|list` over background PowerShell jobs. Unknown ids are forgiving (`found:false` / `cancelled:false`). `tail` limits `output` to the last N chars per stream. A finished job may carry `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership` (P1); `cancel` is `false` once the script has exited on its own |
 
 ---
 
@@ -343,8 +349,8 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `Scrape` | `(url?, query?, source = "http", summarize = false, max_chars = 100000, window?)` → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source:"http"` fetches the URL (http/https only, private address ranges rejected on the URL and on every redirect hop, DNS-rebinding aware) and converts the HTML to Markdown; `source:"dom"` reads the page already open in a Chromium browser — the `window` named, else the frontmost Chromium window in the A-1 inventory (Firefox is refused by name: no page document) — through one `SnapshotAsync(Window, …, UseDom:true)` (the picked window by its handle, `WindowHwnd`, so a same-titled window is never read instead; one that closed first is refused by its title), taking the first page that has a `DocumentId` and rendering it with `DomPage` (text plus one scroll hint). `Chars` is the size before `max_chars` cut it; `Truncated` covers that cut **and** a walk the element budget stopped early, whose `Note` names `--max-tree-elements`. `summarize:true` asks the client's model through MCP sampling (`ScrapeSummary` builds the request, 120 s bound): no capability, the stateless HTTP transport, blank text, no answer, or a failure returns the text with a `Note` saying which. Every refusal (`source`, `max_chars`, `url`/`window` against the source, `query` without `summarize`) names its parameter and runs before anything is fetched or walked. E-8: with `source:"dom"`, an `Unavailable` snapshot (the desktop cannot be read) is refused with the session note |
-| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional JSON headers and body; same http/https-only and private-range rejection, checked on every redirect hop (at most 10; an https→http or non-http(s) redirect is returned unfollowed), and a malformed `headers_json` is an `ArgumentException` naming the parameter |
+| `Scrape` | `(url?, query?, source = "http", summarize = false, max_chars = 100000, window?)` → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note, DownloadTruncated, BytesRead}`. `source:"http"` fetches the URL (http/https only, private address ranges rejected on the URL and on every redirect hop, DNS-rebinding aware), reads at most 8 MiB of HTML (P3: `DownloadTruncated` says the page was cut there, `BytesRead` how many bytes were read) and converts the HTML to Markdown; `source:"dom"` reads the page already open in a Chromium browser — the `window` named, else the frontmost Chromium window in the A-1 inventory (Firefox is refused by name: no page document) — through one `SnapshotAsync(Window, …, UseDom:true)` (the picked window by its handle, `WindowHwnd`, so a same-titled window is never read instead; one that closed first is refused by its title), taking the first page that has a `DocumentId` and rendering it with `DomPage` (text plus one scroll hint). `Chars` is the size before `max_chars` cut it; `Truncated` covers that cut **and** a walk the element budget stopped early, whose `Note` names `--max-tree-elements`. `summarize:true` asks the client's model through MCP sampling (`ScrapeSummary` builds the request, 120 s bound): no capability, the stateless HTTP transport, blank text, no answer, or a failure returns the text with a `Note` saying which. Every refusal (`source`, `max_chars`, `url`/`window` against the source, `query` without `summarize`) names its parameter and runs before anything is fetched or walked. E-8: with `source:"dom"`, an `Unavailable` snapshot (the desktop cannot be read) is refused with the session note |
+| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional JSON headers and body; same http/https-only and private-range rejection, checked on every redirect hop (at most 10; an https→http or non-http(s) redirect is returned unfollowed), and a malformed `headers_json` is an `ArgumentException` naming the parameter. P3: `max_bytes` (1 KiB–64 MiB, default 4 MiB, range-checked before anything is sent) bounds the body read; the JSON `{Status, Headers, Body, BodyTruncated, BytesRead}` says whether it was cut. The request's `CancellationToken` reaches `RequestAsync` |
 
 ---
 
@@ -355,7 +361,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `DiskInspect` | Disk usage analysis: usage (top dirs), reclaimable, file_types, stale |
+| `DiskInspect` | Disk usage analysis: usage (top dirs), reclaimable, file_types, stale (P2: the 1,000 oldest files older than 365 days, oldest first). usage, file_types and stale stream `IFileSystemService.EnumerateAsync` — no search cap, cloud-only files, links and unlistable folders left out of the totals, a root that cannot be opened refused. `stale` keeps a bounded max-heap ordered by write time then path (`DiskService.StaleOrder`), so ties at the 1,000 cut resolve the same way every run |
 
 ---
 
@@ -377,7 +383,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives + per-user SIDs, enabled-state decoded), Startup folders, scheduled tasks, auto-start services (plus any whose start type is `Unknown`; one with no readable ImagePath is summarised `[UNREADABLE]`, not `[UNTRUSTED]`), hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone. Catalog-aware code-signing trust on every file-backed entry. `format`: `summary` (default, inline) / `json` / `text` / `both`; `includeProcesses` opt-in |
+| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives + per-user SIDs, enabled-state decoded), Startup folders, scheduled tasks, auto-start services (plus any whose start type is `Unknown`; one with no readable ImagePath is summarised `[UNREADABLE]`, not `[UNTRUSTED]`), kernel and file-system drivers (P5 `Drivers`: Boot, System, Automatic and Unknown by the registry `Start` value, registry-only ones included as `NotLoaded`; summarised `[driver] … [UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]`), hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone. Catalog-aware code-signing trust on every file-backed entry. COM-handler tasks resolved in the task principal's context (P7 SR-1: `ComClassId`, `ComResolution`; `Trusted:null` and `[UNVERIFIED: reason]` when uncertain; `CheckedProfiles` counts only loaded, readable profiles). The summary groups flagged lines High / Medium / Low (P7 SR-2; the JSON's `Flagged` carries each with its `Severity`). `format`: `summary` (default, inline) / `json` / `text` / `both`; `includeProcesses` opt-in |
 
 ---
 
@@ -410,7 +416,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `Watch` | Live directory watching (`FileSystemWatcher`) with server-side buffering. `mode`: `start` (`path`, `filter` glob, `subdirs`; returns a session id) / `poll` (drain buffered created/changed/deleted/renamed events, `max` default 500) / `stop` / `list` (sessions with buffered/dropped counts). Events sit in a bounded ring (`EventRingBuffer`) between polls; oldest dropped when full |
+| `Watch` | Live directory watching (`FileSystemWatcher`) with server-side buffering. `mode`: `start` (`path`, `filter` glob, `subdirs`; returns a session id; refused past 32 open sessions) / `poll` (drain buffered created/changed/deleted/renamed events, a rename with `OldPath`, plus the synthetic `overflow`, `dropped` and `error` entries; `max` default 500, the leading `dropped` and a failed session's trailing `error` not counted against it; an unknown or stopped id is a `KeyNotFoundException`) / `stop` / `list` (open sessions, failed ones included, with `Status`, `Buffered`, `Dropped`, `Overflows`, `LastError`). Events sit in a bounded ring (`EventRingBuffer`) between polls; oldest dropped when full. See `WatchService` below |
 
 ---
 
@@ -442,10 +448,10 @@ Located in `src/WindowsMcp.Abstractions/`. Each interface is a separate file.
 | `ISessionService` | `GetAsync()` → `SessionState` (E-8: never throws except for cancellation; each fact read independently, a failed read is that field's unknown value; reports only — never elevates, unlocks or switches desktop) |
 | `IJobService` | `StartAsync(command)`, `GetStatus(id)`, `GetOutput(id, tailChars)`, `Cancel(id)`, `List()` |
 | `IUIAutomationService` | `GetStateAsync`, `FindElementAsync(text, kind, scope, windowTitle, includeOffscreen)` and the E-4 overload `FindElementAsync(FindElementRequest)` → `FindElementResult` (the positional one delegates to it), `GetElementAsync`, `GetTextAsync`, `AssertElementAsync` → `AssertResult`, `InteractAsync` → `InteractResult`, `GetTableAsync`, `WaitForAsync(text, timeoutMs, intervalMs, kind, scope, windowTitle, includeOffscreen)` → `ElementInfo?` and the B-6 overload `WaitForAsync(WaitRequest)` → `WaitForResult`, `FocusAsync`, `SnapshotAsync(SnapshotRequest)` → `SnapshotResult`, `GetElementWindowAsync(elementId)` → `long` (E-5: the native handle of the top-level window the element belongs to, for `observe:window`) |
-| `IFileSystemService` | `ReadTextAsync`, `ReadLinesAsync(path, maxBytes, encoding, offsetLines, limitLines)` → `TextWindow` (C-1), `ReadBytesAsync`, `WriteTextAsync(path, content, encoding, append, createParents)`, `CopyAsync(src, dst, overwrite)`, `MoveAsync(src, dst, overwrite)`, `DeleteAsync(path, recursive)`, `ListAsync(path, pattern, recursive, includeHidden, maxEntries)` → `FileListing` (round 4: bounded and cancellable; `startup_report`'s startup-folder scan passes `int.MaxValue` so its reach is unchanged), `SearchAsync`, `GetInfoAsync`, `HashFileAsync`, `ZipAsync`, `UnzipAsync`, and E-9's `EditTextAsync(path, oldString, newString, replaceAll, encoding)` → `FileEditResult` and `SearchContentAsync(ContentSearchRequest)` → `ContentSearchResult` — C-1's flags are **required** parameters, not defaulted: `FileTools` is the only caller and a required flag cannot be forgotten |
+| `IFileSystemService` | `ReadTextAsync`, `ReadLinesAsync(path, maxBytes, encoding, offsetLines, limitLines)` → `TextWindow` (C-1), `ReadBytesAsync`, `WriteTextAsync(path, content, encoding, append, createParents)`, `CopyAsync(src, dst, overwrite)`, `MoveAsync(src, dst, overwrite)`, `DeleteAsync(path, recursive)`, `ListAsync(path, pattern, recursive, includeHidden, maxEntries)` → `FileListing` (round 4: bounded and cancellable; `startup_report`'s startup-folder scan passes `int.MaxValue` so its reach is unchanged), `SearchAsync(root, pattern, minSize, modifiedSince, findDuplicates, maxResults)` → `FileSearchResult` (P2; `modifiedSince` must be `DateTimeKind.Utc`), `EnumerateAsync(root, pattern)` → `IAsyncEnumerable<FileSearchHit>` (P2: the same walk, streamed, uncapped, for `DiskService`), `GetInfoAsync`, `HashFileAsync`, `ZipAsync`, `UnzipAsync`, and E-9's `EditTextAsync(path, oldString, newString, replaceAll, encoding)` → `FileEditResult` and `SearchContentAsync(ContentSearchRequest)` → `ContentSearchResult` — C-1's flags are **required** parameters, not defaulted: `FileTools` is the only caller and a required flag cannot be forgotten |
 | `IFileStreamService` | `GetStreamsAsync(path)` → `FileStreamsDto` (alternate data streams + reparse target) |
 | `IRegistryService` | `GetAsync`, `SetAsync`, `EnumerateValuesAsync`, `EnumerateSubKeysAsync`, `ListAsync(hive, path)` → `RegistryKeyDto` (C-2: values + immediate sub-keys; an absent key is a `KeyNotFoundException`, unlike the enumerators' empty arrays), `DeleteValueAsync` → `bool` (whether it existed), `DeleteKeyAsync(hive, path, recursive)` → `RegistryKeyDeleteResult` |
-| `IServiceControlService` | `ListAsync`, `GetStatusAsync`, `StartAsync`, `StopAsync`, `RestartAsync` |
+| `IServiceControlService` | `ListAsync`, `ListDriversAsync` (P5: kernel and file-system drivers, start type from the registry `Start` value first) → `ServiceDto[]`, `GetStatusAsync`, `StartAsync`, `StopAsync`, `RestartAsync` |
 | `IEventLogService` | `QueryAsync` |
 | `ITaskSchedulerService` | `ListAsync`, `ListDetailedAsync`, `GetAsync`, `CreateAsync`, `DeleteAsync`, `RunAsync` |
 | `IProcessService` | `ListAsync(nameFilter?)` (no CPU sample — the name kill and the startup report enumerate through it) and the C-3 overload `ListAsync(ProcessListOptions)` → `ProcessDto[]` with `CpuPercent`, sorted and capped, `InspectAsync`, `StartDetachedAsync(command)`, `StartDetachedAsync(ProcessStart)`, `KillAsync(pid)` and the C-3 overload `KillAsync(pid, KillOptions)` → `KillResult`, `ListLineageAsync`, `GroupByRootAsync`, `KillGuardedAsync` (still on the interface; the tool now passes `KillOptions.ExpectedStartUtc` instead), `KillTreeAsync` |
@@ -464,10 +470,10 @@ Located in `src/WindowsMcp.Abstractions/`. Each interface is a separate file.
 | `IPowerService` | `ExecuteAsync(action)` — shutdown / reboot / logoff / lock / sleep / hibernate |
 | `INotificationService` | `ShowAsync(title, message, appId?)` → `NotificationResult` (C-4: in-process WinRT toast; `appId` null = the server's own id) |
 | `INetworkService` | `ListAdaptersAsync`, `ListPortsAsync`, `GetWifiAsync`, `DnsLookupAsync`, `PingAsync` |
-| `IWebService` | `ScrapeAsync(url, maxChars = 100000)` → `ScrapeResult` (C-5, replacing the string-returning overload; the scheme and private-address checks run first, `Chars` is the size before the cut), `RequestAsync(url, method, headers, body)` → `HttpResponseDto` |
+| `IWebService` | `ScrapeAsync(url, maxChars = 100000)` → `ScrapeResult` (C-5, replacing the string-returning overload; the scheme and private-address checks run first, `Chars` is the size before the cut), `RequestAsync(url, method, headers, body, maxBytes = 4 MiB, ct)` → `HttpResponseDto` (P3: the body read to `maxBytes`) |
 | `IIntegrityService` | `BaselineAsync`, `CheckAsync`, `GetBaseline`, `DefaultWatchList` |
 | `IUsnService` | `StatusAsync(volume)` → `UsnStatus`, `ReadAsync(volume, startUsn, max)` → `UsnReadResult` |
-| `IWatchService` | `Start(path, filter, subdirs)` → `WatchSession`, `Poll(id, max)` → `WatchEvent[]`, `Stop(id)`, `List()` |
+| `IWatchService` | `Start(path, filter, subdirs)` → `WatchSession`, `Poll(id, max)` → `WatchEvent[]` (P3: an unknown or stopped id is a `KeyNotFoundException`), `Stop(id)` → `bool`, `List()` |
 | `IAuthenticodeInspector` | `Inspect(path)` → `AuthenticodeInfo` (catalog-aware trust + signer) |
 | `ILspEnumerator` | `Enumerate()` → Winsock catalog providers |
 | `IShortcutResolver` | `ResolveTarget(lnk)` → `.lnk` target via IShellLink |
@@ -487,24 +493,24 @@ Located in `src/WindowsMcp.Abstractions/Models/` (one DTOs file per domain, 24 f
 | `WindowDtos.cs` | `WindowAction` (trailing `MatchStrategy`/`Score`/`Hwnd`), `MonitorInfo` (trailing `WorkArea`/`Orientation`/`EffectiveDpi`/`Scale`, all defaulted), `ForegroundResult`, `WindowBoundsResult` (B-9: `Window`, `Before`, `After`, `MatchStrategy`, `Score`, `Restored`), `WindowInfo` (trailing `DesktopId`), `WindowProbe`, `WindowState` (enum, serialised by name), `VirtualDesktopInfo` |
 | `AppDtos.cs` | `AppEntry` (`Name`, `Kind` `shortcut\|packaged\|path`, `Target` — the `.lnk` path or the AUMID, `Source`), `AppMatch` (`Entry`, `Score`, `Strategy` `exact\|prefix\|fuzzy`), `LaunchResult` (`MatchedName`, `Kind`, `Score`, `Pid`, `Hwnd?`, `Title?`, `WindowDetected`, `Strategy`) |
 | `ProcessDtos.cs` | `ProcessDto` (trailing `CpuPercent`, defaulted to 0 — C-3; the lineage and group rows do not carry it), `ProcessSort` (enum, C-3), `ProcessListOptions` (`NameFilter`, `SortBy`, `Limit`), `KillOptions` (`Graceful`, `GraceMs`, `ExpectedStartUtc?`), `KillResult` (`Pid`, `Name`, `Graceful`, `ExitedGracefully`, `Forced`, `WaitedMs`), `ProcessStart`, `ProcessDetailDto`, `ModuleInfo`, `ProcessLineageDto`, `ProcessGroupDto` |
-| `PowerShellDtos.cs` | `PSResult` (success, stdout, stderr, exit code, parsed errors, plus the trailing C-6 `TimedOut` and `StdoutTrimmedChars`/`StderrTrimmedChars`, all defaulted) |
-| `JobDtos.cs` | `JobInfo`, `JobOutput` |
+| `PowerShellDtos.cs` | `PSResult` (success, stdout, stderr, exit code, parsed errors, plus the trailing C-6 `TimedOut` and `StdoutTrimmedChars`/`StderrTrimmedChars`, then P1's `OutputIncomplete` — omitted when false — `ChildrenLeftRunning` — omitted when 0 — `CallId` — `ps-<n>`, always written — and `ProcessOwnership` — `"treeKill"` or omitted; all defaulted) |
+| `JobDtos.cs` | `JobInfo`, `JobOutput` (both with P1's trailing `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership`, omitted from JSON at their defaults) |
 | `SessionDtos.cs` | `SessionState` (E-8: `Elevated`, `IntegrityLevel`, `UserName`, `SessionId`, `Interactive`, `ConnectState`, `Locked` — `bool?` — `InputDesktop` — `string?`, null when not read — `InputDesktopAccess` — `Opened` / `Denied` / `Unknown` — `InputDesktopError` — `int?`, the Win32 error when the open failed — `InputAvailable`, `Note`) |
-| `FileSystemDtos.cs` | E-9's `FileEditResult` (`Path`, `Replacements`, `FirstLine`, `Encoding` — utf-8/utf-16/utf-16-be/utf-32/ascii/latin1 — `Bom`, `LineEndings` — crlf/lf/mixed/none, as found — `BytesBefore`, `BytesAfter`), `ContentSearchRequest` (`Root`, `Content`, `Pattern`, `MinSize`, `ModifiedSince`, `MaxMatches` = 100, `ContextLines` = 0), `ContentMatch` (`Path`, 1-based `Line`, `Text`, `Before?`/`After?`, null without context), `ContentSearchResult` (`Matches`, `FilesSearched`, `FilesSkipped`, `Truncated`, `MaxMatches`); `FileInfoDto`, `FileSearchHit`, `FileEntry` (C-1: `Path`, `Name`, `IsDirectory`, `Size` — 0 for a directory, `Modified` UTC, `Hidden`, plus trailing `IsLink` — round 4b's junction/symlink marker, defaulted so the field is additive), `FileListing` (round 4: `Entries`, `Truncated`, `MaxEntries`), `TextWindow` (C-1: `TotalLines`, `Offset` 1-based, `Returned`, `Truncated`, `Content` joined with `\n`), `AlternateStreamInfo`, `FileStreamsDto`, `RegistryValueDto`, `RegistryKeyDto` (C-2: `Path`, `Values`, `SubKeys`), `RegistryKeyDeleteResult` (`Existed`, `SubKeysRemoved`), `ServiceDto`, `ScheduledTaskDto`, `ScheduledTaskDetailDto`, `EventLogEntryDto` |
+| `FileSystemDtos.cs` | E-9's `FileEditResult` (`Path`, `Replacements`, `FirstLine`, `Encoding` — utf-8/utf-16/utf-16-be/utf-32/ascii/latin1 — `Bom`, `LineEndings` — crlf/lf/mixed/none, as found — `BytesBefore`, `BytesAfter`, then P2's trailing `RetainedBackup?`), P2's `FileSearchResult` (`Hits`, `Truncated`, `MaxResults`, `Skipped`, `Incomplete?`), `SearchSkips` (`Inaccessible`, `Links`, `CloudOnly`) and `SearchCoverage` (`Reason` — `maxResults`/`candidateBudget`/`hashBudget` — `CandidatesExamined`, `BytesHashed`), `ContentSearchRequest` (`Root`, `Content`, `Pattern`, `MinSize`, `ModifiedSince`, `MaxMatches` = 100, `ContextLines` = 0), `ContentMatch` (`Path`, 1-based `Line`, `Text`, `Before?`/`After?`, null without context), `ContentSearchResult` (`Matches`, `FilesSearched`, `FilesSkipped`, `Truncated`, `MaxMatches`); `FileInfoDto`, `FileSearchHit`, `FileEntry` (C-1: `Path`, `Name`, `IsDirectory`, `Size` — 0 for a directory, `Modified` UTC, `Hidden`, plus trailing `IsLink` — round 4b's junction/symlink marker, defaulted so the field is additive), `FileListing` (round 4: `Entries`, `Truncated`, `MaxEntries`), `TextWindow` (C-1: `TotalLines`, `Offset` 1-based, `Returned`, `Truncated`, `Content` joined with `\n`), `AlternateStreamInfo`, `FileStreamsDto`, `RegistryValueDto`, `RegistryKeyDto` (C-2: `Path`, `Values`, `SubKeys`), `RegistryKeyDeleteResult` (`Existed`, `SubKeysRemoved`), `ServiceDto`, `ScheduledTaskDto`, `ScheduledTaskDetailDto` (P7's trailing `ActionKind` — exec/comHandler/other/null — `ComClassId`, `ComData`, `PrincipalSid`, `PrincipalIsGroup`, `RunsElevated`; all defaulted), `EventLogEntryDto` |
 | `NotificationDtos.cs` | `NotificationResult` (C-4: `Shown`, `AppId`, `Registered`, `Note`) |
 | `SystemDtos.cs` | `WmiResultDto` |
 | `NetworkDtos.cs` | `NetworkAdapterDto`, `PortInfoDto`, `WifiInfoDto`, `PingResult` |
 | `FirewallDtos.cs` | `FirewallRuleDto` |
-| `WebDtos.cs` | `HttpResponseDto`, `ScrapeResult` (C-5: `Source` `http\|dom`, `Url` after redirects with any credentials stripped, `Title`, `Chars` before the cut, `Truncated`, `Content`, plus the trailing `Summarized`/`Model`/`Note`), `TransportOptions` (C-5: `Stateless`, with the `Stdio` instance a tool built without one assumes) |
+| `WebDtos.cs` | `HttpResponseDto` (`Status`, `Headers`, `Body`, and P3's `BodyTruncated`, `BytesRead`), `ScrapeResult` (C-5: `Source` `http\|dom`, `Url` after redirects with any credentials stripped, `Title`, `Chars` before the cut, `Truncated`, `Content`, plus the trailing `Summarized`/`Model`/`Note` and P3's `DownloadTruncated`/`BytesRead`), `TransportOptions` (C-5: `Stateless`, with the `Stdio` instance a tool built without one assumes) |
 | `DiskDtos.cs` | `DiskUsageEntry`, `FileTypeEntry`, `StaleFileEntry`, `ReclaimableSpace` |
 | `StorageDtos.cs` | `StorageHealthReport`, `PhysicalDiskInfo`, `DiskInfo`, `VolumeInfo`, `ReliabilityInfo`, `DiskEventInfo` |
 | `SecurityDtos.cs` | `AuthenticodeInfo`, `LspProviderDto`, `SecurityAuditDto`, `DefenderStatusDto`, `CertInfoDto` |
 | `ReliabilityDtos.cs` | `ReliabilityReport`, `MinidumpInfo`, `ReliabilityRecord` |
 | `DriverDtos.cs` | `DriverInfo` |
-| `StartupReportDtos.cs` | `StartupReportDto`, `StartupHeader` + one record per section (`RunEntry`, `StartupFolderEntry`, `StartupTaskEntry`, `StartupServiceEntry`, `HostsEntry`, `DnsEntry`, `LspProviderEntry`, `ShellExtensionEntry`, `ControlPanelAppletEntry`, `AccessibilityToolEntry`, `IfeoEntry`, `WinlogonHookEntry`, `AppInitDllEntry`, `ActiveSetupEntry`, `BrowserProxyEntry`, `TrustedZoneEntry`, `ProcessEntry`) |
+| `StartupReportDtos.cs` | `StartupReportDto` (P5: plus the init-only `Drivers`, default empty; P7: the init-only `Flagged`, default empty), `StartupHeader` + one record per section (`RunEntry`, `StartupFolderEntry`, `StartupTaskEntry` (P7: `Trusted` is `bool?`, null when a COM handler is uncertain; init-only `ComClassId` and `ComResolution`), `StartupServiceEntry`, `StartupDriverEntry` (P5: `Name`, `DisplayName`, `Status`, `StartType`, `ImagePath`, `TargetExists`, `Trusted`, `Signer`, `ImageUnreadable`), `HostsEntry`, `DnsEntry`, `LspProviderEntry`, `ShellExtensionEntry`, `ControlPanelAppletEntry`, `AccessibilityToolEntry`, `IfeoEntry`, `WinlogonHookEntry`, `AppInitDllEntry`, `ActiveSetupEntry`, `BrowserProxyEntry`, `TrustedZoneEntry`, `ProcessEntry`), P7's `ComResolution` (`Source`, `RegistryView`, `Certain`, `Reason`, `Candidates`, `MachineCandidate`, `CheckedProfiles`), `ComCandidate` (`Source`, `Sid`, `Path`, `Exists`, `Trusted`, `Signer`) and `FlaggedEntry` (`Kind`, `Line`, `Tag`, `Path`, init-only `Severity`) |
 | `IntegrityDtos.cs` | `IntegrityItem`, `IntegrityBaseline`, `IntegrityChange`, `IntegrityCheckResult` |
 | `UsnDtos.cs` | `UsnStatus`, `UsnChange`, `UsnReadResult` |
-| `WatchDtos.cs` | `WatchSession`, `WatchEvent` |
+| `WatchDtos.cs` | `WatchSession` (`Id`, `Path`, `Filter`, `IncludeSubdirectories`, `Buffered`, `Dropped`, and P3's `Status` `ok\|degraded\|failed`, `Overflows`, `LastError`), `WatchEvent` (`Kind`, `Path`, `AtUtc`, and P3's `OldPath`, `Message`, `Count`) |
 | `ToolFilterDtos.cs` | `ToolFilterOptions` (S-1 / E-10: `Served`, the wire names this server serves as an `IReadOnlySet<string>?` — null when no filter option was given; registered by the host, read by `SequenceTools`) |
 | `ControlIndicatorDtos.cs` | `HotkeyChord` (S-11: `Modifiers` in `RegisterHotKey` flags — `ModAlt` 1, `ModControl` 2, `ModShift` 4, `ModWin` 8 — `Key` as a virtual-key code, `Display` such as `Ctrl+Alt+Shift+Backspace`; `Default`), `ControlIndicatorOptions` (`Enabled`, `Hotkey`, `Linger` — 5 s in `Default`), `TakeoverRecord` (`At`, wall-clock UTC, and `Hotkey`) |
 
@@ -557,8 +563,8 @@ Uses **H.InputSimulator** (`WindowsInput` namespace) for `SendInput` button, whe
 Executes foreground PowerShell via `System.Diagnostics.Process` (system `powershell.exe`):
 - Serializes all calls through a `SemaphoreSlim(1,1)` gate; one clock — the earlier of the
   caller's `timeout` and the 15-minute execution backstop, started **after** the gate is acquired,
-  so it bounds execution rather than queue-wait — tears down runaway scripts by killing the whole
-  process tree. A `timeout` equal to the backstop is still the caller's clock; one millisecond
+  so it bounds execution rather than queue-wait — tears down runaway scripts by terminating the
+  call's job object (`OwnedProcess.Terminate`; the live tree in tree-kill mode). A `timeout` equal to the backstop is still the caller's clock; one millisecond
   past it is the backstop's, and only the backstop's reason says `(execution backstop)`
 - C-6, two overloads, two behaviours on expiry: `RunAsync(command, timeout, ct)` (the `powershell`
   tool's) **returns** `PSResult` with `TimedOut:true`, `Success:false`, `ExitCode:-1` and
@@ -570,12 +576,30 @@ Executes foreground PowerShell via `System.Diagnostics.Process` (system `powersh
 - The invocation is built under the **caller's** token only, so a clock that fires during the
   temp-script write cannot leave through the exception path; a cancelled write deletes its partial
   `.ps1`
-- Both streams are read by `Pump`s — chunked reads into a `BoundedTextBuffer` that can be
-  inspected before the read finishes — under the caller's token only, so a tree kill closes the
-  write ends and the pumps drain what the script wrote before it died (`HarvestAsync` waits out a
-  2 s `HarvestGrace` for a survivor still holding a pipe, then takes what is buffered). Each
-  stream is capped at `BufferCapacityChars` (1 000 000) with the tail kept, exactly as a job's is,
-  and `StdoutTrimmedChars`/`StderrTrimmedChars` report what was dropped on every path
+- P1: each call gets a `CallId` (`ps-<n>`) and is launched through `OwnedProcess.Start`, which
+  creates a `ProcessJob`, starts `powershell.exe` and assigns it (tree-kill mode, reported as
+  `ProcessOwnership:"treeKill"`, when either step fails). Each kill source registers before any
+  await and names itself — the caller's token `cancelled`, the clock `timedOut`, `Dispose`
+  `shutdown` — and the `OwnedProcess` state machine decides once between it and the script's own
+  exit (`MarkExitedNormally`). After a normal exit, `DetachLeftovers` releases any live non-console
+  member from the job **before** the drain and the count becomes `ChildrenLeftRunning`
+- Both streams are read by `OutputPump`s — chunked reads into a `BoundedTextBuffer` that can be
+  inspected before the read finishes — tied to no token, so a kill closes the write ends and the
+  pumps take what the script wrote before it died. Every exit path but the caller's cancel then
+  drains both for at most `OutputPump.DefaultGrace` (2 s); a pump still open after it switches to
+  discard and the result says `OutputIncomplete:true`. The caller's cancel drains with zero grace
+  and throws. Each stream is capped at `BufferCapacityChars` (1 000 000) with the tail kept,
+  exactly as a job's is, and `StdoutTrimmedChars`/`StderrTrimmedChars` report what was dropped on
+  every path
+- Launch gate and shutdown (P1-A, WMCP-10): the `_disposed` check and the decision to launch are
+  made under one lock, so a call that reaches the launch after `Dispose` began launches nothing
+  (`The server is shutting down; the call was not started.`; one arriving later still is an
+  `ObjectDisposedException`). `Dispose` terminates every in-flight call (`shutdown`) and waits up
+  to 5 s outside the lock; a call it terminated returns normally with `The server is shutting
+  down; the call was terminated.` last in `Errors`
+- One `Information` record per call on the `WindowsMcp.Timing` category (P8-D, `LogTiming`):
+  `Timing <CallId> queueMs execMs drainMs cleanupMs outcome outputIncomplete childrenLeftRunning`,
+  from `Stopwatch` timestamps, never the command; a shutdown-terminated call records `cancelled`
 - Builds the invocation via the shared `PowerShellInvocation` helper: `-EncodedCommand`
   (base64 UTF-16LE, two-line preamble — UTF-8 console encoding, then
   `$ProgressPreference='SilentlyContinue'`) with a temp-`.ps1` `-File` fallback for oversized
@@ -587,36 +611,106 @@ Executes foreground PowerShell via `System.Diagnostics.Process` (system `powersh
 - `Errors[]` still holds only the `<S S="Error">` records (they alone decide `Success`), extracted
   through the same `ClixmlStderr` parser so the two cannot drift
 - Returns `PSResult(Success, Stdout, Stderr, ExitCode, Errors, TimedOut, StdoutTrimmedChars,
-  StderrTrimmedChars)` to callers
+  StderrTrimmedChars, OutputIncomplete, ChildrenLeftRunning, CallId, ProcessOwnership)` to callers
 - On a timeout only stdout is usually there: Windows PowerShell 5.1 emits the `#< CLIXML` header
   as soon as a non-stdout record exists but buffers the records themselves until host shutdown, so
-  a kill loses them. The harvest still decodes what arrived, and an unparseable bare header
+  a kill loses them. The drain still decodes what arrived, and an unparseable bare header
   decodes to `""` rather than reaching the model
 
 ### `JobService`
 
 Background PowerShell jobs (`powershell background:true` + the `job` tool):
 - Spawns children via the same `PowerShellInvocation` helper as the foreground service, but
-  **outside** the foreground serialization gate — jobs run concurrently (cap: 8 running; new
-  starts are rejected when full)
-- Per-job 60-minute backstop kills the process tree and marks the job `timedOut`; `Cancel`
-  marks it `cancelled`; a per-job monitor task is the single writer of the final state
+  **outside** the foreground serialization gate — jobs run concurrently (cap: 8 running or
+  starting; new starts are rejected when full). WMCP-01: admission and reservation are one
+  critical section, and a start that fails or is cancelled releases its reservation exactly once
+- Each job is an `OwnedProcess` with its own `ProcessJob` (P1), so cancel, the backstop and
+  shutdown terminate every member, including an orphaned grandchild. Per-job 60-minute backstop
+  → `timedOut`; `Cancel` → `cancelled`, and `false` once the script has exited on its own (the
+  state machine already decided); a per-job monitor task is the single writer of the final state
   (`completed`/`failed` by exit code otherwise)
-- Stdout/stderr are pumped into `BoundedTextBuffer`s (~1 MB/stream, oldest chars trimmed,
-  trim counters surfaced); the ~32 most recent finished jobs are retained, oldest evicted
+- After the exit the monitor detaches what the script left running (`ChildrenLeftRunning`), then
+  drains both `OutputPump`s for at most 2 s (`OutputIncomplete` when it gives up), so a child
+  holding the pipe cannot keep the job `running` or its slot taken. Stdout/stderr land in
+  `BoundedTextBuffer`s (~1 MB/stream, oldest chars trimmed, trim counters surfaced); the ~32 most
+  recent finished jobs are retained, oldest evicted
+- Launch gate and shutdown (P1-A): `Dispose` closes admission under the lock, waits up to 5 s
+  outside it for starts past the gate to register, terminates every running job (state
+  `cancelled`) and waits up to 5 s for the monitors. A start that loses gets `The server is
+  shutting down; the job was not started.`; one still launching after the wait terminates itself
+  and throws `The server is shutting down; the job was started and then terminated.`. Each job
+  writes one `WindowsMcp.Timing` record keyed by its id
 - Stderr is decoded from CLIXML like the foreground tool's: **once** when the job finishes (in the
   monitor, before the state flips to a terminal value, rewriting the buffer via
   `BoundedTextBuffer.ReplaceAll` so `Tail`/`Length`/`TrimmedChars` stay consistent), and on read
   while a job is still running — `ClixmlStderr` drops a trailing partial document, so a mid-flush
   read still decodes the records that are complete. Stdout is never CLIXML and is left alone
-- Registry pattern mirrors `WatchService`: `Dictionary` + lock, sequential ids (`j1`, `j2`…),
-  forgiving unknown-id semantics
+- Registry pattern mirrors `WatchService`: `Dictionary` + lock, sequential ids (`j1`, `j2`…);
+  forgiving unknown-id semantics (`GetStatus`/`GetOutput` answer null, `Cancel` false), which
+  `watch poll` gave up in P3
 
 ### `BoundedTextBuffer`
 
 Thread-safe bounded text accumulator (lock + `StringBuilder`): keeps the most recent tail once
 capacity is exceeded and counts trimmed chars — the unit-testable core of job output capture
 (sibling of `EventRingBuffer`).
+
+### `WatchService` and `EventRingBuffer` — live watching, with its losses visible (P3)
+
+One `FileSystemWatcher` per session in a `Dictionary` + lock, ids `w1`, `w2`…, each feeding its own
+`EventRingBuffer` (2 000 events, oldest dropped when full):
+- **Admission (WMCP-12).** At most `DefaultMaxSessions` (32) sessions, failed ones included until
+  stopped. The watcher is built outside the lock and disposed when the check fails; the check and
+  the add are one lock, so parallel starts cannot pass the cap, and a failed start takes no slot.
+  The refusal is an `InvalidOperationException` naming the open ids and, separately, the failed
+  ones
+- **Watcher errors (WMCP-06, P3-X1).** `InternalBufferSize` is 64 KiB. The `Error` handler
+  classifies: `InternalBufferOverflowException` adds an `overflow` entry, counts `Overflows` and
+  sets `degraded` (from `ok` only), and the watcher keeps running; anything else (deleting the
+  watched directory or its parent raises `Win32Exception` "Access is denied") adds an `error`
+  entry, sets `failed` and `LastError`, and disposes the watcher. A second error after a failure is
+  ignored
+- **Moves.** Windows raises nothing when the watched directory is renamed or moved, so `Start`
+  opens the service's own handle on it (`CreateFileW`, `FILE_FLAG_BACKUP_SEMANTICS`, every share
+  mode) and records its `GetFinalPathNameByHandleW` path; `Poll` and `List` compare the current
+  final path with that one (ignoring case, so a junction or `subst` path is not a move) and fail
+  the session as for any other error. When the handle cannot be opened the check is skipped and the
+  watch still runs. `Stop`, `Dispose` and a failure release the handle
+- **`Poll`.** An unknown or stopped id is a `KeyNotFoundException` listing the open ids.
+  `EventRingBuffer.DrainReportingDrops(max, root)` drains up to `max` (`<= 0` → 500) under the
+  ring's lock and leads with one `dropped` entry (`Count` = drops since the last report) when the
+  ring dropped any, so each drop is reported once. A failed session's batch always ends with an
+  `error` entry, appended when the drained events hold none, so every later poll repeats it. A
+  batch can therefore be `max` + 2 long
+- **`List`** reads each session's `Status`, `Overflows` and `LastError` under the session's own
+  lock, beside the ring's `Count` and `Dropped` (now read under the ring's lock)
+
+### `OutputPump`, `OwnedProcess`, `ProcessJob` — the P1 process lifecycle
+
+Shared by `PowerShellService` and `JobService`, so the two cannot disagree (all `internal sealed`):
+- **`ProcessJob`** — one Win32 job object (CsWin32: `CreateJobObject`, `SetInformationJobObject`,
+  `AssignProcessToJobObject`, `TerminateJobObject`, `QueryInformationJobObject`), created with
+  `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`. The server holds the only handle, so its death kills every
+  member; an explicit `CREATE_BREAKAWAY_FROM_JOB` still leaves (`SILENT_BREAKAWAY_OK` is not set).
+  `Terminate` kills every member, an orphaned grandchild included. `LiveChildProcesses` counts the
+  live members from `JobObjectBasicProcessIdList`, skipping `conhost.exe`. `Detach` clears the
+  limit flags and then closes the handle — Windows cannot remove a process from a job, so this is
+  the only way to let one outlive the handle; when the flag cannot be cleared it returns `false`
+  and keeps the handle open
+- **`OwnedProcess`** — the launched process and its job. `Start` never fails the call for the job:
+  a creation or assignment failure (of a process still running) logs one warning with the Win32
+  error and runs the call in tree-kill mode (`ProcessOwnership:"treeKill"`). A state machine —
+  `Running → Terminated(reason) | ExitedNormally → Detached`, any → `Disposed`, one lock — makes
+  `Terminate(reason)` (job or tree, chosen by the mode) act only from `Running` and only on a
+  process that has not exited, and `MarkExitedNormally` the script's own claim; whichever comes
+  first wins. `DetachLeftovers` runs only after a normal exit; a job whose flag cannot be cleared
+  is kept referenced for the server's lifetime, so its members are never killed by a GC.
+  `Dispose` closes the job (killing any member still attached) and the process handle
+- **`OutputPump`** — one redirected stream read in 4096-char chunks into a `BoundedTextBuffer`.
+  `DrainAsync(grace)` returns `Complete` at end of stream, else `Incomplete` with what was read;
+  it never cancels the read. After giving up the pump discards: it keeps reading to end of stream
+  without appending (so a child left running never blocks on a full pipe) and closes the reader
+  there. `DefaultGrace` is 2 s
 
 ### `ScreenshotService`
 
@@ -675,6 +769,24 @@ C-3 — the two impure halves around the pure `CpuSample`:
 - `ListAsync(ProcessListOptions)` reads every candidate's `TotalProcessorTime` with a `Stopwatch` timestamp **per process**, waits one `CpuSampleWindow` (250 ms), reads them again, and normalises each with its own elapsed time — walking a few hundred processes takes tens of milliseconds at either end, and one shared window over-counted the processes read first until the whole box summed to 155 %. A process that exits between the readings, or one whose CPU time is unreadable, reads 0. The `ListAsync(nameFilter)` overload is untouched and does **not** sample: the name kill and `startup_report` enumerate through it and must not pay the window
 - `KillAsync(pid, KillOptions)` runs the start-time guard first when one is given (a mismatch aborts and kills nothing, unchanged), then — only when `Graceful` — posts `WM_CLOSE` through the internal `IProcessWindowNative` seam to every **visible** top-level window the pid owns (`EnumWindows` + `GetWindowThreadProcessId` + `IsWindowVisible` + `PostMessage` in `Win32ProcessWindowNative`; a hidden helper window must not make a windowless process look like one that was asked to close), waits for the exit bounded by `GraceMs`, re-reads `HasExited` once when that wait times out — a process that answered the close late is `ExitedGracefully:true, Forced:false`, not forced (round 4) — and calls `Kill()` only if it is still there (`Kill()` on a process that exited meanwhile does not throw on .NET 10, so nothing catches around it). A caller cancellation during the grace wait rethrows and kills nothing: the process has been asked to close and is left to answer. Nothing to post to = forced at once with `ExitedGracefully:false, Forced:true, WaitedMs:0`. The seam and the sample delay are both injected through an `internal` constructor, so the kill path and the sampler are testable with no desktop and no real 250 ms
 
+### `ServiceControlService` — bounded control, polled waits, drivers (P5)
+
+- `StartAsync` / `StopAsync` send the request through `Task.Run` bounded by `WaitAsync(15 s, ct)` (`StartService` can block until the service process connects), then poll the refreshed status every 250 ms (`DefaultPollInterval`) for up to 15 s (`DefaultWaitDeadline`) on a `Stopwatch`; the last sleep is clamped to what is left. A deadline is a caller-facing `System.TimeoutException` naming the service, the target state and the state it reads now (or that the state could not be read); `ServiceController.WaitForStatus` is gone, so its `System.ServiceProcess.TimeoutException` no longer reaches the masking. A cancelled start or stop returns at once and leaves a request already sent in flight
+- A refusal from the SCM is an `InvalidOperationException` `Could not <verb> service 'X': <Windows reason>. It is now <state>.`, the reason unwrapped from the inner `Win32Exception`. Stop is `Stop(stopDependentServices: false)`: a service with running dependants is refused (1051) and nothing else is stopped
+- In the wait, a status read that fails is retried until the deadline; one denied with Win32 error 5 is answered from the service enumeration, then the driver enumeration. A start that has read `StartPending` and then `Stopped` fails at once (`stopped while starting`)
+- `RestartAsync` refuses a Disabled service (SCM, else registry start type) before sending anything. Once past that, the stop request, the stop wait, the start request and the start wait all run on `CancellationToken.None`, each with its own 15 s bounds, and a pending cancellation is honoured only after them (`OperationCanceledException`). Every failure message ends with a fresh read of the state the service was left in
+- `GetStatusAsync`: a describe denied with Win32 error 5 falls back to the enumerated row (by service name, then display name); a name absent from enumeration, or an enumeration that fails, rethrows the denial, never "not found"
+- `ListDriversAsync`: `ServiceController.GetDevices()`, with the start type from the registry's `Services\<name>\Start` first (the SCM can report a boot driver as Manual), then the SCM fallback chain; then every `Services` subkey of `Type` 1 or 2 that `GetDevices()` did not return, as `Status:"NotLoaded"`. Unreadable subkeys are skipped. The internal constructor takes the control, status, deadline, interval and both driver enumerations as seams
+
+`StartupReportService.BuildDriversAsync` keeps the Boot, System, Automatic and Unknown rows of `ListDriversAsync`, reads each `ImagePath` (absent or blank: `System32\drivers\<name>.sys`; a denied key: `ImagePath` null), and normalises it with `NormalizeImagePath`: a fully quoted path unquoted, `\??\UNC\`, `\??\`, `\DosDevices\` and `\GLOBAL??\` stripped, `\SystemRoot` and a root-less `System32\` put under the Windows directory, `\Device\HarddiskVolumeN\…` mapped to its drive letter (`QueryDosDeviceW`, a private `DllImport`); any other root-less relative path goes under `%windir%`. Only a fully qualified path is probed (`File.GetAttributes`: access denied is `ImageUnreadable`, not missing), and only an existing, readable image gets the catalog-aware signature check. The services section uses the same `NormalizeImagePath` and keeps a fully quoted `ImagePath` quoted for `CommandTarget.ResolveFullPath`, so a path with a space is checked whole. `StartupReportRenderer` puts a `Drivers` section after the services, `drivers=N` in the counts line, and flattens CR/LF in driver names, display names and paths
+
+### `StartupReportService` — COM-handler tasks and ranked findings (P7)
+
+- `TaskSchedulerService.ListDetailedAsync` (used only by the startup report) reads the first `ExecAction`, else the first `ComHandlerAction` (`ActionKind:"comHandler"`, `ComClassId` braced upper case, `ComData`), else `"other"`; and the principal: `ReadPrincipal` takes `GroupId` over `UserId` (a `GroupId` or a Group logon is `PrincipalIsGroup`), RunLevel Highest is `RunsElevated`, and the account becomes `PrincipalSid` through `NTAccount.Translate` (a SID string used as is, the three service-account names mapped directly, null when it does not translate), one lookup per distinct account
+- `Startup/ComHandlerResolver.cs` (internal, over the `IComRegistry` seam; `RegistryComReader` reads HKLM and `HKEY_USERS` only, raw `REG_EXPAND_SZ`, and never opens HKCU — any other hive is an `ArgumentException`). A user principal: `HKU\<sid>_Classes` (`HKU\<sid>\Software\Classes` for `S-1-5-18/19/20`) 64-bit, then `HKLM\SOFTWARE\Classes` 64-bit, then the 32-bit view of each; `InprocServer32` before `LocalServer32`. Only machine-wide variables (`SystemRoot`, `windir`, `ProgramFiles`, …) are expanded; a bare file name is looked up in the system folder. A group principal checks every loaded `HKU\<sid>_Classes` it can read (`CheckedProfiles`). `Certain:false`, with no verdict on the entry and each candidate inspected only into `ComResolution.Candidates`/`MachineCandidate`, for: profile not loaded or unreadable, no SID, an elevated task with a per-user registration, a group override or an unreadable loaded hive, TreatAs/AutoTreatAs (reported, not followed), a host binary (`mscoree.dll`, `scrobj.dll`, `rundll32.exe`), a per-user variable or a relative path (not inspected), and a 32-bit-only `LocalServer32`. AppID-hosted and packaged classes are `unresolved` and uncertain; a 32-bit-only `InprocServer32` and an unregistered CLSID are `unresolved` and certain
+- `StartupReportService.BuildTasksAsync` resolves every COM-handler task (and signature-checks its candidates) **before** the trigger filter, then keeps it when it has a Logon/Boot trigger, is unresolved, or has a missing candidate. `Trusted` is the effective handler's verdict when certain, `false` for a certain unresolved handler, `null` otherwise. The internal constructor takes the resolver as a seam
+- `Startup/StartupFlags.cs`: `Collect(report, KnownFolders)` builds the summary's flagged lines (CR/LF flattened in every one) and `Classify` ranks each — High: untrusted outside Windows and Program Files, or any untrusted driver/Winlogon/AppInit/IFEO `Debugger`; Medium: untrusted under Windows or Program Files, missing outside Windows; Low: missing under Windows, `UNREADABLE`, `UNVERIFIED`. The user-writable folders under Windows (`Temp`, `Tasks`, `tracing`, `System32\Tasks`, `System32\spool\drivers\color`, `SysWOW64\Tasks`) count as outside it; paths are normalised (`..`), compared case-insensitively, never by prefix of a longer name. An uncertain COM task with an untrusted or missing candidate is flagged at that candidate's tier with a note; otherwise `[UNVERIFIED: <reason>]`. `BuildAsync` stores the result in `StartupReportDto.Flagged`; `RenderSummary` recomputes it and prints `== Flagged (H high, M medium, L low) ==` with a `-- High/Medium/Low (n) --` block each
+
 ### Refusals at the OS boundary (D-10)
 
 `Process.Start`, the registry API, the power calls and the task scheduler report a refusal as a
@@ -710,6 +822,54 @@ stripped off the answer). `null` means Windows cannot say, and the caller falls 
 as written. `FileSystemService`'s public constructor uses `Win32FinalPathNative.Instance`; an
 `internal` one takes a fake, which is how `PathCanonical` is unit-tested without a second volume.
 
+P2 (WMCP-09, WMCP-02) — the search walk and the edit's change check:
+- **One walk** (`Walk`, a `FileSystemEnumerator<WalkEntry>`) behind the name search, the duplicate
+  search, the content search and `EnumerateAsync`. `IgnoreInaccessible` is **off** so every folder
+  that cannot be listed reaches `ContinueOnError`, which counts it under `inaccessible` and goes on;
+  an error opening the start folder is thrown instead (the runtime's `UnauthorizedAccessException`
+  or `DirectoryNotFoundException` naming it). A junction or directory symlink is not entered
+  (`links`); a reparse folder that is not a link (OneDrive) is. `ClassifyFile` marks a file that is
+  not on disk `CloudOnly` and a file symlink `Link`; the name search counts both and returns
+  neither, the content search counts them as `filesSkipped`, and `EnumerateAsync` drops them.
+  Cancellation is checked on every entry
+- **The pattern** (`SplitPattern`): a folder in a name-mode pattern (`sub\*.txt`) joins the root and
+  the rest is the glob; `.` or an empty glob means every file; a rooted pattern or one with a `:` is
+  an `ArgumentException`. The content search still refuses a folder in `pattern`, and now `:` too
+- **Duplicates** (`SearchDuplicates`): candidates up to `MaxDuplicateCandidates` (250,000; the walk
+  stops past it), then size groups of two or more hashed with SHA-256 (`HashCandidate`, 64 KiB at a
+  time, the token and the byte budget checked per buffer) up to `MaxDuplicateHashBytes` (4 GiB; a
+  size group cut short contributes nothing), then whole hash groups up to `maxResults` — a group
+  that does not fit is skipped and later ones are still returned. Each candidate's attributes are
+  re-read just before it is opened, so one that became a link or cloud-only since the walk is
+  counted, not followed or downloaded. `incomplete.reason` names the first bound hit
+- **Edits of one file are serialized** by a reference-counted `SemaphoreSlim` per key
+  (`EditLockKey`: the full path with its folder resolved through `IFinalPathNative.FinalPathOf`,
+  compared case-insensitively), held from the read until the backup is settled
+- **The change check** (`CheckUnchangedAsync` → `ThrowIfChanged`), before the first replace and
+  every retry: size and write time, then the file ID (`FILE_ID_INFO`, else the 64-bit index) and a
+  SHA-256 of the content against those recorded through the read handle. A sharing or byte-range
+  lock violation during the check is retried after 50 ms and 100 ms, then reported as "in use …
+  nothing was written". The replace targets the name as the folder stores it (`OnDiskSpelling`), so
+  an edit through another case does not rename the file
+- **The backup settle** (`SettleBackup`), after the replace, never through `RecoverFromFailedEdit`:
+  a displaced file whose hash matches the read is deleted only through one `CreateFileW(GENERIC_READ
+  | DELETE, FILE_SHARE_READ)` handle (extended-length path, so a backup path over 260 characters
+  works) that re-hashes it and sets `FileDispositionInfo` — if that open fails because a program
+  still has it open, the backup is kept and returned as `RetainedBackup`. A displaced file that
+  cannot be read at all (no read sharing, an ACL denying read, a byte-range lock) is judged through
+  an attributes-only open (`Compare`): file ID (only where `GetVolumeInformationByHandleW` reports
+  `FILE_SUPPORTS_OPEN_BY_FILE_ID` — NTFS, ReFS; on FAT/exFAT the rename to the backup name can
+  change it), size and last-write time all as read → kept and returned; any of them different → a
+  conflict. A failed attributes-only open is "gone" (nothing reported) only for Win32 error 2/3, or
+  error 5 with `RtlGetLastNtStatus()` = `STATUS_DELETE_PENDING` (`SaysGone`); any other failure
+  (`STATUS_ACCESS_DENIED`, a dropped share, a device not ready) keeps the backup and names it. The
+  opening existence check (`IsGone`, formerly `File.Exists`) and the exclusive open's error 5 use
+  the same rule. One whose
+  hash differs is another writer's change: ours moves aside to `~wmcp-<16 hex>.edit`, theirs is moved back
+  with `File.Move(backup, target, overwrite:false)`, and an `IOException` names both; if the target
+  reappeared meanwhile nothing is overwritten and all three paths are named. Nothing is deleted on
+  the conflict path
+
 ### `WebService` — the fetch, the title, the depth bound
 
 One `HttpClient` per service (and the service is a process singleton; `internal` constructors
@@ -742,6 +902,18 @@ infinite: the service follows redirects and enforces the budget itself:
   reports `Url` as the URL that answered after redirects with any user info stripped and every
   escape intact (`AbsoluteUri`), converts the HTML with `ReverseMarkdown`, and cuts to `maxChars`
   through `TextCap` — `Chars` is the length before the cut
+- **Bodies are read to a byte budget (P3, WMCP-07):** `ScrapeBudgetBytes` (8 MiB) for `scrape`,
+  `maxBytes` (`DefaultRequestBudgetBytes`, 4 MiB; the tool allows 1 KiB–64 MiB) for
+  `http_request`. `ReadBodyAsync` reads the stream into one private, never-pooled buffer that
+  starts at the declared length (or one 64 KiB chunk), doubles, and never grows past the budget
+  plus one byte — the extra byte tells "exactly the budget" from "more", so a `Content-Length`
+  past the budget is read to it, not refused. Every read goes through `WaitAsync(ct)`, so a stream
+  that ignores the token still ends with the fetch budget. Peak allocation is about 3× the budget
+  with a declared length and about 5× without one. `Decode` picks the `Content-Type` charset
+  (code pages registered, so `windows-1252` works), else a byte-order mark, else UTF-8; an unknown
+  or unusable charset, `utf-7` included, falls back. A cut body is decoded without flushing, so a
+  character the cut split is dropped, never U+FFFD. A body that ends before its `Content-Length`
+  (`ReadBodyOrEndedEarlyAsync`) is an `IOException` saying the response from the URL ended early
 - **Failures are answers, not faults:** for `scrape` **and** `http_request`, a refused connection
   or a name that does not resolve (and, for `scrape`, a 404) becomes an `InvalidOperationException`
   naming the URL, and the budget running out a `TimeoutException` naming the URL and the seconds
@@ -858,14 +1030,16 @@ C-4 — toasts in-process, no PowerShell cold start and no serialization gate:
 | `ModelContextProtocol` | 2.4.1 | MCP SDK — stdio transport, `[McpServerTool]` discovery, request filters |
 | `ModelContextProtocol.AspNetCore` | 2.4.1 (lockstep) | Streamable HTTP transport (`WithHttpTransport`, `MapMcp`) on Kestrel via the `Microsoft.AspNetCore.App` framework reference |
 | `FlaUI.UIA3` | 5.0.0 | Windows UI Automation API (UIA3 COM wrapper) |
-| `H.InputSimulator` | 1.* | `SendInput`-based keyboard and mouse simulation |
+| `H.InputSimulator` | 1.5.0 | `SendInput`-based keyboard and mouse simulation |
 | `SkiaSharp` | 4.159.0 | Screenshot capture, image encode/decode |
-| `Microsoft.Windows.CsWin32` | 0.3.* (`PrivateAssets=all`) | Source-generated P/Invoke for Win32 APIs (DPI, AUMID, `SetCursorPos`, `VkKeyScan`, etc.) |
+| `Microsoft.Windows.CsWin32` | 0.3.371 (`PrivateAssets=all`) | Source-generated P/Invoke for Win32 APIs (DPI, AUMID, `SetCursorPos`, `VkKeyScan`, etc.) |
 | `Microsoft.Extensions.Hosting` | shared framework | Generic Host, DI container, configuration (no `PackageReference`; comes with the runtime / `Microsoft.AspNetCore.App`) |
 | `ReverseMarkdown` | 6.4.1 | HTML → Markdown conversion for `Scrape` tool; its transitive `AngleSharp` parser also supplies the document title and the nesting-depth measurement `WebService` bounds the conversion with |
 | `TaskScheduler` | 2.12.2 | Windows Task Scheduler COM automation |
-| `TextCopy` | 6.* | Cross-platform clipboard read/write |
-| `System.ServiceProcess.ServiceController` | 10.* | Windows service control (`service` tool) |
+| `TextCopy` | 6.2.1 | Cross-platform clipboard read/write |
+| `System.ServiceProcess.ServiceController` | 10.0.16 | Windows service control (`service` tool) |
 | `System.Diagnostics.EventLog` | shared framework | Windows Event Log querying (no `PackageReference`; provided by the `net10.0-windows` framework) |
-| `System.Drawing.Common` | 10.* | GDI+ image support (legacy compat) |
-| `System.Management` | 10.* | WMI query execution (`ManagementObjectSearcher`) |
+| `System.Drawing.Common` | 10.0.16 | GDI+ image support (legacy compat) |
+| `System.Management` | 10.0.16 | WMI query execution (`ManagementObjectSearcher`) |
+
+Every version is an exact pin (WMCP-11), and each project commits a `packages.lock.json` (`RestorePackagesWithLockFile` in `Directory.Build.props`); `scripts/build-release.ps1` restores with `RestoreLockedMode=true`, and `dotnet restore Windows-mcp.slnx --locked-mode` checks the tree. A package update moves the pin and the lock file in one change.
