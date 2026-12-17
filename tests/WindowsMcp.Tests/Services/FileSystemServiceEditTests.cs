@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -588,31 +589,47 @@ public class FileSystemServiceEditTests : IDisposable
 
     /// <summary>
     /// "A sharing violation is retried twice (50 ms, 100 ms) as file_write does." Another process
-    /// (an editor, an indexer) holds the target open without delete sharing for ~20 ms - well inside
-    /// the first retry delay - and the edit still lands.
+    /// (an editor, an indexer) holds the target open without delete sharing (FileShare.ReadWrite: the
+    /// change check, which shares everything, can still read it; File.Replace cannot rename it). The
+    /// holder is let go ~20 ms after the FIRST replace attempt - well inside the first retry delay -
+    /// so that attempt meets the violation for certain, and the edit still lands on a retry.
+    /// P2 review (lying test 1): the release used to be timed from EditTempWritten, so the holder
+    /// could be gone before the first replace and the row passed without any retry; the replace
+    /// attempts are now counted. The FileShare.None holder, which the check itself cannot open, is
+    /// <see cref="An_exclusive_holder_that_lets_go_within_the_retries_does_not_fail_the_edit"/>.
     /// </summary>
     [Fact]
     public async Task A_sharing_violation_that_clears_is_retried_and_the_edit_lands()
     {
         var path = Write("busy.ini", "a=1\n");
+        FileStream? holder = null;
         Task? release = null;
+        var replaceAttempts = 0;
         var svc = new FileSystemService
         {
             StageHook = (stage, _) =>
             {
-                if (stage != FileSystemService.Stage.EditTempWritten) return;
-                var holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);   // no FileShare.Delete: File.Replace fails
-                release = Task.Delay(20).ContinueWith(_ => holder.Dispose(), TaskScheduler.Default);
+                if (stage == FileSystemService.Stage.EditTempWritten && holder is null)
+                    holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);   // no FileShare.Delete: File.Replace fails
+                if (stage == FileSystemService.Stage.BeforeReplace && ++replaceAttempts == 1)
+                    release = Task.Delay(20).ContinueWith(_ => holder!.Dispose(), TaskScheduler.Default);
             },
         };
+        try
+        {
+            var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
 
-        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
-
-        release.Should().NotBeNull("the StageHook seam is called once the temp file is written");
-        await release!;
-        result.Replacements.Should().Be(1);
-        File.ReadAllText(path).Should().Be("a=2\n");
-        OnlyTheseEntries("busy.ini");
+            release.Should().NotBeNull("the BeforeReplace stage is reached");
+            await release!;
+            replaceAttempts.Should().BeGreaterThanOrEqualTo(2, "the first replace met the sharing violation and was retried");
+            result.Replacements.Should().Be(1);
+            File.ReadAllText(path).Should().Be("a=2\n");
+            OnlyTheseEntries("busy.ini");
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
     }
 
     /// <summary>
@@ -1948,5 +1965,2461 @@ public class FileSystemServiceEditTests : IDisposable
         File.GetCreationTimeUtc(path).Should().Be(created, "the file keeps its identity, so its creation time");
         File.ReadAllText(path + ":wmcp-ads").Should().Be("stream payload", "the alternate data stream survives");
         OnlyTheseEntries("identity.ini");
+    }
+
+    // ==== P2 step 3 (WMCP-02): an edit cannot lose another writer's change ===========================
+    //
+    // docs/plans/P2-file-search-and-edit.md, step 3. Seams: StageHook at EditRead (after the read
+    // handle closed), BeforeReplace (after the change and identity checks, before File.Replace),
+    // BeforeBackupDelete (after the backup's exclusive open and hash, before its delete) and
+    // ConflictMovedAside (conflict recovery: our edit moved aside, the restore next);
+    // ConflictRestoreMove (the restoring non-overwriting move); EditLockCount.
+
+    /// <summary>P2 step 3.4: our edit moved aside is a short sibling name, independent of the target's.</summary>
+    private const string EditAsideName = @"^~wmcp-[0-9a-f]{16}\.edit$";
+
+    /// <summary>The one entry in the temp directory whose name matches <paramref name="pattern"/>, as a full path.</summary>
+    private string Only(string pattern)
+    {
+        var matches = Entries().Where(n => Regex.IsMatch(n, pattern)).ToArray();
+        matches.Should().ContainSingle($"exactly one entry named like {pattern} (entries: {string.Join(", ", Entries())})");
+        return Path.Combine(_tmp, matches[0]);
+    }
+
+    /// <summary>
+    /// Astra's repro: at EditRead another writer puts same-length content in the file and restores
+    /// its last-write time. Length and mtime agree, so today's check passes and the stale edit
+    /// overwrites them. The content hash catches it.
+    /// </summary>
+    [Fact]
+    public async Task Same_length_change_with_mtime_restored_is_refused()
+    {
+        var path = Write("race.ini", "a=1\n");
+        var stamp = File.GetLastWriteTimeUtc(path);
+        var theirs = "z=9\n"u8.ToArray();
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead) return;
+                File.WriteAllBytes(path, theirs);
+                File.SetLastWriteTimeUtc(path, stamp);
+            },
+        };
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        await act.Should().ThrowExactlyAsync<IOException>().WithMessage(ChangedMessage(path));
+        File.ReadAllBytes(path).Should().Equal(theirs, "the other writer's content survives");
+        OnlyTheseEntries("race.ini");
+    }
+
+    /// <summary>The same change made during a sharing-violation retry is refused on the retry's check.</summary>
+    [Fact]
+    public async Task Same_length_change_during_retry_is_refused()
+    {
+        var path = Write("r.ini", "a=1\n");
+        var stamp = File.GetLastWriteTimeUtc(path);
+        var theirs = "z=9\n"u8.ToArray();
+        var calls = 0;
+        var svc = new FileSystemService
+        {
+            ReplaceFile = (source, destination, backup) =>
+            {
+                if (++calls == 1)
+                {
+                    File.WriteAllBytes(destination, theirs);
+                    File.SetLastWriteTimeUtc(destination, stamp);
+                    throw SharingViolation();
+                }
+                File.Replace(source, destination, backup, ignoreMetadataErrors: true);
+            },
+        };
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        await act.Should().ThrowExactlyAsync<IOException>().WithMessage(ChangedMessage(path));
+        calls.Should().Be(1, "the retry's check refuses before ReplaceFile is called again");
+        File.ReadAllBytes(path).Should().Equal(theirs);
+        OnlyTheseEntries("r.ini");
+    }
+
+    /// <summary>
+    /// A rename-over: a different file with the same length, mtime and content (so the same hash)
+    /// takes the target's name. Only the file ID tells them apart; the edit is refused and the
+    /// replacement stays.
+    /// </summary>
+    [Fact]
+    public async Task Replaced_file_is_refused_by_identity()
+    {
+        var original = "a=1\n"u8.ToArray();
+        var path = Write("r.ini", original);
+        var stamp = File.GetLastWriteTimeUtc(path);
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead) return;
+                var other = Path.Combine(_tmp, "other.ini");
+                File.WriteAllBytes(other, original);
+                File.SetLastWriteTimeUtc(other, stamp);
+                File.Move(other, path, overwrite: true);
+            },
+        };
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        await act.Should().ThrowExactlyAsync<IOException>().WithMessage(ChangedMessage(path));
+        File.ReadAllBytes(path).Should().Equal(original, "the replacement file is left as it is, not edited");
+        OnlyTheseEntries("r.ini");
+    }
+
+    /// <summary>A same-length write in the gap between the checks and File.Replace (the new BeforeReplace stage).</summary>
+    private FileSystemService GapWriter(string path, byte[] theirs, Action<string>? duringRecovery = null, Action<string, string>? restoreMove = null)
+    {
+        var wrote = false;
+        Action<FileSystemService.Stage, string> hook = (stage, arg) =>
+        {
+            if (stage == FileSystemService.Stage.BeforeReplace && !wrote)
+            {
+                wrote = true;
+                File.WriteAllBytes(path, theirs);
+            }
+            if (stage == FileSystemService.Stage.ConflictMovedAside) duringRecovery?.Invoke(arg);
+        };
+        // Without a restoreMove the PRODUCTION restoring move runs, so the rows that rely on it not
+        // overwriting a recreated target test the real one, not a copy of it.
+        return restoreMove is null
+            ? new FileSystemService { StageHook = hook }
+            : new FileSystemService { StageHook = hook, ConflictRestoreMove = restoreMove };
+    }
+
+    /// <summary>
+    /// "The gap after the check": the replace has already displaced the other writer's content to
+    /// the backup when the backup hash shows it. Their content goes back at the path, ours is kept
+    /// as ~wmcp-&lt;hex&gt;.edit, and the caller-facing IOException names both.
+    /// </summary>
+    [Fact]
+    public async Task Write_in_the_check_replace_gap_is_recovered()
+    {
+        var path = Write("gap.ini", "a=1\n");
+        var theirs = "z=9\n"u8.ToArray();
+        var svc = GapWriter(path, theirs);
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        var message = (await act.Should().ThrowExactlyAsync<IOException>()).Which.Message;
+        var aside = Only(EditAsideName);
+        File.ReadAllBytes(path).Should().Equal(theirs, "the other writer's content is put back at the path");
+        File.ReadAllText(aside).Should().Be("a=2\n", "our edit is kept, not discarded");
+        message.Should().Contain(path).And.MatchRegex("(?i)changed by another program");
+        message.Should().Contain(aside, "the caller is told where the edit went");
+        OnlyTheseEntries("gap.ini", Path.GetFileName(aside));
+    }
+
+    /// <summary>
+    /// "The restore fails (seam: the restoring move throws): both files are kept and both paths
+    /// named." Nothing is deleted or overwritten; the target path is empty because our edit was
+    /// moved aside before the restore was attempted.
+    /// </summary>
+    [Fact]
+    public async Task Failed_conflict_restore_keeps_both_files()
+    {
+        var path = Write("gap.ini", "a=1\n");
+        var theirs = "z=9\n"u8.ToArray();
+        string? backupSeen = null;
+        var svc = GapWriter(path, theirs, restoreMove: (backup, _) =>
+        {
+            backupSeen = backup;
+            throw new IOException("simulated: the restoring move failed");
+        });
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        var message = (await act.Should().ThrowAsync<IOException>()).Which.Message;
+        backupSeen.Should().NotBeNull("the restore was attempted through the seam");
+        var aside = Only(EditAsideName);
+        var backup = Only(BackupName);
+        backup.Should().Be(backupSeen);
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        File.ReadAllBytes(backup).Should().Equal(theirs);
+        message.Should().Contain(aside).And.Contain(backup);
+        OnlyTheseEntries(Path.GetFileName(aside), Path.GetFileName(backup));
+    }
+
+    /// <summary>
+    /// A third writer recreates the target between our edit being moved aside and the restore. The
+    /// non-overwriting move fails; nothing is overwritten: the new target, our edit and the earlier
+    /// version all remain, and the message names both recovery files.
+    /// </summary>
+    [Fact]
+    public async Task Recreated_target_during_restore_is_not_overwritten()
+    {
+        var path = Write("gap.ini", "a=1\n");
+        var theirs = "z=9\n"u8.ToArray();
+        var third = "third writer\n"u8.ToArray();
+        var svc = GapWriter(path, theirs, duringRecovery: target => File.WriteAllBytes(target, third));
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        var message = (await act.Should().ThrowExactlyAsync<IOException>()).Which.Message;
+        var aside = Only(EditAsideName);
+        var backup = Only(BackupName);
+        File.ReadAllBytes(path).Should().Equal(third, "the recreated target is not overwritten");
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        File.ReadAllBytes(backup).Should().Equal(theirs, "the earlier version is kept as a second recovery file");
+        message.Should().Contain(aside).And.Contain(backup);
+        message.Should().MatchRegex("(?i)earlier version");
+        OnlyTheseEntries("gap.ini", Path.GetFileName(aside), Path.GetFileName(backup));
+    }
+
+    /// <summary>
+    /// The case RecoverFromFailedEdit would get wrong: the third writer puts the ORIGINALLY READ
+    /// bytes back at the path. The backup is then the only copy of the intervening writer's change,
+    /// so it is kept and named, and nothing is deleted.
+    /// </summary>
+    [Fact]
+    public async Task Original_bytes_recreated_during_recovery_keep_the_backup()
+    {
+        var original = "a=1\n"u8.ToArray();
+        var path = Write("gap.ini", original);
+        var theirs = "z=9\n"u8.ToArray();
+        var svc = GapWriter(path, theirs, duringRecovery: target => File.WriteAllBytes(target, original));
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        var message = (await act.Should().ThrowExactlyAsync<IOException>()).Which.Message;
+        var aside = Only(EditAsideName);
+        var backup = Only(BackupName);
+        File.ReadAllBytes(path).Should().Equal(original);
+        File.ReadAllBytes(backup).Should().Equal(theirs, "the intervening writer's change exists only here");
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        message.Should().Contain(backup);
+        OnlyTheseEntries("gap.ini", Path.GetFileName(aside), Path.GetFileName(backup));
+    }
+
+    /// <summary>A 250-character target name still gets a valid recovery file name (not built from the target's).</summary>
+    [Fact]
+    public async Task Recovery_name_fits_a_long_target_name()
+    {
+        var name = new string('n', 246) + ".ini";
+        var path = Write(name, "a=1\n");
+        var theirs = "z=9\n"u8.ToArray();
+        var svc = GapWriter(path, theirs);
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        (await act.Should().ThrowExactlyAsync<IOException>()).Which.Message.Should().MatchRegex("(?i)changed by another program",
+            "the conflict is reported, not a path-too-long failure of the recovery");
+        var aside = Only(EditAsideName);
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        File.ReadAllBytes(path).Should().Equal(theirs);
+    }
+
+    /// <summary>
+    /// P2-A: a writer opened the target for write with FILE_SHARE_DELETE after the edit's read
+    /// handle closed (EditRead) and holds it across the replace. File.Replace succeeds and moves
+    /// that open file to the backup (P2-X3), so the writer's next write lands there. The backup is
+    /// kept, retainedBackup names it, and the bytes written afterwards are in that file.
+    /// </summary>
+    [Fact]
+    public async Task Writer_holding_the_displaced_file_keeps_the_backup()
+    {
+        var path = Write("held.ini", "a=1\n");
+        FileStream? writer = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage == FileSystemService.Stage.EditRead && writer is null)
+                    writer = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            },
+        };
+        try
+        {
+            var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+            writer.Should().NotBeNull("the stage hook opened the writer");
+            File.ReadAllText(path).Should().Be("a=2\n", "the edit landed");
+            result.RetainedBackup.Should().NotBeNull("a writer still had the previous version open for writing");
+            Path.GetDirectoryName(result.RetainedBackup).Should().Be(_tmp);
+            Path.GetFileName(result.RetainedBackup).Should().MatchRegex(BackupName);
+            File.Exists(result.RetainedBackup).Should().BeTrue();
+
+            writer!.Position = 0;
+            writer.Write("LATE"u8);
+            writer.Flush();
+
+            using var read = new FileStream(result.RetainedBackup!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var head = new byte[4];
+            read.ReadExactly(head);
+            head.Should().Equal("LATE"u8.ToArray(), "what the writer writes now goes to the retained backup");
+        }
+        finally
+        {
+            writer?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// P2-A: at BeforeBackupDelete the backup is held open GENERIC_READ|DELETE with FILE_SHARE_READ,
+    /// so a writer that tries to open it now gets a sharing violation (32); the delete completes.
+    /// </summary>
+    [Fact]
+    public async Task Write_during_backup_cleanup_is_excluded()
+    {
+        var path = Write("clean.ini", "a=1\n");
+        int? error = null;
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupDelete) return;
+                backupSeen = arg;
+                try
+                {
+                    using var late = new FileStream(arg, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    error = 0;
+                }
+                catch (IOException ex)
+                {
+                    error = ex.HResult & 0xFFFF;
+                }
+            },
+        };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        backupSeen.Should().NotBeNull("the BeforeBackupDelete stage is reached on the matching-hash path");
+        Path.GetFileName(backupSeen).Should().MatchRegex(BackupName);
+        error.Should().Be(32, "the exclusive open shuts out a new writer until the delete");
+        result.RetainedBackup.Should().BeNull();
+        File.Exists(backupSeen).Should().BeFalse("the delete then completes");
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("clean.ini");
+    }
+
+    /// <summary>With no other handle open, the matching-hash path deletes the backup as today and adds no retainedBackup.</summary>
+    [Fact]
+    public async Task Uncontended_edit_still_deletes_its_backup()
+    {
+        var path = Write("plain.ini", "a=1\n");
+        var stages = new List<FileSystemService.Stage>();
+        var svc = new FileSystemService { StageHook = (stage, _) => stages.Add(stage) };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        result.RetainedBackup.Should().BeNull();
+        File.ReadAllText(path).Should().Be("a=2\n");
+        stages.Should().ContainInOrder(
+            [FileSystemService.Stage.BeforeReplace, FileSystemService.Stage.BeforeBackupDelete],
+            "the backup goes through the exclusive open and hash before it is deleted");
+        OnlyTheseEntries("plain.ini");
+    }
+
+    /// <summary>The same file under another spelling: a lower-case drive letter, an upper-case folder, a lower-case name.</summary>
+    private static string Respell(string path)
+    {
+        var dir = Path.GetDirectoryName(path)!;
+        return char.ToLowerInvariant(dir[0]) + dir[1..].ToUpperInvariant() + Path.DirectorySeparatorChar + Path.GetFileName(path).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Two edits of one file through different spellings serialize on the canonical path: the
+    /// second does not read until the first has landed, so it finds "v=1" and both land in order.
+    /// Without the lock the second reads "v=0", finds no "v=1" and is refused.
+    /// </summary>
+    [Fact]
+    public async Task Concurrent_edits_of_one_file_serialize()
+    {
+        var path = Write("A.txt", "v=0\n");
+        var other = Respell(path);
+        other.Should().NotBe(path, "the second spelling differs as a string");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead || Interlocked.Increment(ref first) != 1) return;
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+
+        var one = Task.Run(() => svc.EditTextAsync(path, "v=0", "v=1", false, "auto"));
+        held.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the first edit reached EditRead");
+        var two = Task.Run(() => svc.EditTextAsync(other, "v=1", "v=2", false, "auto"));
+        await Task.Delay(300);
+        two.IsCompleted.Should().BeFalse("the second edit of the same file waits for the first");
+        release.Set();
+
+        var results = await Task.WhenAll(one, two).WaitAsync(TimeSpan.FromSeconds(20));
+
+        results.Should().OnlyContain(r => r.Replacements == 1);
+        File.ReadAllText(path).Should().Be("v=2\n", "both edits landed, in order");
+        OnlyTheseEntries("A.txt");
+    }
+
+    /// <summary>The lock is per file: an edit of another file is not blocked by one held at EditRead.</summary>
+    [Fact]
+    public async Task Edits_of_different_files_do_not_block()
+    {
+        var a = Write("a.ini", "a=1\n");
+        var b = Write("b.ini", "b=1\n");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead || arg != a) return;
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+        try
+        {
+            var one = Task.Run(() => svc.EditTextAsync(a, "a=1", "a=2", false, "auto"));
+            held.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the first edit reached EditRead");
+
+            var two = Task.Run(() => svc.EditTextAsync(b, "b=1", "b=2", false, "auto"));
+            (await Task.WhenAny(two, Task.Delay(TimeSpan.FromSeconds(5)))).Should().BeSameAs(two,
+                "an edit of a different file does not wait for the held one");
+            File.ReadAllText(b).Should().Be("b=2\n");
+
+            release.Set();
+            await one.WaitAsync(TimeSpan.FromSeconds(20));
+            File.ReadAllText(a).Should().Be("a=2\n");
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    /// <summary>
+    /// "Entries are reference-counted and removed at zero, so the dictionary does not grow": one
+    /// entry while an edit is held, none after 100 sequential edits of distinct files.
+    /// </summary>
+    [Fact]
+    public async Task Edit_locks_are_released()
+    {
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var hold = true;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead || !hold) return;
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+        var first = Write("first.ini", "a=1\n");
+        var running = Task.Run(() => svc.EditTextAsync(first, "a=1", "a=2", false, "auto"));
+        held.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue();
+        try
+        {
+            svc.EditLockCount.Should().Be(1, "the held edit owns one lock entry");
+        }
+        finally
+        {
+            hold = false;
+            release.Set();
+        }
+        await running.WaitAsync(TimeSpan.FromSeconds(20));
+
+        for (int i = 0; i < 100; i++)
+        {
+            var path = Write($"f{i:D3}.ini", "a=1\n");
+            await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+
+        svc.EditLockCount.Should().Be(0, "every entry is removed when its last holder releases it");
+    }
+
+    // ==== P2 GREEN: the edit's own spelling, the lock's edges, SettleBackup's other exits ==========
+
+    /// <summary>
+    /// P2 implementation note 8: File.Replace gives the result the DESTINATION's spelling, so an
+    /// edit through a different-case spelling used to rename the file. The replace now targets the
+    /// name as the folder stores it: editing <c>a.TXT</c> when the file is <c>A.txt</c> leaves
+    /// exactly <c>A.txt</c> (the entry list is compared case-sensitively).
+    /// </summary>
+    [Fact]
+    public async Task Edit_through_another_case_keeps_the_stored_name()
+    {
+        Write("A.txt", "v=0\n");
+        var other = Path.Combine(_tmp, "a.TXT");
+
+        var result = await Svc().EditTextAsync(other, "v=0", "v=1", false, "auto");
+
+        result.Replacements.Should().Be(1);
+        Entries().Should().Equal(["A.txt"], "the file keeps the name its folder stores, not the caller's spelling");
+        File.ReadAllText(Path.Combine(_tmp, "A.txt")).Should().Be("v=1\n");
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "GetShortPathNameW")]
+    private static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint size);
+
+    /// <summary>The 8.3 alias of an existing file, or null when the volume did not make one.</summary>
+    private static string? ShortNameOf(string path)
+    {
+        var buffer = new StringBuilder(260);
+        var length = GetShortPathName(path, buffer, (uint)buffer.Capacity);
+        if (length == 0 || length >= buffer.Capacity) return null;
+        var shortPath = buffer.ToString();
+        return string.Equals(Path.GetFileName(shortPath), Path.GetFileName(path), StringComparison.OrdinalIgnoreCase) ? null : shortPath;
+    }
+
+    /// <summary>
+    /// The same rule through the 8.3 alias: an edit addressed to <c>LONGNA~1.INI</c> leaves the file
+    /// under its long name. Skipped on a volume with short-name creation turned off.
+    /// </summary>
+    [Fact]
+    public async Task Edit_through_the_short_name_keeps_the_long_name()
+    {
+        const string Long = "LongConfigurationName.ini";
+        var path = Write(Long, "v=0\n");
+        var alias = ShortNameOf(path);
+        if (alias is null) Assert.Skip("The temp volume made no 8.3 short name for a long file name (8dot3 name creation is off).");
+        alias = Path.Combine(_tmp, Path.GetFileName(alias));
+
+        await Svc().EditTextAsync(alias, "v=0", "v=1", false, "auto");
+
+        Entries().Should().Equal([Long], "the file keeps its long name when it is edited through its short one");
+        File.ReadAllText(path).Should().Be("v=1\n");
+    }
+
+    /// <summary>
+    /// "Entries are reference-counted": a second edit of the same file cancelled while it waits for
+    /// the lock releases its share of the entry (EditTextAsync's catch around gate.WaitAsync). The
+    /// held edit still owns one entry, it then lands, the count drops to zero, and the gate was not
+    /// disposed under it: a third edit of the same file still runs.
+    /// </summary>
+    [Fact]
+    public async Task Cancelled_wait_for_the_edit_lock_releases_its_entry()
+    {
+        var path = Write("w.ini", "v=0\n");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead || Interlocked.Increment(ref first) != 1) return;
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+        try
+        {
+            var one = Task.Run(() => svc.EditTextAsync(path, "v=0", "v=1", false, "auto"));
+            held.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the first edit reached EditRead");
+
+            using var cts = new CancellationTokenSource();
+            var waiting = Task.Run(() => svc.EditTextAsync(path, "v=0", "v=9", false, "auto", cts.Token));
+            await Task.Delay(200);
+            waiting.IsCompleted.Should().BeFalse("the second edit is queued on the lock");
+            svc.EditLockCount.Should().Be(1, "both edits share the file's one entry");
+            cts.Cancel();
+
+            await FluentActions.Awaiting(() => waiting).Should().ThrowAsync<OperationCanceledException>();
+            svc.EditLockCount.Should().Be(1, "the cancelled waiter gave back its share; the held edit still owns the entry");
+
+            release.Set();
+            (await one.WaitAsync(TimeSpan.FromSeconds(20))).Replacements.Should().Be(1);
+            svc.EditLockCount.Should().Be(0);
+
+            (await svc.EditTextAsync(path, "v=1", "v=2", false, "auto").WaitAsync(TimeSpan.FromSeconds(20)))
+                .Replacements.Should().Be(1, "the gate is usable again: it was neither leaked nor disposed while held");
+            File.ReadAllText(path).Should().Be("v=2\n", "the cancelled edit wrote nothing");
+            svc.EditLockCount.Should().Be(0);
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    /// <summary>
+    /// The lock key resolves the folder through the volume: the same file reached through a
+    /// directory junction (<c>alias\f.ini</c>, <c>real\f.ini</c>) is ONE lock, so the second edit
+    /// waits, reads the first's result, and both land in order.
+    /// </summary>
+    [JunctionFact]
+    public async Task Edits_through_a_junctioned_folder_share_the_lock()
+    {
+        var real = Path.Combine(_tmp, "real");
+        Directory.CreateDirectory(real);
+        var path = Path.Combine(real, "f.ini");
+        File.WriteAllText(path, "v=0\n");
+        var alias = Path.Combine(_tmp, "alias");
+        JunctionFactAttribute.TryCreateJunction(alias, real, out var error).Should().BeTrue(error);
+        var aliased = Path.Combine(alias, "f.ini");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead || Interlocked.Increment(ref first) != 1) return;
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+        try
+        {
+            var one = Task.Run(() => svc.EditTextAsync(path, "v=0", "v=1", false, "auto"));
+            held.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the first edit reached EditRead");
+            var two = Task.Run(() => svc.EditTextAsync(aliased, "v=1", "v=2", false, "auto"));
+            await Task.Delay(300);
+            two.IsCompleted.Should().BeFalse("the edit through the junction waits for the edit of the same file");
+            svc.EditLockCount.Should().Be(1, "two spellings of one file are one entry");
+            release.Set();
+
+            var results = await Task.WhenAll(one, two).WaitAsync(TimeSpan.FromSeconds(20));
+
+            results.Should().OnlyContain(r => r.Replacements == 1);
+            File.ReadAllText(path).Should().Be("v=2\n");
+            Directory.EnumerateFileSystemEntries(real).Select(Path.GetFileName).Should().Equal(["f.ini"]);
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    /// <summary>IFinalPathNative that cannot resolve anything (a folder whose handle cannot be opened).</summary>
+    private sealed class NoFinalPath : IFinalPathNative
+    {
+        public int Calls;
+        public string? FinalPathOf(string existingDirectory)
+        {
+            Interlocked.Increment(ref Calls);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// "A caller that gets null must fall back to the path as written": with the volume unable to
+    /// resolve the folder, the key is the folder as written, still compared case-insensitively, so
+    /// two case spellings of one file still serialize and both land.
+    /// </summary>
+    [Fact]
+    public async Task Lock_key_falls_back_to_the_folder_as_written()
+    {
+        var path = Write("k.ini", "v=0\n");
+        var other = Path.Combine(_tmp.ToUpperInvariant(), "K.INI");
+        var finalPath = new NoFinalPath();
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = 0;
+        var svc = new FileSystemService(finalPath)
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditRead || Interlocked.Increment(ref first) != 1) return;
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+        try
+        {
+            var one = Task.Run(() => svc.EditTextAsync(path, "v=0", "v=1", false, "auto"));
+            held.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue();
+            var two = Task.Run(() => svc.EditTextAsync(other, "v=1", "v=2", false, "auto"));
+            await Task.Delay(300);
+            two.IsCompleted.Should().BeFalse("the case-insensitive key still matches without the volume's help");
+            release.Set();
+
+            await Task.WhenAll(one, two).WaitAsync(TimeSpan.FromSeconds(20));
+
+            finalPath.Calls.Should().BeGreaterThanOrEqualTo(2, "the key asked the volume for each edit");
+            File.ReadAllText(path).Should().Be("v=2\n");
+            Entries().Should().Equal(["k.ini"]);
+            svc.EditLockCount.Should().Be(0);
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    /// <summary>
+    /// A path with no folder part (a drive root) gets a lock key too, is refused as a directory
+    /// with nothing written, and its lock entry is released.
+    /// </summary>
+    [Fact]
+    public async Task A_drive_root_is_refused_and_its_lock_released()
+    {
+        var root = Path.GetPathRoot(_tmp)!;
+        var svc = Svc();
+
+        var act = () => svc.EditTextAsync(root, "a", "b", false, "auto");
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Contain("directory");
+        svc.EditLockCount.Should().Be(0);
+    }
+
+    /// <summary>
+    /// The file is deleted after it was read (EditRead), so the stored-spelling lookup finds
+    /// nothing and the change check refuses: the same "changed while it was being edited" error,
+    /// the file is NOT recreated, and no temp is left.
+    /// </summary>
+    [Fact]
+    public async Task File_removed_after_the_read_is_refused_and_not_recreated()
+    {
+        var path = Write("gone.ini", "a=1\n");
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) => { if (stage == FileSystemService.Stage.EditRead) File.Delete(path); },
+        };
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        await act.Should().ThrowExactlyAsync<IOException>().WithMessage(ChangedMessage(path));
+        File.Exists(path).Should().BeFalse("a file removed during the edit is not recreated");
+        OnlyTheseEntries();
+    }
+
+    /// <summary>
+    /// SettleBackup, "nothing was displaced, or it is already gone": the replace succeeds and the
+    /// backup has vanished before it is looked at. The edit has landed; there is no retainedBackup,
+    /// no conflict, and nothing left beside the target.
+    /// </summary>
+    [Fact]
+    public async Task A_backup_already_gone_after_the_replace_is_not_an_error()
+    {
+        var path = Write("b.ini", "a=1\n");
+        var svc = new FileSystemService
+        {
+            ReplaceFile = (source, destination, backup) =>
+            {
+                File.Replace(source, destination, backup, ignoreMetadataErrors: true);
+                File.Delete(backup!);
+            },
+        };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        result.RetainedBackup.Should().BeNull();
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("b.ini");
+    }
+
+    /// <summary>
+    /// Conflict recovery whose FIRST step fails: another writer changed the file in the
+    /// check-replace gap, and our edited file cannot be moved aside (a handle without
+    /// FILE_SHARE_DELETE is open on it). Nothing is moved or deleted: our edit stays at the path,
+    /// the other writer's version stays in the backup, and the IOException names both.
+    /// </summary>
+    [Fact]
+    public async Task Move_aside_failure_keeps_both_files_and_names_them()
+    {
+        var path = Write("m.ini", "a=1\n");
+        var theirs = "z=9\n"u8.ToArray();
+        FileStream? pin = null;
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) => { if (stage == FileSystemService.Stage.BeforeReplace && backupSeen is null) File.WriteAllBytes(path, theirs); },
+            ReplaceFile = (source, destination, backup) =>
+            {
+                File.Replace(source, destination, backup, ignoreMetadataErrors: true);
+                backupSeen = backup;
+                pin = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read);   // no FILE_SHARE_DELETE: it cannot be renamed
+            },
+        };
+        try
+        {
+            var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+            var message = (await act.Should().ThrowExactlyAsync<IOException>()).Which.Message;
+            pin.Should().NotBeNull("the replace ran and pinned the edited file");
+            pin!.Dispose();
+            File.ReadAllText(path).Should().Be("a=2\n", "our edit was not moved: it is still at the path");
+            File.ReadAllBytes(backupSeen!).Should().Equal(theirs, "the other writer's version is kept in the backup");
+            message.Should().Contain(path).And.Contain(backupSeen!).And.MatchRegex("(?i)changed by another program");
+            message.Should().MatchRegex("(?i)nothing was deleted");
+            Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("no aside file was made");
+            OnlyTheseEntries("m.ini", Path.GetFileName(backupSeen!));
+        }
+        finally
+        {
+            pin?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A writer that opened the file after the read (EditRead) with write access and
+    /// FILE_SHARE_DELETE but NOT FILE_SHARE_READ: the change check cannot open the file to compare
+    /// it, so the edit is refused - an IOException naming the file, the file untouched, no temp.
+    /// </summary>
+    [Fact]
+    public async Task Writer_denying_read_before_the_check_refuses_the_edit()
+    {
+        var path = Write("deny.ini", "a=1\n");
+        FileStream? writer = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage == FileSystemService.Stage.EditRead && writer is null)
+                    writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Delete);
+            },
+        };
+        try
+        {
+            var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+            (await act.Should().ThrowExactlyAsync<IOException>()).Which.Message.Should().Contain(path);
+            writer.Should().NotBeNull();
+            writer!.Dispose();
+            File.ReadAllText(path).Should().Be("a=1\n", "nothing was written");
+            OnlyTheseEntries("deny.ini");
+        }
+        finally
+        {
+            writer?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The same writer opened AFTER the checks (BeforeReplace): File.Replace moves its open file to
+    /// the backup, which then cannot be read to compare. Nothing says another program changed the
+    /// content, and that program still holds the previous version open for writing - the P2-A
+    /// retained-backup case, not a conflict ("any step fails: leave every file where it is and
+    /// name every path"). The edit stands at the path, the backup is kept and named, and no
+    /// .edit aside file is made.
+    /// </summary>
+    [Fact]
+    public async Task Writer_denying_read_on_the_displaced_file_keeps_the_backup()
+    {
+        var path = Write("deny.ini", "a=1\n");
+        FileStream? writer = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage == FileSystemService.Stage.BeforeReplace && writer is null)
+                    writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Delete);
+            },
+        };
+        try
+        {
+            var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+            writer.Should().NotBeNull();
+            File.ReadAllText(path).Should().Be("a=2\n", "the edit landed and was not moved aside");
+            result.RetainedBackup.Should().NotBeNull("a writer still had the previous version open for writing");
+            Path.GetFileName(result.RetainedBackup).Should().MatchRegex(BackupName);
+            Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        }
+        finally
+        {
+            writer?.Dispose();
+        }
+    }
+
+    // ==== P2 review F5: the pre-replace check is retried like the replace ============================
+
+    /// <summary>
+    /// F5: a program that holds the target with FileShare.None when the change check opens it is a
+    /// sharing violation, and the check is retried like the replace: wait 50 ms, then 100 ms, then
+    /// check again. Held for ~40 ms from the moment the temp file is written - inside the first wait
+    /// - the edit lands. Today the check's open throws the sharing violation at once and a short
+    /// exclusive lock (an indexer, a virus scanner) fails the edit.
+    /// </summary>
+    [Fact]
+    public async Task An_exclusive_holder_that_lets_go_within_the_retries_does_not_fail_the_edit()
+    {
+        var path = Write("excl.ini", "a=1\n");
+        Task? release = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditTempWritten || release is not null) return;
+                var holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                release = Task.Delay(40).ContinueWith(_ => holder.Dispose(), TaskScheduler.Default);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            // A failed edit must not leave the holder open past Dispose, or _tmp is left behind in %TEMP%.
+            if (release is not null) await release;
+        }
+
+        release.Should().NotBeNull("the EditTempWritten stage is reached");
+        result.Replacements.Should().Be(1);
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("excl.ini");
+    }
+
+    /// <summary>
+    /// F5: an exclusive holder that never lets go fails the edit after the retries (50 ms + 100 ms,
+    /// so not at once) with an IOException naming the file and saying nothing was written; the file
+    /// is untouched and nothing is left beside it. Today the runtime's bare sharing violation goes
+    /// out at once.
+    /// </summary>
+    [Fact]
+    public async Task An_exclusive_holder_that_never_lets_go_fails_the_edit_saying_nothing_was_written()
+    {
+        var original = "a=1\n"u8.ToArray();
+        var path = Write("excl.ini", original);
+        FileStream? holder = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage == FileSystemService.Stage.EditTempWritten && holder is null)
+                    holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            },
+        };
+        try
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var edit = svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+            (await Task.WhenAny(edit, Task.Delay(TimeSpan.FromSeconds(10)))).Should().BeSameAs(edit,
+                "the check is retried twice, not until the other program lets go");
+            var elapsed = clock.Elapsed;
+            var message = (await FluentActions.Awaiting(() => edit).Should().ThrowExactlyAsync<IOException>()).Which.Message;
+            message.Should().Contain(path).And.MatchRegex("(?i)nothing was written");
+            elapsed.Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(120),
+                "the check waited 50 ms and then 100 ms before giving up");
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
+        File.ReadAllBytes(path).Should().Equal(original);
+        OnlyTheseEntries("excl.ini");
+    }
+
+    /// <summary>
+    /// F5, the family: the re-check inside the replace's retry loop opens the file the same way, so
+    /// it gets the same patience. The first replace meets a holder with FileShare.None (opened at
+    /// BeforeReplace, let go ~80 ms later); the re-check after the 50 ms wait meets it too, and must
+    /// wait rather than fail. Today that re-check's sharing violation escapes the loop at once.
+    /// </summary>
+    [Fact]
+    public async Task An_exclusive_holder_during_the_replace_retry_is_waited_for_too()
+    {
+        var path = Write("excl.ini", "a=1\n");
+        Task? release = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || release is not null) return;
+                var holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                release = Task.Delay(80).ContinueWith(_ => holder.Dispose(), TaskScheduler.Default);
+            },
+        };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        release.Should().NotBeNull("the BeforeReplace stage is reached");
+        await release!;
+        result.Replacements.Should().Be(1);
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("excl.ini");
+    }
+
+    // ==== P2 review F2: the exclusive backup open uses the extended-length form ======================
+
+    /// <summary>
+    /// F2: DeleteBackupExclusively's raw CreateFileW must take the extended-length form
+    /// (<c>\\?\</c> / <c>\\?\UNC\</c>): a backup path over 260 characters otherwise fails to open in
+    /// a process that is not long-path aware, and an uncontended edit then reports a retained
+    /// backup and leaves <c>~wmcp-*.bak</c> behind. The folder name makes the backup path ~330
+    /// characters. The test host is not long-path aware, so this row is red until the prefix is
+    /// used. (The <c>\\?\UNC\</c> half needs a share to edit on and has no row here.)
+    /// </summary>
+    [Fact]
+    public async Task Uncontended_edit_with_a_backup_path_over_260_characters_deletes_its_backup()
+    {
+        var dir = Path.Combine(_tmp, new string('d', 240));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "long.ini");
+        File.WriteAllText(path, "a=1\n");
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) => { if (stage == FileSystemService.Stage.BeforeBackupOpen) backupSeen = arg; },
+        };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        backupSeen.Should().NotBeNull("the exclusive backup open is reached");
+        backupSeen!.Length.Should().BeGreaterThan(260, "the scenario needs a backup path past MAX_PATH");
+        File.ReadAllText(path).Should().Be("a=2\n");
+        result.RetainedBackup.Should().BeNull("nothing else had the file open");
+        Directory.EnumerateFileSystemEntries(dir).Select(e => Path.GetFileName(e)!)
+            .Should().Equal(["long.ini"], "the backup was deleted and no ~wmcp-* file is left");
+    }
+
+    // ==== P2 review F9: what a retained backup is, and when there is none ============================
+
+    /// <summary>
+    /// F9: the backup vanishes before the exclusive re-hash (deleted at BeforeBackupOpen). There is
+    /// nothing to retain: the result has no RetainedBackup, the edit stands, nothing is left beside
+    /// it. Today the failed exclusive open is read as "a writer holds it" and the result names a
+    /// file that does not exist.
+    /// </summary>
+    [Fact]
+    public async Task A_backup_that_vanishes_before_the_exclusive_hash_is_not_reported_as_retained()
+    {
+        var path = Write("v.ini", "a=1\n");
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupOpen) return;
+                backupSeen = arg;
+                File.Delete(arg);
+            },
+        };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        backupSeen.Should().NotBeNull("the BeforeBackupOpen stage is reached");
+        File.Exists(backupSeen).Should().BeFalse("the hook removed it");
+        result.RetainedBackup.Should().BeNull("a backup that is gone is not kept anywhere");
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("v.ini");
+    }
+
+    /// <summary>
+    /// F9, the first hash: the backup is already being deleted (marked delete-pending through
+    /// another handle) when SettleBackup hashes it. Its name is still listed, but it cannot be
+    /// opened and it is gone as soon as that handle closes - it has vanished, and must not be
+    /// reported as retained. (The deterministic stand-in for "deleted between the existence check
+    /// and the shared hash", which no stage reaches. A program that only denies reading - sharing
+    /// violation, not delete-pending - still keeps the backup:
+    /// <see cref="Writer_denying_read_on_the_displaced_file_keeps_the_backup"/>.)
+    /// </summary>
+    [Fact]
+    public async Task A_backup_already_being_deleted_at_the_first_hash_is_not_reported_as_retained()
+    {
+        var path = Write("dp.ini", "a=1\n");
+        FileStream? deleter = null;
+        var svc = new FileSystemService
+        {
+            ReplaceFile = (source, destination, backup) =>
+            {
+                File.Replace(source, destination, backup, ignoreMetadataErrors: true);
+                deleter = new FileStream(backup!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose);
+                byte pending = 1;
+                SetFileInformationByHandle(deleter.SafeFileHandle, 4 /* FileDispositionInfo */, ref pending, 1)
+                    .Should().BeTrue($"the backup must be marked delete-pending (error {Marshal.GetLastPInvokeError()})");
+            },
+        };
+        WindowsMcp.Abstractions.Models.FileEditResult? result = null;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            deleter?.Dispose();
+        }
+
+        deleter.Should().NotBeNull("the replace ran");
+        result!.RetainedBackup.Should().BeNull("a backup that is being deleted is not kept anywhere");
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("dp.ini");
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, int infoClass, ref byte info, uint size);
+
+    /// <summary>
+    /// F9, pinning the plan's existing behaviour: another program writes to the backup between
+    /// BeforeBackupOpen and the exclusive re-hash (and closes its handle, so the exclusive open
+    /// succeeds). The re-hash no longer matches what was read, so the backup is kept as
+    /// RetainedBackup with that program's bytes in it; the edit stands, and this is not a conflict
+    /// (no exception, no .edit aside).
+    /// </summary>
+    [Fact]
+    public async Task A_write_to_the_backup_before_the_exclusive_hash_keeps_it_and_the_edit_stands()
+    {
+        var path = Write("w.ini", "a=1\n");
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupOpen) return;
+                backupSeen = arg;
+                using var late = new FileStream(arg, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                late.Write("LATE"u8);
+            },
+        };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        backupSeen.Should().NotBeNull("the BeforeBackupOpen stage is reached");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        result.RetainedBackup.Should().Be(backupSeen, "the backup no longer holds what was read: it is kept");
+        File.ReadAllBytes(backupSeen!).Take(4).Should().Equal("LATE"u8.ToArray());
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        OnlyTheseEntries("w.ini", Path.GetFileName(backupSeen!));
+    }
+
+    // ==== P2 review GREEN: the rows the F1-F9 matrix left open =======================================
+
+    /// <summary>
+    /// F9, the exclusive open's half: the backup is marked delete-pending (through another handle,
+    /// FileDispositionInfo) at BeforeBackupOpen, after the shared hash matched. The exclusive
+    /// CreateFileW then fails; the file is gone as soon as that handle closes, so it is not a backup
+    /// anyone can use and must not be reported as retained. (The first-hash half is
+    /// <see cref="A_backup_already_being_deleted_at_the_first_hash_is_not_reported_as_retained"/>.)
+    /// </summary>
+    [Fact]
+    public async Task A_backup_marked_delete_pending_before_the_exclusive_open_is_not_reported_as_retained()
+    {
+        var path = Write("dx.ini", "a=1\n");
+        FileStream? deleter = null;
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupOpen || deleter is not null) return;
+                backupSeen = arg;
+                deleter = new FileStream(arg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose);
+                byte pending = 1;
+                SetFileInformationByHandle(deleter.SafeFileHandle, 4 /* FileDispositionInfo */, ref pending, 1)
+                    .Should().BeTrue($"the backup must be marked delete-pending (error {Marshal.GetLastPInvokeError()})");
+            },
+        };
+        WindowsMcp.Abstractions.Models.FileEditResult? result = null;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            deleter?.Dispose();
+        }
+
+        backupSeen.Should().NotBeNull("the BeforeBackupOpen stage is reached");
+        File.Exists(backupSeen).Should().BeFalse("the delete-pending backup went when its last handle closed");
+        result!.RetainedBackup.Should().BeNull("a backup that is being deleted is not kept anywhere");
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("dx.ini");
+    }
+
+    /// <summary>
+    /// F5, the lock-violation half (ERROR_LOCK_VIOLATION, 33): another program holds a byte-range
+    /// lock on the target for ~40 ms from EditTempWritten - the window where the change check reads
+    /// the content. A lock is a momentary hold like an exclusive open, and the check retries on 32
+    /// and 33 alike, so the edit waits and lands rather than reporting the file as changed.
+    /// </summary>
+    [Fact]
+    public async Task A_byte_range_lock_that_lets_go_within_the_retries_does_not_fail_the_edit()
+    {
+        var path = Write("lock.ini", "a=1\n");
+        Task? release = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditTempWritten || release is not null) return;
+                var holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                holder.Lock(0, 4);
+                release = Task.Delay(40).ContinueWith(_ =>
+                {
+                    holder.Unlock(0, 4);
+                    holder.Dispose();
+                }, TaskScheduler.Default);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            // A failed edit must not leave the holder open past Dispose, or _tmp is left behind in %TEMP%.
+            if (release is not null) await release;
+        }
+
+        release.Should().NotBeNull("the EditTempWritten stage is reached");
+        result.Replacements.Should().Be(1);
+        File.ReadAllText(path).Should().Be("a=2\n");
+        OnlyTheseEntries("lock.ini");
+    }
+
+    /// <summary>
+    /// F5's boundary: only a sharing or lock violation is waited for. A file that really changed is
+    /// the change check's own refusal, at once - not retried, and not re-worded as "in use" (whose
+    /// message would still quote the "changed" text as its cause).
+    /// </summary>
+    [Fact]
+    public async Task A_changed_file_is_refused_as_changed_and_not_retried_as_in_use()
+    {
+        var path = Write("chg.ini", "a=1\n");
+        var wrote = false;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditTempWritten || wrote) return;
+                File.WriteAllText(path, "a=1\nb=2\n");
+                wrote = true;
+            },
+        };
+
+        var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        var ex = (await act.Should().ThrowExactlyAsync<IOException>()).Which;
+        wrote.Should().BeTrue();
+        ex.Message.Should().StartWith($"File '{path}' changed while it was being edited; nothing was written.");
+        ex.Message.Should().NotContainEquivalentOf("in use");
+        ex.InnerException.Should().BeNull("the check's own refusal, not a wrapped sharing violation");
+        File.ReadAllText(path).Should().Be("a=1\nb=2\n");
+        OnlyTheseEntries("chg.ini");
+    }
+
+    /// <summary>
+    /// F5 and cancellation: a cancel that arrives while the change check waits for an exclusive
+    /// holder ends the edit with OperationCanceledException during the wait - not after the retries
+    /// as an "in use" IOException - and nothing is written or left beside the file.
+    /// </summary>
+    [Fact]
+    public async Task A_cancel_during_the_checks_wait_for_an_exclusive_holder_writes_nothing()
+    {
+        var original = "a=1\n"u8.ToArray();
+        var path = Write("cx.ini", original);
+        using var cts = new CancellationTokenSource();
+        FileStream? holder = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.EditTempWritten || holder is not null) return;
+                holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                cts.CancelAfter(20);
+            },
+        };
+        try
+        {
+            var act = () => svc.EditTextAsync(path, "a=1", "a=2", false, "auto", cts.Token);
+
+            await act.Should().ThrowAsync<OperationCanceledException>();
+            holder.Should().NotBeNull("the EditTempWritten stage is reached");
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
+        File.ReadAllBytes(path).Should().Equal(original);
+        OnlyTheseEntries("cx.ini");
+    }
+
+    // ==== P2 round 2, decision A (R2-1, R2-2): a displaced backup that cannot be hashed ================
+    //
+    // When the shared-read hash of the backup is unavailable for any reason (an ACL denying ReadData,
+    // a writer denying read, a byte-range lock), SettleBackup opens it FILE_READ_ATTRIBUTES only:
+    // not-found / access denied there -> gone or delete-pending, no RetainedBackup; file ID, size and
+    // last-write time all equal to what the edit read -> the previous version, kept as RetainedBackup;
+    // any of the three different -> the conflict path (ours to ~wmcp-*.edit, theirs restored, the
+    // IOException naming both). DeleteBackupExclusively's error 5 gets the same READ_ATTRIBUTES open.
+    // Invariant: never a RetainedBackup of null with a ~wmcp-*.bak left beside the target.
+
+    private static readonly SecurityIdentifier CurrentUser = WindowsIdentity.GetCurrent().User!;
+
+    /// <summary>
+    /// Adds an ACE denying the current user FILE_READ_DATA only. The folder's inherited allow stays,
+    /// so FILE_READ_ATTRIBUTES, DELETE and a rename are still allowed.
+    /// </summary>
+    private static void DenyReadData(string path)
+    {
+        var info = new FileInfo(path);
+        var security = info.GetAccessControl();
+        security.AddAccessRule(new FileSystemAccessRule(CurrentUser, FileSystemRights.ReadData, AccessControlType.Deny));
+        info.SetAccessControl(security);
+    }
+
+    /// <summary>True when a shared read open of <paramref name="path"/> is refused as access denied (the ACE took effect).</summary>
+    private static bool ReadIsDenied(string path)
+    {
+        try
+        {
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Removes every deny ACE for the current user from every file in _tmp. File.Replace copies the
+    /// replaced file's DACL to the replacement, so our edit can carry the deny too; the test lifts it
+    /// before reading what is on disk.
+    /// </summary>
+    private void AllowReadAgain()
+    {
+        foreach (var file in Directory.EnumerateFiles(_tmp))
+        {
+            try
+            {
+                var info = new FileInfo(file);
+                var security = info.GetAccessControl();
+                security.RemoveAccessRuleAll(new FileSystemAccessRule(CurrentUser, FileSystemRights.ReadData, AccessControlType.Deny));
+                info.SetAccessControl(security);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // best effort: a file that is gone or being deleted has nothing to read
+            }
+        }
+    }
+
+    /// <summary>Decision A's invariant: a ~wmcp-*.bak left beside the target is exactly the one the result names.</summary>
+    private void EveryBackupIsReported(string? retained)
+    {
+        var backups = Entries().Where(n => Regex.IsMatch(n, BackupName)).Select(n => Path.Combine(_tmp, n)).ToArray();
+        if (retained is null)
+            backups.Should().BeEmpty("RetainedBackup is null, so no backup may be left beside the target");
+        else
+            backups.Should().Equal([retained], "the backup left beside the target is the one the result names");
+    }
+
+    /// <summary>
+    /// R2-1: at BeforeReplace another program renames a DIFFERENT file over the target - other bytes,
+    /// other length, a DACL denying the current user ReadData. File.Replace displaces it to the
+    /// backup, whose shared hash is then access denied. Today that is read as "delete-pending": the
+    /// call succeeds, RetainedBackup is null, and their content is a stray ~wmcp-*.bak. Decided: the
+    /// READ_ATTRIBUTES open succeeds (a ReadData deny still allows it), the file ID and size differ,
+    /// so it is a conflict - their bytes back at the path, ours in ~wmcp-*.edit, no stray .bak, an
+    /// IOException naming the path and the aside. (The restoring rename needs only DELETE, which the
+    /// ACE leaves, so on this host the restore succeeds and that is the outcome pinned.)
+    /// </summary>
+    [Fact]
+    public async Task An_unreadable_different_file_renamed_over_the_target_is_a_conflict_not_a_success()
+    {
+        var path = Write("acl.ini", "a=1\n");
+        var theirs = "z=99\n"u8.ToArray();
+        bool? denied = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || denied is not null) return;
+                var other = Path.Combine(_tmp, "other.tmp");
+                File.WriteAllBytes(other, theirs);
+                DenyReadData(other);
+                denied = ReadIsDenied(other);
+                File.Move(other, path, overwrite: true);
+            },
+        };
+
+        Exception? failure;
+        try
+        {
+            failure = await Record(() => svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            AllowReadAgain();
+        }
+
+        denied.Should().BeTrue("precondition: the file renamed over the target denies the current user ReadData");
+        failure.Should().BeOfType<IOException>("another program's content was displaced and could not be read: never a success");
+        var aside = Only(EditAsideName);
+        failure!.Message.Should().Contain(path).And.Contain(aside).And.MatchRegex("(?i)changed by another program");
+        File.ReadAllBytes(path).Should().Equal(theirs, "their content is put back at the path");
+        File.ReadAllText(aside).Should().Be("a=2\n", "our edit is kept aside, not discarded");
+        OnlyTheseEntries("acl.ini", Path.GetFileName(aside));
+    }
+
+    /// <summary>
+    /// R2-1, the family: each of the three READ_ATTRIBUTES comparisons on its own decides "changed".
+    /// The displaced file denies ReadData (so no hash), and differs from what the edit read in
+    /// exactly one of: the file ID (a same-length file with the original write time renamed over
+    /// the target), the size (rewritten in place, write time put back), the last-write time
+    /// (rewritten in place with the same length and a new time). Each is the conflict, never a
+    /// success with their content left as a stray backup.
+    /// </summary>
+    [Theory]
+    [InlineData("id")]
+    [InlineData("size")]
+    [InlineData("time")]
+    public async Task An_unreadable_backup_differing_in_one_attribute_is_a_conflict(string differs)
+    {
+        var path = Write("one.ini", "a=1\n");
+        byte[] theirs = differs == "size" ? "z=99\n"u8.ToArray() : "z=9\n"u8.ToArray();
+        bool? denied = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || denied is not null) return;
+                var stamp = File.GetLastWriteTimeUtc(path);
+                switch (differs)
+                {
+                    case "id":
+                        var other = Path.Combine(_tmp, "other.tmp");
+                        File.WriteAllBytes(other, theirs);
+                        File.SetLastWriteTimeUtc(other, stamp);
+                        DenyReadData(other);
+                        denied = ReadIsDenied(other);
+                        File.Move(other, path, overwrite: true);
+                        break;
+                    case "size":
+                        File.WriteAllBytes(path, theirs);
+                        File.SetLastWriteTimeUtc(path, stamp);
+                        DenyReadData(path);
+                        denied = ReadIsDenied(path);
+                        break;
+                    default:
+                        File.WriteAllBytes(path, theirs);
+                        File.SetLastWriteTimeUtc(path, stamp.AddHours(1));
+                        DenyReadData(path);
+                        denied = ReadIsDenied(path);
+                        break;
+                }
+            },
+        };
+
+        Exception? failure;
+        try
+        {
+            failure = await Record(() => svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            AllowReadAgain();
+        }
+
+        denied.Should().BeTrue("precondition: the displaced file denies the current user ReadData");
+        failure.Should().BeOfType<IOException>($"the displaced file's {differs} differs from what was read: a conflict, not a success");
+        var aside = Only(EditAsideName);
+        failure!.Message.Should().Contain(aside).And.MatchRegex("(?i)changed by another program");
+        File.ReadAllBytes(path).Should().Equal(theirs, "their content is put back at the path");
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        OnlyTheseEntries("one.ini", Path.GetFileName(aside));
+    }
+
+    /// <summary>
+    /// Decision A, "If the move or the restore fails, the existing 'nothing was deleted, here are
+    /// both paths' error applies": the R2-1 conflict with the restoring move failing (seam). Our
+    /// edit is aside, their unreadable version stays in the backup, and the IOException names both.
+    /// </summary>
+    [Fact]
+    public async Task An_unreadable_changed_backup_whose_restore_fails_names_both_files()
+    {
+        var path = Write("rf.ini", "a=1\n");
+        var theirs = "z=99\n"u8.ToArray();
+        bool? denied = null;
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || denied is not null) return;
+                var other = Path.Combine(_tmp, "other.tmp");
+                File.WriteAllBytes(other, theirs);
+                DenyReadData(other);
+                denied = ReadIsDenied(other);
+                File.Move(other, path, overwrite: true);
+            },
+            ConflictRestoreMove = (backup, _) =>
+            {
+                backupSeen = backup;
+                throw new IOException("simulated: the restoring move failed");
+            },
+        };
+
+        Exception? failure;
+        try
+        {
+            failure = await Record(() => svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            AllowReadAgain();
+        }
+
+        denied.Should().BeTrue("precondition");
+        failure.Should().BeOfType<IOException>("never a success");
+        backupSeen.Should().NotBeNull("the conflict path ran and attempted the restore");
+        var aside = Only(EditAsideName);
+        var backup = Only(BackupName);
+        failure!.Message.Should().Contain(aside).And.Contain(backup).And.MatchRegex("(?i)nothing was deleted");
+        File.ReadAllBytes(backup).Should().Equal(theirs);
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        OnlyTheseEntries(Path.GetFileName(aside), Path.GetFileName(backup));
+    }
+
+    /// <summary>
+    /// Decision A, DeleteBackupExclusively: at BeforeBackupOpen (the shared hash already matched)
+    /// the unchanged backup is made to deny ReadData. The exclusive GENERIC_READ|DELETE open fails
+    /// with 5, which today means "delete-pending": RetainedBackup is null and the .bak is left as
+    /// litter. Decided: the READ_ATTRIBUTES open succeeds, so it is the original - RetainedBackup
+    /// names it.
+    /// </summary>
+    [Fact]
+    public async Task A_backup_denying_read_data_at_the_exclusive_open_is_retained_and_named()
+    {
+        var path = Write("xd.ini", "a=1\n");
+        string? backupSeen = null;
+        bool? denied = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupOpen || backupSeen is not null) return;
+                backupSeen = arg;
+                DenyReadData(arg);
+                denied = ReadIsDenied(arg);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            AllowReadAgain();
+        }
+
+        backupSeen.Should().NotBeNull("the BeforeBackupOpen stage is reached");
+        denied.Should().BeTrue("precondition: the backup denies the current user ReadData");
+        File.Exists(backupSeen).Should().BeTrue("nothing deleted it");
+        result.RetainedBackup.Should().Be(backupSeen, "a backup that still exists is named, never left as unreported litter");
+        File.ReadAllText(backupSeen!).Should().Be("a=1\n", "it is the original");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        EveryBackupIsReported(result.RetainedBackup);
+    }
+
+    /// <summary>
+    /// Decision A, the first hash: right after the replace (the ReplaceFile seam, before
+    /// SettleBackup looks at the backup) the unchanged backup is made to deny ReadData. The shared
+    /// hash is access denied, which today returns null - success with a stray .bak. Decided: the
+    /// READ_ATTRIBUTES open succeeds and ID, size and write time equal what was read, so it is the
+    /// previous version: RetainedBackup names it.
+    /// </summary>
+    [Fact]
+    public async Task A_backup_denying_read_data_at_the_first_hash_with_its_content_unchanged_is_retained()
+    {
+        var path = Write("fd.ini", "a=1\n");
+        string? backupSeen = null;
+        bool? denied = null;
+        var svc = new FileSystemService
+        {
+            ReplaceFile = (source, destination, backup) =>
+            {
+                File.Replace(source, destination, backup, ignoreMetadataErrors: true);
+                backupSeen = backup;
+                DenyReadData(backup!);
+                denied = ReadIsDenied(backup!);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            AllowReadAgain();
+        }
+
+        backupSeen.Should().NotBeNull("the replace ran");
+        denied.Should().BeTrue("precondition: the backup denies the current user ReadData");
+        result.RetainedBackup.Should().Be(backupSeen, "an unreadable backup that is still the previous version is kept and named");
+        File.ReadAllText(backupSeen!).Should().Be("a=1\n");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        EveryBackupIsReported(result.RetainedBackup);
+    }
+
+    /// <summary>
+    /// R2-2: at BeforeReplace a writer opens the target ReadWrite without FILE_SHARE_READ, writes
+    /// different bytes (another length) and stays open. File.Replace moves its file to the backup,
+    /// whose shared hash is a sharing violation - today read as "a writer holds the previous
+    /// version": success, their content parked in RetainedBackup. Decided: the READ_ATTRIBUTES open
+    /// (not subject to sharing) shows the size and write time changed - the conflict. The restore
+    /// rename is allowed by the writer's FILE_SHARE_DELETE, so their bytes go back at the path.
+    /// </summary>
+    [Theory]
+    [InlineData(FileShare.Delete)]
+    [InlineData(FileShare.Write | FileShare.Delete)]
+    public async Task A_writer_that_rewrote_the_file_and_still_holds_it_denying_read_is_a_conflict(FileShare share)
+    {
+        var path = Write("live.ini", "a=1\n");
+        var theirs = "z=99\n"u8.ToArray();
+        FileStream? writer = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || writer is not null) return;
+                writer = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, share);
+                writer.Write(theirs);
+                writer.Flush();
+            },
+        };
+
+        Exception? failure;
+        try
+        {
+            failure = await Record(() => svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            writer?.Dispose();
+        }
+
+        writer.Should().NotBeNull("the BeforeReplace stage is reached");
+        failure.Should().BeOfType<IOException>("the writer changed the content: the conflict error, not a success");
+        var aside = Only(EditAsideName);
+        failure!.Message.Should().Contain(path).And.Contain(aside).And.MatchRegex("(?i)changed by another program");
+        File.ReadAllBytes(path).Should().Equal(theirs, "their content is put back at the path");
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        OnlyTheseEntries("live.ini", Path.GetFileName(aside));
+    }
+
+    /// <summary>
+    /// Decision A, "Restore under a live writer": the R2-2 writer still holds the backup when the
+    /// restore runs, and the restore fails (seam). That is never a success: the IOException names
+    /// our aside file and the backup holding their content, and nothing is deleted.
+    /// </summary>
+    [Fact]
+    public async Task A_failed_restore_under_a_live_writer_names_both_files()
+    {
+        var path = Write("lw.ini", "a=1\n");
+        var theirs = "z=99\n"u8.ToArray();
+        FileStream? writer = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || writer is not null) return;
+                writer = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete);
+                writer.Write(theirs);
+                writer.Flush();
+            },
+            ConflictRestoreMove = (_, _) => throw new IOException("simulated: the backup is held, the rename failed"),
+        };
+
+        Exception? failure;
+        try
+        {
+            failure = await Record(() => svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            writer?.Dispose();
+        }
+
+        writer.Should().NotBeNull("the BeforeReplace stage is reached");
+        failure.Should().BeOfType<IOException>("never a success");
+        var aside = Only(EditAsideName);
+        var backup = Only(BackupName);
+        failure!.Message.Should().Contain(aside).And.Contain(backup).And.MatchRegex("(?i)nothing was deleted");
+        File.ReadAllBytes(backup).Should().Equal(theirs);
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        OnlyTheseEntries(Path.GetFileName(aside), Path.GetFileName(backup));
+    }
+
+    /// <summary>
+    /// Decision A, row 5: at BeforeReplace a writer (sharing read, write and delete) rewrites the
+    /// target with the same length, gives it a new write time, and holds a byte-range lock over it.
+    /// The shared open of the backup succeeds but the hash read hits the lock (33), which today
+    /// means "unreadable mid-way: keep it" - success, their content in RetainedBackup. Decided: the
+    /// hash is unavailable, so the READ_ATTRIBUTES comparison runs; the write time differs - the
+    /// conflict, not a retained backup.
+    /// </summary>
+    [Fact]
+    public async Task A_byte_range_lock_on_a_backup_rewritten_with_a_new_write_time_is_a_conflict()
+    {
+        var path = Write("lk.ini", "a=1\n");
+        var theirs = "z=9\n"u8.ToArray();
+        FileStream? writer = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || writer is not null) return;
+                var stamp = File.GetLastWriteTimeUtc(path);
+                writer = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                writer.Write(theirs);
+                writer.Flush();
+                File.SetLastWriteTimeUtc(writer.SafeFileHandle, stamp.AddHours(1));
+                writer.Lock(0, theirs.Length);
+            },
+        };
+
+        Exception? failure;
+        try
+        {
+            failure = await Record(() => svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            if (writer is not null)
+            {
+                writer.Unlock(0, theirs.Length);
+                writer.Dispose();
+            }
+        }
+
+        writer.Should().NotBeNull("the BeforeReplace stage is reached");
+        failure.Should().BeOfType<IOException>("a same-length write with a new time is a change: the conflict, not a retained backup");
+        var aside = Only(EditAsideName);
+        failure!.Message.Should().Contain(aside).And.MatchRegex("(?i)changed by another program");
+        File.ReadAllBytes(path).Should().Equal(theirs, "their content is put back at the path");
+        File.ReadAllText(aside).Should().Be("a=2\n");
+        OnlyTheseEntries("lk.ini", Path.GetFileName(aside));
+    }
+
+    /// <summary>
+    /// Row 5's guard: the same byte-range lock with NOTHING written. The hash is unavailable, the
+    /// READ_ATTRIBUTES comparison finds ID, size and write time unchanged: the previous version is
+    /// held by someone, so it is kept as RetainedBackup and the edit stands (P2-A).
+    /// </summary>
+    [Fact]
+    public async Task A_byte_range_lock_on_an_unchanged_backup_keeps_it_retained()
+    {
+        var path = Write("lu.ini", "a=1\n");
+        FileStream? holder = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || holder is not null) return;
+                holder = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                holder.Lock(0, 4);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+            holder.Should().NotBeNull("the BeforeReplace stage is reached");
+            result.RetainedBackup.Should().NotBeNull("the previous version is still held by another program");
+            Path.GetFileName(result.RetainedBackup).Should().MatchRegex(BackupName);
+            EveryBackupIsReported(result.RetainedBackup);
+        }
+        finally
+        {
+            if (holder is not null)
+            {
+                holder.Unlock(0, 4);
+                holder.Dispose();
+            }
+        }
+
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        File.ReadAllText(result.RetainedBackup!).Should().Be("a=1\n");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+    }
+
+    // ==== P2 round 2 GREEN: DeleteBackupExclusively's two keep-it exits after a successful open ======
+
+    /// <summary>
+    /// GREEN A7: the exclusive open succeeds (a READER may stay - the open shares read), but that
+    /// reader holds a byte-range lock, so the re-hash through the exclusive handle cannot read the
+    /// content. Unverified content is never deleted: the backup is kept, named as RetainedBackup,
+    /// and the edit stands (no conflict - the shared hash already matched).
+    /// </summary>
+    [Fact]
+    public async Task A_backup_locked_by_a_reader_at_the_exclusive_rehash_is_retained_and_named()
+    {
+        var path = Write("rl.ini", "a=1\n");
+        FileStream? reader = null;
+        string? backupSeen = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupOpen || reader is not null) return;
+                backupSeen = arg;
+                reader = new FileStream(arg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                reader.Lock(0, 4);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            if (reader is not null)
+            {
+                reader.Unlock(0, 4);
+                reader.Dispose();
+            }
+        }
+
+        backupSeen.Should().NotBeNull("the BeforeBackupOpen stage is reached");
+        result.RetainedBackup.Should().Be(backupSeen, "content the exclusive handle could not re-read is kept, never deleted");
+        File.ReadAllText(backupSeen!).Should().Be("a=1\n");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        EveryBackupIsReported(result.RetainedBackup);
+    }
+
+    /// <summary>
+    /// GREEN A8: the re-hash matched, but the delete through the exclusive handle is refused - the
+    /// backup was made read-only at BeforeBackupDelete (FILE_WRITE_ATTRIBUTES is not subject to the
+    /// handle's sharing), and FileDispositionInfo fails on a read-only file. The backup is still
+    /// there, so it is named as RetainedBackup, never left as unreported litter.
+    /// </summary>
+    [Fact]
+    public async Task A_backup_whose_delete_is_refused_is_retained_and_named()
+    {
+        var path = Write("ro.ini", "a=1\n");
+        string? backupSeen = null;
+        bool? readOnly = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupDelete || backupSeen is not null) return;
+                backupSeen = arg;
+                File.SetAttributes(arg, File.GetAttributes(arg) | FileAttributes.ReadOnly);
+                readOnly = (File.GetAttributes(arg) & FileAttributes.ReadOnly) != 0;
+            },
+        };
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        backupSeen.Should().NotBeNull("the BeforeBackupDelete stage is reached");
+        readOnly.Should().BeTrue("precondition: the backup was made read-only while the exclusive handle was open");
+        File.Exists(backupSeen).Should().BeTrue("the delete was refused");
+        result.RetainedBackup.Should().Be(backupSeen, "a backup the delete could not remove is named");
+        File.ReadAllText(backupSeen!).Should().Be("a=1\n");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        EveryBackupIsReported(result.RetainedBackup);
+    }
+
+    // ==== P2 round 3 (R3-1, R3-2): what a failed attributes-only open means, and when file IDs count ====
+    //
+    // R3-1: a displaced backup is GONE only when the attributes-only open fails with Win32 error 2 or
+    // 3, or with 5 whose NT status is STATUS_DELETE_PENDING (0xC0000056). Every other failure - 5 with
+    // STATUS_ACCESS_DENIED (0xC0000022), 21 (device not ready), 53/59/64 (network), 1920 (file cannot be
+    // accessed) - keeps the backup and names it as RetainedBackup. One rule for SettleBackup's
+    // existence pre-check (formerly File.Exists), Compare, and DeleteBackupExclusively's error-5 check
+    // (IsGone). R3-2: file IDs are compared only when the volume keeps them across a rename
+    // (FILE_SUPPORTS_OPEN_BY_FILE_ID), as PersistentFileIds reports for the backup's handle.
+    //
+    // Both seams are internal settable properties the implementation adds (AttributesOpen,
+    // PersistentFileIds). They are reached by reflection so this file compiles before they exist;
+    // until then every row below fails at SetSeam, naming the missing property.
+
+    private const uint StatusAccessDenied = 0xC0000022;
+    private const uint StatusDeletePending = 0xC0000056;
+
+    private static void SetSeam(FileSystemService svc, string name, object value)
+    {
+        var property = typeof(FileSystemService).GetProperty(name,
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+        property.Should().NotBeNull($"the R3 seam FileSystemService.{name} must exist (internal, settable)");
+        property!.SetValue(svc, value);
+    }
+
+    private static void SetAttributesOpen(FileSystemService svc,
+        Func<string, (Microsoft.Win32.SafeHandles.SafeFileHandle Handle, int Error, uint NtStatus)> open) =>
+        SetSeam(svc, "AttributesOpen", open);
+
+    private static void SetPersistentFileIds(FileSystemService svc, Func<Microsoft.Win32.SafeHandles.SafeFileHandle, bool> persistent) =>
+        SetSeam(svc, "PersistentFileIds", persistent);
+
+    /// <summary>What production does, done by the test: FILE_READ_ATTRIBUTES, every share mode, OPEN_EXISTING, the \\?\ form.</summary>
+    private static (Microsoft.Win32.SafeHandles.SafeFileHandle Handle, int Error, uint NtStatus) RealAttributesOpen(string path)
+    {
+        var handle = CreateFileForAttributes(FileSystemService.ExtendedLengthPath(path), 0x80, 0x7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        return (handle, handle.IsInvalid ? Marshal.GetLastPInvokeError() : 0, 0);
+    }
+
+    /// <summary>An attributes-only open that failed with this Win32 error and NT status.</summary>
+    private static (Microsoft.Win32.SafeHandles.SafeFileHandle Handle, int Error, uint NtStatus) FailedOpen(int error, uint status) =>
+        (new Microsoft.Win32.SafeHandles.SafeFileHandle(new IntPtr(-1), ownsHandle: true), error, status);
+
+    private static bool IsBackup(string path) => Regex.IsMatch(Path.GetFileName(path), BackupName);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateFileW")]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileForAttributes(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    /// <summary>
+    /// R3-1, Compare: a holder that shares DELETE only (no read share, no write access) opens the
+    /// target at BeforeReplace, so after the replace the backup's shared hash is a sharing violation
+    /// and Compare decides. The existence pre-check sees the real file (the backup's first attributes
+    /// open passes through); every later attributes open of the backup fails with the row's error
+    /// and NT status. Only 2, 3 and 5 + DELETE_PENDING say gone (no RetainedBackup); 5 +
+    /// ACCESS_DENIED, 21, 53, 59, 64 and 1920 keep the backup and name it. Never a conflict, and the
+    /// edit stands either way. Before R3-1, Compare read every failed open as gone.
+    /// </summary>
+    [Theory]
+    [InlineData(5, StatusAccessDenied, false)]
+    [InlineData(21, 0u, false)]
+    [InlineData(64, 0u, false)]
+    [InlineData(53, 0u, false)]
+    [InlineData(59, 0u, false)]
+    [InlineData(1920, 0u, false)]
+    [InlineData(5, StatusDeletePending, true)]
+    [InlineData(2, 0u, true)]
+    [InlineData(3, 0u, true)]
+    public async Task An_unreadable_backup_whose_attributes_open_fails_is_kept_unless_the_failure_says_gone(int error, uint status, bool gone)
+    {
+        var path = Write("r31c.ini", "a=1\n");
+        FileStream? holder = null;
+        var opens = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || holder is not null) return;
+                holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
+            },
+        };
+        SetAttributesOpen(svc, p =>
+            !IsBackup(p) ? RealAttributesOpen(p)
+            : Interlocked.Increment(ref opens) == 1 ? RealAttributesOpen(p)
+            : FailedOpen(error, status));
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result = null;
+        Exception? failure;
+        try
+        {
+            failure = await Record(async () => result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
+
+        holder.Should().NotBeNull("the BeforeReplace stage is reached");
+        failure.Should().BeNull("a backup whose attributes cannot be read is never a conflict");
+        opens.Should().BeGreaterThanOrEqualTo(2, "the pre-check and Compare each open the backup for its attributes");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        var backup = Only(BackupName);   // the seam only reports a failure; the file is still there
+        if (gone)
+        {
+            result!.RetainedBackup.Should().BeNull($"error {error} with NT status 0x{status:X8} says the backup is gone");
+        }
+        else
+        {
+            result!.RetainedBackup.Should().Be(backup, $"error {error} with NT status 0x{status:X8} does not say the backup is gone: it is kept and named");
+            File.ReadAllText(backup).Should().Be("a=1\n", "it is the previous version");
+        }
+    }
+
+    /// <summary>
+    /// R3-1, the existence pre-check (formerly File.Exists) with the shared hash failing too (the
+    /// same delete-only holder): EVERY attributes open of the backup fails with the row's error. The
+    /// gone set ends the settle with no RetainedBackup; the rest keep the backup and name it - so a
+    /// pre-check that reads 5 + ACCESS_DENIED (or 21, 64, ...) as "not there" fails here.
+    /// </summary>
+    [Theory]
+    [InlineData(5, StatusAccessDenied, false)]
+    [InlineData(21, 0u, false)]
+    [InlineData(64, 0u, false)]
+    [InlineData(1920, 0u, false)]
+    [InlineData(5, StatusDeletePending, true)]
+    [InlineData(2, 0u, true)]
+    [InlineData(3, 0u, true)]
+    public async Task A_backup_no_attributes_open_can_reach_is_kept_unless_the_failure_says_gone(int error, uint status, bool gone)
+    {
+        var path = Write("r31a.ini", "a=1\n");
+        FileStream? holder = null;
+        var opens = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || holder is not null) return;
+                holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
+            },
+        };
+        SetAttributesOpen(svc, p =>
+        {
+            if (!IsBackup(p)) return RealAttributesOpen(p);
+            Interlocked.Increment(ref opens);
+            return FailedOpen(error, status);
+        });
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result = null;
+        Exception? failure;
+        try
+        {
+            failure = await Record(async () => result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
+
+        holder.Should().NotBeNull("the BeforeReplace stage is reached");
+        failure.Should().BeNull("a backup whose attributes cannot be read is never a conflict");
+        opens.Should().BeGreaterThan(0, "the pre-check opens the backup for its attributes");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        var backup = Only(BackupName);
+        if (gone)
+            result!.RetainedBackup.Should().BeNull($"error {error} with NT status 0x{status:X8} says the backup is gone");
+        else
+            result!.RetainedBackup.Should().Be(backup, $"error {error} with NT status 0x{status:X8} does not say the backup is gone: it is kept and named");
+    }
+
+    /// <summary>
+    /// R3-1, the pre-check on its own: nothing holds the backup, so its shared hash would match and
+    /// it would be opened exclusively and deleted - but every attributes open of it fails. A
+    /// gone-set failure ends the settle at the pre-check: BeforeBackupOpen is never reached (File.Exists
+    /// reached it). Any other failure must not lose track of the backup: it is either cleaned up
+    /// (deleted through the exclusive handle) or kept and named - never left unreported. Decision 1
+    /// (round-3 GREEN) picks the first: a not-gone pre-check failure continues the normal settle, so
+    /// here the exclusive open is reached and deletes it.
+    /// </summary>
+    [Theory]
+    [InlineData(5, StatusAccessDenied, false)]
+    [InlineData(21, 0u, false)]
+    [InlineData(64, 0u, false)]
+    [InlineData(5, StatusDeletePending, true)]
+    [InlineData(2, 0u, true)]
+    [InlineData(3, 0u, true)]
+    public async Task The_existence_pre_check_reads_a_failed_attributes_open_by_the_same_rule(int error, uint status, bool gone)
+    {
+        var path = Write("r31p.ini", "a=1\n");
+        string? exclusive = null;
+        var opens = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage == FileSystemService.Stage.BeforeBackupOpen) exclusive = arg;
+            },
+        };
+        SetAttributesOpen(svc, p =>
+        {
+            if (!IsBackup(p)) return RealAttributesOpen(p);
+            Interlocked.Increment(ref opens);
+            return FailedOpen(error, status);
+        });
+
+        var result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+
+        opens.Should().BeGreaterThan(0, "the pre-check opens the backup for its attributes, not File.Exists");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        if (gone)
+        {
+            exclusive.Should().BeNull($"error {error} with NT status 0x{status:X8} at the pre-check says gone: the backup is not opened again");
+            result.RetainedBackup.Should().BeNull("a backup the pre-check finds gone is not kept");
+        }
+        else
+        {
+            // Decision 1 (round-3 GREEN): a pre-check failure that does not say gone continues the
+            // normal settle - the shared hash matches, the exclusive open deletes it - so the backup
+            // is cleaned up, not kept merely because its attributes could not be read.
+            exclusive.Should().NotBeNull($"error {error} with NT status 0x{status:X8} at the pre-check does not say gone: the settle goes on to the exclusive open");
+            result.RetainedBackup.Should().BeNull("the shared hash matched and the exclusive open deleted it");
+            EveryBackupIsReported(result.RetainedBackup);
+        }
+    }
+
+    /// <summary>
+    /// R3-1, IsGone: at BeforeBackupOpen (the shared hash matched) the backup is made to deny the
+    /// current user ReadData, so the exclusive GENERIC_READ|DELETE open fails with 5 and
+    /// DeleteBackupExclusively asks the attributes open. From that point every attributes open of
+    /// the backup fails with the row's error. Only the gone set drops the backup; 5 + ACCESS_DENIED,
+    /// 21, 64 and the rest keep it and name it. Before R3-1 any failed attributes open there meant
+    /// gone. (The real delete-pending file through this path is
+    /// <see cref="A_backup_marked_delete_pending_before_the_exclusive_open_is_not_reported_as_retained"/>.)
+    /// </summary>
+    [Theory]
+    [InlineData(5, StatusAccessDenied, false)]
+    [InlineData(21, 0u, false)]
+    [InlineData(64, 0u, false)]
+    [InlineData(53, 0u, false)]
+    [InlineData(1920, 0u, false)]
+    [InlineData(5, StatusDeletePending, true)]
+    [InlineData(2, 0u, true)]
+    [InlineData(3, 0u, true)]
+    public async Task A_backup_whose_exclusive_open_is_denied_is_kept_unless_its_attributes_open_says_gone(int error, uint status, bool gone)
+    {
+        var path = Write("r31x.ini", "a=1\n");
+        string? backupSeen = null;
+        bool? denied = null;
+        var opensAfter = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupOpen || backupSeen is not null) return;
+                DenyReadData(arg);
+                denied = ReadIsDenied(arg);
+                backupSeen = arg;
+            },
+        };
+        SetAttributesOpen(svc, p =>
+        {
+            if (!IsBackup(p) || backupSeen is null) return RealAttributesOpen(p);
+            Interlocked.Increment(ref opensAfter);
+            return FailedOpen(error, status);
+        });
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            AllowReadAgain();
+        }
+
+        backupSeen.Should().NotBeNull("the BeforeBackupOpen stage is reached");
+        denied.Should().BeTrue("precondition: the backup denies the current user ReadData, so the exclusive open fails with 5");
+        opensAfter.Should().BeGreaterThan(0, "DeleteBackupExclusively's error 5 asks the attributes open");
+        File.Exists(backupSeen).Should().BeTrue("nothing deleted it; the seam only reports a failure");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        if (gone)
+        {
+            result.RetainedBackup.Should().BeNull($"error {error} with NT status 0x{status:X8} says the backup is gone");
+        }
+        else
+        {
+            result.RetainedBackup.Should().Be(backupSeen, $"error {error} with NT status 0x{status:X8} does not say the backup is gone: it is kept and named");
+            File.ReadAllText(backupSeen!).Should().Be("a=1\n", "it is the previous version");
+            EveryBackupIsReported(result.RetainedBackup);
+        }
+    }
+
+    /// <summary>
+    /// R3-2: at BeforeReplace another program renames a byte-identical copy of the file, stamped
+    /// with the original write time, over the target - same size, same time, a different file ID -
+    /// and a delete-only holder (no read share, no write) keeps it open, so the backup cannot be
+    /// hashed and Compare decides. Where the volume does not keep file IDs across a rename
+    /// (PersistentFileIds false) the ID proves nothing: size and time match, so it is the previous
+    /// version, kept and named - not a conflict. Where it does (true, NTFS), the new ID is a
+    /// different file: the conflict, our edit aside and theirs put back.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unreadable_backup_with_only_a_new_file_id_is_a_conflict_only_where_ids_persist(bool persistent)
+    {
+        var path = Write("r32.ini", "a=1\n");
+        var original = "a=1\n"u8.ToArray();
+        FileStream? holder = null;
+        var asked = 0;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || holder is not null) return;
+                var stamp = File.GetLastWriteTimeUtc(path);
+                var other = Path.Combine(_tmp, "other.tmp");
+                File.WriteAllBytes(other, original);
+                File.SetLastWriteTimeUtc(other, stamp);
+                File.Move(other, path, overwrite: true);
+                holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
+            },
+        };
+        SetPersistentFileIds(svc, _ =>
+        {
+            Interlocked.Increment(ref asked);
+            return persistent;
+        });
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result = null;
+        Exception? failure;
+        try
+        {
+            failure = await Record(async () => result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
+
+        holder.Should().NotBeNull("the BeforeReplace stage is reached");
+        asked.Should().BeGreaterThan(0, "whether IDs persist is asked of the backup's volume before the IDs are compared");
+        if (persistent)
+        {
+            failure.Should().BeOfType<IOException>("a persistent file ID that changed is a different file: the conflict");
+            var aside = Only(EditAsideName);
+            failure!.Message.Should().Contain(aside).And.MatchRegex("(?i)changed by another program");
+            File.ReadAllBytes(path).Should().Equal(original, "their (byte-identical) file is put back at the path");
+            File.ReadAllText(aside).Should().Be("a=2\n", "our edit is kept aside");
+            OnlyTheseEntries("r32.ini", Path.GetFileName(aside));
+        }
+        else
+        {
+            failure.Should().BeNull("an ID that need not survive a rename proves nothing; size and time match");
+            File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+            var backup = Only(BackupName);
+            result!.RetainedBackup.Should().Be(backup, "the unreadable previous version is kept and named");
+            File.ReadAllBytes(backup).Should().Equal(original);
+            Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+            EveryBackupIsReported(result.RetainedBackup);
+        }
+    }
+
+    // ==== P2 round 3 GREEN: the real attributes open, the real NT status, the real volume query ======
+    //
+    // The R3 rows above drive the AttributesOpen / PersistentFileIds seams. These drive the real
+    // CreateFileW + RtlGetLastNtStatus and GetVolumeInformationByHandleW: a backup the current user
+    // may not even read the attributes of (an ACE denying ReadData|ReadAttributes on it AND
+    // ListDirectory on the folder - the folder's list right alone would grant FILE_READ_ATTRIBUTES)
+    // fails the attributes open with 5 and STATUS_ACCESS_DENIED, which must not read as gone; the
+    // real delete-pending half (5 + STATUS_DELETE_PENDING) is the F9 pair.
+
+    private const FileSystemRights NoAttributes = FileSystemRights.ReadData | FileSystemRights.ReadAttributes;
+
+    /// <summary>Denies the current user ReadData|ReadAttributes on the backup and ListDirectory on _tmp.</summary>
+    private void DenyEvenAttributes(string backup)
+    {
+        var file = new FileInfo(backup);
+        var fileSecurity = file.GetAccessControl();
+        fileSecurity.AddAccessRule(new FileSystemAccessRule(CurrentUser, NoAttributes, AccessControlType.Deny));
+        file.SetAccessControl(fileSecurity);
+        var folder = new DirectoryInfo(_tmp);
+        var folderSecurity = folder.GetAccessControl();
+        folderSecurity.AddAccessRule(new FileSystemAccessRule(CurrentUser, FileSystemRights.ListDirectory, AccessControlType.Deny));
+        folder.SetAccessControl(folderSecurity);
+    }
+
+    /// <summary>Lifts the folder deny first (the file ACLs cannot be read without it), then every file deny.</summary>
+    private void AllowEverythingAgain()
+    {
+        var folder = new DirectoryInfo(_tmp);
+        var folderSecurity = folder.GetAccessControl();
+        folderSecurity.RemoveAccessRuleAll(new FileSystemAccessRule(CurrentUser, FileSystemRights.ListDirectory, AccessControlType.Deny));
+        folder.SetAccessControl(folderSecurity);
+        AllowReadAgain();
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern uint RtlGetLastNtStatus();
+
+    /// <summary>The real attributes-only open, with the NT status read straight after it - the precondition probe.</summary>
+    private static (int Error, uint NtStatus) ProbeAttributesOpen(string path)
+    {
+        using var handle = CreateFileForAttributes(FileSystemService.ExtendedLengthPath(path), 0x80, 0x7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        return handle.IsInvalid ? (Marshal.GetLastPInvokeError(), RtlGetLastNtStatus()) : (0, 0);
+    }
+
+    /// <summary>
+    /// R3-1 through the real open, the existence pre-check and Compare: the replace displaces the
+    /// file, then its backup is made unreadable down to its attributes. The real attributes open
+    /// fails with 5 and STATUS_ACCESS_DENIED - not gone - so the pre-check goes on, the shared hash
+    /// is denied, Compare's open fails the same way, and the backup is kept and named. A pre-check
+    /// or Compare that read every error 5 as gone (or a status read that said DELETE_PENDING) drops it.
+    /// </summary>
+    [Fact]
+    public async Task A_backup_denied_even_its_attributes_after_the_replace_is_kept_through_the_real_open()
+    {
+        var path = Write("r31real.ini", "a=1\n");
+        string? displaced = null;
+        (int Error, uint NtStatus)? probe = null;
+        var svc = new FileSystemService
+        {
+            ReplaceFile = (source, destination, backup) =>
+            {
+                File.Replace(source, destination, backup, ignoreMetadataErrors: true);
+                displaced = backup;
+                DenyEvenAttributes(backup!);
+                probe = ProbeAttributesOpen(backup!);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result = null;
+        Exception? failure;
+        try
+        {
+            failure = await Record(async () => result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            AllowEverythingAgain();
+        }
+
+        displaced.Should().NotBeNull("the replace ran");
+        probe.Should().Be((5, StatusAccessDenied), "precondition: the real attributes open of the backup fails as access denied, not delete-pending");
+        failure.Should().BeNull("a backup whose attributes cannot be read is never a conflict");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        result!.RetainedBackup.Should().Be(displaced, "5 + STATUS_ACCESS_DENIED does not say gone: the backup is kept and named");
+        File.ReadAllText(displaced!).Should().Be("a=1\n", "it is the previous version");
+        Entries().Where(n => Regex.IsMatch(n, EditAsideName)).Should().BeEmpty("this is not a conflict");
+        EveryBackupIsReported(result.RetainedBackup);
+    }
+
+    /// <summary>
+    /// R3-1 through the real open, IsGone: the shared hash matched, then at BeforeBackupOpen the
+    /// backup is made unreadable down to its attributes. The exclusive open fails with 5, and the
+    /// real attributes open says 5 + STATUS_ACCESS_DENIED - not gone - so the backup is kept and named.
+    /// </summary>
+    [Fact]
+    public async Task A_backup_denied_even_its_attributes_before_the_exclusive_open_is_kept_through_the_real_open()
+    {
+        var path = Write("r31realx.ini", "a=1\n");
+        string? backupSeen = null;
+        (int Error, uint NtStatus)? probe = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, arg) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeBackupOpen || backupSeen is not null) return;
+                backupSeen = arg;
+                DenyEvenAttributes(arg);
+                probe = ProbeAttributesOpen(arg);
+            },
+        };
+
+        WindowsMcp.Abstractions.Models.FileEditResult? result;
+        try
+        {
+            result = await svc.EditTextAsync(path, "a=1", "a=2", false, "auto");
+        }
+        finally
+        {
+            AllowEverythingAgain();
+        }
+
+        backupSeen.Should().NotBeNull("the BeforeBackupOpen stage is reached");
+        probe.Should().Be((5, StatusAccessDenied), "precondition: the real attributes open of the backup fails as access denied, not delete-pending");
+        File.ReadAllText(path).Should().Be("a=2\n", "the edit stands");
+        result.RetainedBackup.Should().Be(backupSeen, "5 + STATUS_ACCESS_DENIED does not say gone: the backup is kept and named");
+        File.ReadAllText(backupSeen!).Should().Be("a=1\n", "it is the previous version");
+        EveryBackupIsReported(result.RetainedBackup);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "GetVolumeInformationW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumeFlags(string root, IntPtr name, uint nameSize, IntPtr serial, IntPtr maxComponent, out uint flags, IntPtr fsName, uint fsNameSize);
+
+    /// <summary>
+    /// R3-2 through the real volume query: the R3-2 scenario (a byte-identical copy with the original
+    /// write time renamed over the target, held delete-only so the backup cannot be hashed) with no
+    /// PersistentFileIds seam, on the temp volume, which keeps file IDs across a rename (NTFS:
+    /// FILE_SUPPORTS_OPEN_BY_FILE_ID). GetVolumeInformationByHandleW on the backup's attributes-only
+    /// handle must say so, or the new ID is ignored and their file is taken for the previous version.
+    /// </summary>
+    [Fact]
+    public async Task On_a_volume_whose_ids_persist_the_real_query_makes_a_new_file_id_a_conflict()
+    {
+        GetVolumeFlags(Path.GetPathRoot(_tmp)!, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, out var flags, IntPtr.Zero, 0)
+            .Should().BeTrue($"the temp volume's flags are readable (error {Marshal.GetLastPInvokeError()})");
+        (flags & 0x01000000).Should().NotBe(0u, "precondition: the temp volume keeps file IDs across a rename (NTFS)");
+
+        var path = Write("r32real.ini", "a=1\n");
+        var original = "a=1\n"u8.ToArray();
+        FileStream? holder = null;
+        var svc = new FileSystemService
+        {
+            StageHook = (stage, _) =>
+            {
+                if (stage != FileSystemService.Stage.BeforeReplace || holder is not null) return;
+                var stamp = File.GetLastWriteTimeUtc(path);
+                var other = Path.Combine(_tmp, "other.tmp");
+                File.WriteAllBytes(other, original);
+                File.SetLastWriteTimeUtc(other, stamp);
+                File.Move(other, path, overwrite: true);
+                holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
+            },
+        };
+
+        Exception? failure;
+        try
+        {
+            failure = await Record(async () => await svc.EditTextAsync(path, "a=1", "a=2", false, "auto"));
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
+
+        holder.Should().NotBeNull("the BeforeReplace stage is reached");
+        failure.Should().BeOfType<IOException>("the real query says IDs persist, and the ID changed: the conflict");
+        var aside = Only(EditAsideName);
+        failure!.Message.Should().Contain(aside).And.MatchRegex("(?i)changed by another program");
+        File.ReadAllBytes(path).Should().Equal(original, "their file is put back at the path");
+        File.ReadAllText(aside).Should().Be("a=2\n", "our edit is kept aside");
+        OnlyTheseEntries("r32real.ini", Path.GetFileName(aside));
+    }
+}
+
+/// <summary>
+/// F2: <see cref="FileSystemService.ExtendedLengthPath"/>, the path the raw CreateFileW in
+/// DeleteBackupExclusively opens. The <c>\\?\</c> form turns off Win32 normalisation, so the path
+/// must be made full (dots resolved, '/' turned into '\') before the prefix goes on; a UNC path
+/// takes <c>\\?\UNC\</c>; a path already in device form is left alone. Pure string work: no file
+/// is touched.
+/// </summary>
+[Trait("Category", "Unit")]
+public class FileSystemServiceExtendedLengthPathTests
+{
+    [Theory]
+    [InlineData(@"C:\cfg\~wmcp-0123456789abcdef.bak", @"\\?\C:\cfg\~wmcp-0123456789abcdef.bak")]
+    [InlineData(@"C:/cfg/a.bak", @"\\?\C:\cfg\a.bak")]
+    [InlineData(@"C:\cfg\sub\..\.\a.bak", @"\\?\C:\cfg\a.bak")]
+    [InlineData(@"\\server\share\cfg\a.bak", @"\\?\UNC\server\share\cfg\a.bak")]
+    [InlineData(@"//server/share/cfg/a.bak", @"\\?\UNC\server\share\cfg\a.bak")]
+    [InlineData(@"\\server\share\cfg\..\a.bak", @"\\?\UNC\server\share\a.bak")]
+    public void A_full_path_gets_the_extended_length_prefix(string input, string expected)
+    {
+        FileSystemService.ExtendedLengthPath(input).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(@"\\?\C:\cfg\a.bak")]
+    [InlineData(@"\\?\UNC\server\share\cfg\a.bak")]
+    [InlineData(@"\\.\C:\cfg\a.bak")]
+    [InlineData(@"\\?\C:\cfg\..\a.bak")]   // device form is taken literally: not re-normalised, not double-prefixed
+    public void A_path_already_in_device_form_is_returned_unchanged(string input)
+    {
+        FileSystemService.ExtendedLengthPath(input).Should().Be(input);
+    }
+
+    [Fact]
+    public void A_path_over_MAX_PATH_keeps_every_character_after_the_prefix()
+    {
+        var path = @"C:\" + new string('d', 240) + @"\" + new string('e', 40) + @"\~wmcp-0123456789abcdef.bak";
+        path.Length.Should().BeGreaterThan(260);
+
+        FileSystemService.ExtendedLengthPath(path).Should().Be(@"\\?\" + path);
+    }
+
+    [Fact]
+    public void A_relative_path_is_made_full_first()
+    {
+        FileSystemService.ExtendedLengthPath("rel.bak").Should().Be(@"\\?\" + Path.GetFullPath("rel.bak"));
     }
 }

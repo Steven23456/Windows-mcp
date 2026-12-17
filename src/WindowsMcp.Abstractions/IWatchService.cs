@@ -12,7 +12,7 @@ public interface IWatchService
     /// <summary>Begin watching a directory. Returns the new session (with its id).</summary>
     WatchSession Start(string path, string? filter, bool includeSubdirectories);
 
-    /// <summary>Drain up to <paramref name="max"/> buffered events for a session (empty if the id is unknown).</summary>
+    /// <summary>Drain up to <paramref name="max"/> buffered events for a session, led by one synthetic <c>dropped</c> entry when the ring dropped events since the last poll. An unknown or stopped id is a <see cref="KeyNotFoundException"/>.</summary>
     WatchEvent[] Poll(string id, int max);
 
     /// <summary>End a session and release its watcher. Returns false if the id is unknown.</summary>

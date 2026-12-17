@@ -138,8 +138,8 @@ the result, never an error.
 | `FileWrite` | Write text to a file (`confirm:true`), `append` to it, and create the parent directory unless `create_parents:false` |
 | `FileManage` | Copy, move (`overwrite:true` replaces an existing destination — set aside first, removed only once the copy or move has landed, put back on any failure or cancel), delete (`confirm:true`, plus `recursive:true` for a non-empty directory; a junction is unlinked, a missing path says so), or list `{Entries:[{Path, Name, IsDirectory, Size, Modified, Hidden, IsLink}], Truncated, MaxEntries}` (`pattern`, `recursive`, `include_hidden`, `max_entries`). Volume roots, device paths and a destination inside its own source are refused before anything is touched |
 | `FileInfo` | Get file/directory metadata |
-| `FileSearch` | Search for files by pattern, size and date; with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
-| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9) |
+| `FileSearch` | Search for files by pattern, size and date — `{hits, truncated, maxResults, skipped, incomplete?}`, capped by `max_results`, unreadable folders, links and cloud-only files skipped and counted, duplicates by SHA-256 within a candidate and a hash budget (P2); with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
+| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9). Edits of one file are serialized, and a change another program makes during the edit is kept, never overwritten (P2) |
 | `FileHash` | Compute SHA256/SHA1/MD5 hex digest |
 | `FileStreams` | NTFS alternate data streams + reparse target |
 | `FileDialog` | Interact with open/save dialogs |
@@ -184,12 +184,12 @@ the result, never an error.
 ### Shell Tool (`ShellTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the child tree and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting |
+| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the call's processes and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting. Each call runs in its own Win32 job object (killed with the server); output waits at most 2 s after the script exits (`OutputIncomplete`), and processes the script left running are reported (`ChildrenLeftRunning`), not killed |
 
 ### Job Tool (`JobTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate, with bounded output capture and a per-job backstop |
+| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate (at most 8 running or starting), each in its own job object, with bounded output capture, a 2 s output drain after the exit and a per-job backstop |
 
 ### Registry Tools (`RegistryTools` — 3 tools)
 | Tool | Purpose |
@@ -207,13 +207,13 @@ the result, never an error.
 ### Web Tools (`WebTools` — 2 tools)
 | Tool | Purpose |
 |------|---------|
-| `Scrape` | Read a page as text → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`: `source:"http"` fetches the URL and converts the HTML to Markdown, `source:"dom"` reads the page already open in a Chromium browser with a scroll hint, `max_chars` caps the text, and `summarize:true` asks the client's own model through MCP sampling (http/https only, private address ranges rejected on the URL and every redirect hop) |
-| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional headers and body (http/https only, private address ranges rejected on the URL and every redirect hop; at most 10 redirects, an https→http or other-scheme redirect returned unfollowed) |
+| `Scrape` | Read a page as text → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note, DownloadTruncated, BytesRead}`: `source:"http"` fetches the URL (at most 8 MiB of HTML; `DownloadTruncated` says it was cut there) and converts the HTML to Markdown, `source:"dom"` reads the page already open in a Chromium browser with a scroll hint, `max_chars` caps the text, and `summarize:true` asks the client's own model through MCP sampling (http/https only, private address ranges rejected on the URL and every redirect hop) |
+| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional headers and body (http/https only, private address ranges rejected on the URL and every redirect hop; at most 10 redirects, an https→http or other-scheme redirect returned unfollowed); the body is read up to `max_bytes` (default 4 MiB, 1 KiB–64 MiB), with `BodyTruncated` and `BytesRead` in the reply |
 
 ### Disk Tool (`DiskTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `DiskInspect` | List drives with capacity, free space, file system |
+| `DiskInspect` | Disk usage analysis: `usage` (top folders by size), `reclaimable` (temp/cache/recycle bin), `file_types` (by extension), `stale` (the 1,000 oldest files older than 365 days); the walking modes stream every file, with no search cap |
 
 ### Storage Tool (`StorageTools` — 1 tool)
 | Tool | Purpose |
@@ -238,7 +238,7 @@ the result, never an error.
 ### Watch Tool (`WatchTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Watch` | Live directory watching via `FileSystemWatcher`: `start` (returns a session id), `poll` (drain buffered events), `stop`, `list`; events buffer in a bounded ring between polls |
+| `Watch` | Live directory watching via `FileSystemWatcher`: `start` (returns a session id; at most 32 open sessions), `poll` (drain buffered events, plus `overflow`, `dropped` and `error` entries when events were missed or the watcher failed; an unknown id is an error), `stop`, `list` (each session's `Status`, `Overflows`, `LastError`); events buffer in a bounded ring between polls |
 
 ### Sequence Tool (`SequenceTools` — 1 tool)
 | Tool | Purpose |

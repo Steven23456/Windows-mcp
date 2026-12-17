@@ -14,7 +14,12 @@ public interface IFileSystemService
     /// <paramref name="createParents"/> false refuses a missing parent directory by name.</summary>
     Task WriteTextAsync(string path, string content, string encoding, bool append, bool createParents, CancellationToken ct = default);
     Task<FileInfoDto> GetInfoAsync(string path, CancellationToken ct = default);
-    Task<FileSearchHit[]> SearchAsync(string root, string? pattern, long? minSize, DateTime? modifiedSince, bool findDuplicates, CancellationToken ct = default);
+    /// <summary>P2: the name search. Hits stop at <paramref name="maxResults"/> (duplicate groups
+    /// are returned whole); <paramref name="modifiedSince"/> must be <see cref="DateTimeKind.Utc"/>.</summary>
+    Task<FileSearchResult> SearchAsync(string root, string? pattern, long? minSize, DateTime? modifiedSince, bool findDuplicates, int maxResults, CancellationToken ct = default);
+    /// <summary>P2: every file the search walk yields, streamed, with no cap and no hit list held
+    /// in memory (disk_inspect's aggregates).</summary>
+    IAsyncEnumerable<FileSearchHit> EnumerateAsync(string root, string? pattern, CancellationToken ct = default);
     /// <summary>Hex digest of a file. <paramref name="algorithm"/>: sha256 (default), sha1, or md5.</summary>
     Task<string> HashFileAsync(string path, string algorithm = "sha256", CancellationToken ct = default);
     /// <summary>C-1 R2: refuses an existing destination unless <paramref name="overwrite"/>;

@@ -82,3 +82,12 @@ CreateFile
 GetFinalPathNameByHandle
 GetAncestor
 GetWindow
+CreateJobObject
+SetInformationJobObject
+AssignProcessToJobObject
+TerminateJobObject
+QueryInformationJobObject
+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+JOBOBJECT_BASIC_PROCESS_ID_LIST
+JOB_OBJECT_LIMIT
