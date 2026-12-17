@@ -246,7 +246,7 @@ public class InputToolsTypeTests
         var parameters = typeof(InputTools).GetMethod(nameof(InputTools.Type))!.GetParameters();
 
         parameters.Select(p => p.Name).Should().Equal(
-            "text", "x", "y", "element_id", "clear", "caret", "press_enter", "pace_ms", "observe", "settle_ms");   // E-5 appends the last two
+            "text", "x", "y", "element_id", "clear", "caret", "press_enter", "pace_ms", "observe", "settle_ms", "ct");   // E-5 appends observe and settle_ms; P4 (WMCP-08) the token
         parameters[0].HasDefaultValue.Should().BeFalse("the text is the one required argument");
         parameters.Skip(1).Should().OnlyContain(p => p.HasDefaultValue, "`type(text)` must keep working");
     }
@@ -263,5 +263,40 @@ public class InputToolsTypeTests
             .And.Contain("caret")
             .And.Contain("press_enter")
             .And.ContainEquivalentOf("paste", "the model should know long text goes via the clipboard");
+    }
+
+    // ---- P4 (WMCP-04): clipboardNote ----------------------------------------------------------
+
+    [Fact]
+    public async Task Type_reports_the_clipboard_note_the_service_gave()
+    {
+        var input = TypingInput(new TypeResult(300, "keys", null, "clipboard held non-text content; typed instead of pasting"));
+
+        var json = InputVerb.Json(await InputVerb.Tools(input).Type(new string('a', 300)));
+
+        InputVerb.Str(json, "clipboardNote").Should().Be("clipboard held non-text content; typed instead of pasting");
+        InputVerb.Absent(json, "clipboardRestored").Should().BeTrue("the clipboard was not borrowed, so there is nothing restored or not");
+        InputVerb.Str(json, "method").Should().Be("keys");
+    }
+
+    [Fact]
+    public async Task Type_reports_why_a_borrowed_clipboard_was_left_as_is()
+    {
+        var input = TypingInput(new TypeResult(300, "paste", false, "the clipboard changed during the paste; left as is"));
+
+        var json = InputVerb.Json(await InputVerb.Tools(input).Type(new string('a', 300)));
+
+        InputVerb.Flag(json, "clipboardRestored").Should().BeFalse();
+        InputVerb.Str(json, "clipboardNote").Should().Be("the clipboard changed during the paste; left as is");
+    }
+
+    [Fact]
+    public void Type_describes_the_clipboard_note_and_the_non_text_fallback()
+    {
+        var description = typeof(InputTools).GetMethod(nameof(InputTools.Type))!
+            .GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        description.Should().Contain("clipboardNote", "the return shape names every key it can carry");
+        description.Should().MatchRegex(@"(?i)(image|non-text|not text)", "a clipboard holding non-text content is typed key by key instead");
     }
 }

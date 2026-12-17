@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace WindowsMcp.Abstractions.Models;
 
 /// <summary>
@@ -16,7 +18,11 @@ public record JobInfo(
     long StdoutChars,
     long StderrChars,
     long StdoutTrimmedChars,
-    long StderrTrimmedChars);
+    long StderrTrimmedChars,
+    // P1: omitted from the JSON at their defaults (additive; see docs/plans/P1-process-lifecycle.md).
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutputIncomplete = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ChildrenLeftRunning = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ProcessOwnership = null);
 
 /// <summary>
 /// The buffered output of a background job. Stdout/Stderr are the retained tails of each stream
@@ -29,4 +35,8 @@ public record JobOutput(
     string Stderr,
     int? ExitCode,
     long StdoutTrimmedChars,
-    long StderrTrimmedChars);
+    long StderrTrimmedChars,
+    // P1: omitted from the JSON at their defaults (additive; see docs/plans/P1-process-lifecycle.md).
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutputIncomplete = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ChildrenLeftRunning = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ProcessOwnership = null);

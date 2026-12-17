@@ -22,8 +22,12 @@ dotnet publish src/WindowsMcp -c Release -o bundle -r win-x64 --self-contained `
     -p:PublishSingleFile=true `
     -p:EnableCompressionInSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=none
+    -p:DebugType=none `
+    -p:RestoreLockedMode=true
 ```
+
+`RestoreLockedMode` makes the publish fail rather than resolve a package version other than
+the one in the committed `packages.lock.json` (every package is pinned; WMCP-11).
 
 `IncludeNativeLibrariesForSelfExtract` is what makes it genuinely one file — without it
 `libSkiaSharp.dll` and `aspnetcorev2_inprocess.dll` are left loose next to the exe. One
@@ -66,6 +70,20 @@ The `.mcp.json` at the repo root is the **plugin** manifest: its
 as a Claude Code plugin **and** a locally built `bundle/WindowsMcp.exe` is present (`bundle/`
 is gitignored, so a fresh clone has none). Opening this repo as a plain project shows that
 server as disconnected. Register the exe explicitly as above instead.
+
+### From a clone
+
+No binaries are published, so a clone has to build the exe before the plugin or a registration can
+start it:
+
+1. Install the .NET 10 SDK.
+2. From the repo root, run `.\scripts\build-release.ps1` (or `.\build.ps1`). It creates
+   `bundle/WindowsMcp.exe`, which takes about 3 minutes on a cold machine.
+3. Then install the repo as a Claude Code plugin, or register `bundle\WindowsMcp.exe` directly as
+   above.
+
+Until step 2 has run, the plugin's `Windows-mcp` entry shows as disconnected. That is expected, not
+a fault.
 
 ## Run over HTTP/HTTPS (remote)
 
@@ -296,11 +314,46 @@ presses, nudges past the system drag threshold, moves through interpolated point
 which is what file managers, canvases and browser drag-and-drop need to see.
 `type(text, element_id?, clear?, caret?, press_enter?)` does the whole field edit in one call:
 click the target, `clear` (Ctrl+A, Backspace), place the caret (`start`/`end`), type, press
-Enter. Newlines are typed as Enter and tabs as Tab; text of 200+ characters with no other control
-characters goes through the clipboard as one paste and the previous clipboard text is put back
-(the result's `method` says `keys` or `paste`). `key(key, repeat: 10)` presses a key up to 100
-times in one call (ten Down arrows), and `key(key, hold_ms: 2000)` holds a non-modifier key down
-for up to 10 s and then releases it; the two cannot be combined.
+Enter. Newlines are typed as Enter and tabs as Tab, `pace_ms` (0–1000, default 5) apart; text of
+200+ characters with no other control characters goes through the clipboard as one paste and the
+previous clipboard text is put back (the result's `method` says `keys` or `paste`). The paste
+borrows the clipboard only when it holds text or nothing: an image, a file list, rich text, text
+another application marked as protected (a password manager's) or text that cannot be read is
+left alone and the text is typed key by key instead, which is slower for long text. If anyone
+copies something while the paste is in flight, that newer value is kept and not overwritten.
+`clipboardRestored` is `true` or `false` after a paste and `null` when the clipboard was not
+borrowed, and `clipboardNote` says why it was not borrowed or not put back. `key(key, repeat: 10)`
+presses a key up to 100 times in one call (ten Down arrows), and `key(key, hold_ms: 2000)` holds a
+non-modifier key down for up to 10 s and then releases it; the two cannot be combined. `hover`
+dwells for at most 10 s (`duration_ms` 0–10000) and `scroll`'s `amount` is -100 to 100 notches.
+
+**Clipboard privacy.** The text a long `type` puts on the clipboard for its paste, and the
+previous text it puts back, carry the three Windows clipboard-history exclusion formats
+(`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0,
+`CanUploadToCloudClipboard` = 0), so neither is added to clipboard history (Win+V), synced to the
+cloud clipboard, or passed to clipboard monitors that honour the formats. Restoring your text this
+way also means a restore does not add it to history a second time. The `clipboard` tool's `set`
+does not add the markers.
+
+**Cancellation.** Cancelling an input call stops it at the next keystroke, notch or pointer move,
+and every key and mouse button it pressed is released. A drag that is cancelled before it reaches
+its destination goes back to its origin and lets go there, so nothing is dropped on the way —
+provided the window under the origin is still the one it started on. If another window is there
+now (or that cannot be checked), the drag does not go back: it sends `esc`, which ends a
+drag-and-drop whatever has the focus, and lets go where the pointer is; `esc` is also sent if the
+move back fails. A drag cancelled before its first move is a click at the origin. A long `type` cancelled before its Ctrl+V sends no
+paste; once Ctrl+V is out, the short settle and the clipboard's return always run.
+
+**One actor at a time.** Every call that changes focus or the foreground or sends input (`click`,
+`drag`, `hover`, `type`, `key`, `shortcut`, `scroll`, `multi_select`, `multi_edit`,
+`interact_element`, `file_dialog`, `focus`, `switch_to_window`, `launch`, `start_process`,
+`power_action`, the `window` actions that change a window, `clipboard` `set` and a whole
+`sequence`) holds the desktop for its whole run, so another client's input or focus change waits
+for it, in arrival order, on both transports. A call that waits more than 30 s fails with "the
+desktop is busy with another call (…); nothing was performed". Argument errors come back at once,
+without waiting. Read-only calls (`snapshot`, `screenshot`, `find_element`, `wait_for`, …) never
+wait. Nothing holds the desktop *between* calls: a `focus` in one call does not protect a `type`
+in the next, so put dependent steps in one `sequence`.
 
 `click`, `type`, `key`, `shortcut`, `scroll`, `drag` and `interact_element` take
 `observe: "none" | "foreground" | "window"` and `settle_ms` (0–5000, default 250). With
@@ -346,15 +399,19 @@ last and always releases it. Neither is atomic: they stop at the first failure a
 `sequence(steps_json, observe?, settle_ms?)` runs up to 20 UI steps in order in one call — a menu
 path, a wizard page, File → Save As → a name → Enter. `steps_json` is a JSON array (or a JSON
 string holding one) of `{"tool": name, "args": {...}}` steps; `tool` is one of `click`, `type`,
-`key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element`
-(exact, lower-case; nothing else can run in a sequence), and `args` are that tool's own arguments
-under their own names, with its defaults. A step may not carry `observe` or `settle_ms`: they
-belong to `sequence`. The whole array is validated before the first step runs — an unknown tool
-or argument, a missing required argument or a wrong JSON type (no coercion: `"5"` is not `5`) is
-refused naming `steps_json[i]`, with nothing done. Steps then run through the standalone tools'
-own code and stop at the first that throws (`stoppedBy: "error"`), a `wait_for` that is not
-`Satisfied` (`"wait_for"`) or an `assert_element` that is not `PASS` (`"assert_element"`); the
-steps before it were performed, so the batch is not atomic. If the person at the machine presses
+`key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element`,
+`focus`, `switch_to_window` (exact, lower-case; nothing else can run in a sequence), and `args`
+are that tool's own arguments under their own names, with its defaults. A step may not carry
+`observe` or `settle_ms`: they belong to `sequence`. The whole array is validated before the first
+step runs — an unknown tool or argument, a missing required argument, a wrong JSON type (no
+coercion: `"5"` is not `5`) or a value the tool itself would refuse (`pace_ms: 5000`, an unknown
+`direction`) is refused naming `steps_json[i]`, with nothing done. Steps then run through the
+standalone tools' own code and stop at the first that throws (`stoppedBy: "error"`), a `wait_for`
+that is not `Satisfied` (`"wait_for"`), an `assert_element` that is not `PASS`
+(`"assert_element"`), or a `focus` / `switch_to_window` whose window did not become the
+foreground (`"focus"` / `"switch_to_window"`, "activation failed"), so no later input lands in
+the wrong window; the steps before it were performed, so the batch is not atomic. The batch holds
+the desktop for its whole run (see "One actor at a time" above). If the person at the machine presses
 the takeover hotkey, the remaining steps are not run (`stoppedBy: "takeover"`, `failedIndex:
 null`) — the step in progress finishes first. The result is `{count, completed, results:[{index,
 tool, ok, result | error}], failedIndex, error, stoppedBy}`. No snapshot is taken between steps,
@@ -499,13 +556,38 @@ NULs: pass `utf-16`). Refused with nothing written: a missing file (`file_write`
 directory, a symlink or junction, a file with more than one hard link, a read-only file, a file
 over 16 MiB or an edit that would make it larger than 16 MiB, bytes not valid in the encoding, a
 `new_string` the encoding cannot hold, and a file that changed while it was being edited
-(checked again after each retry of a sharing violation). The reply is `{path, replacements, firstLine,
-encoding, bom, lineEndings, bytesBefore, bytesAfter}`.
+(size, write time, file ID and SHA-256 of the content, checked again after each retry of a
+sharing violation; a program that holds the file exclusively for longer than the 50 ms + 100 ms
+retries gets "in use … nothing was written"). Edits of one file are serialized in the server
+(whatever the case, and whatever spelling of its folder), and an edit through another case of the name (`a.TXT` for `A.txt`)
+keeps the stored name. Another program's change is never overwritten: if one writes the file
+between the check and the swap, its content is put back, your edit is saved beside it as
+`~wmcp-<16 hex>.edit`, and the error names both (re-read and re-apply). A displaced original the
+server cannot read (held without read sharing, denied by its ACL, byte-range locked) is judged by
+its file ID (on NTFS and ReFS only), size and write time instead: unchanged, it is kept; changed,
+it is that conflict. One the server cannot even open is kept and named unless the open says it is
+gone or being deleted (an ACL denial, a dropped share or a device not ready keeps it). The
+reply is `{path, replacements, firstLine, encoding, bom, lineEndings, bytesBefore, bytesAfter}`,
+plus `retainedBackup` and `note` when another program still had the previous version open: that
+backup is kept, because anything the program writes to it now goes there.
 
 `file_search(root, pattern?, min_size?, modified_since?, find_duplicates?, content?,
-max_matches?, context_lines?)` searches by name, size and date, or — with `content`, a .NET
+max_matches?, context_lines?, max_results?)` searches by name, size and date, or — with `content`, a .NET
 regex matched per line (`(?i)` for case-insensitive) — inside the files those filters choose,
-instead of `powershell`'s `Select-String`. The content reply is `{matches:[{path, line, text,
+instead of `powershell`'s `Select-String`. `modified_since` is ISO 8601 / RFC 3339 only
+(`yyyy-MM-dd[(T|t| )HH:mm[:ss[(.|,)f]]][Z|z|±HH[[:]mm]]`; `T24:00` is 00:00 the next day, a date
+with an offset is midnight at that offset, and US-style forms such as `12/01/2026` are refused) and
+inclusive; without an offset it is this host's local time: a date alone (or `T24:00`) is the start
+of that day, which where midnight is skipped at the spring-forward change (Chile, Cuba) is the end
+of the gap; an explicit local time in the gap is refused, and one in the fall-back hour means the
+earlier instant. Without `content` the reply (0.8.0; it was a bare
+array) is `{hits:[{Path, Size, Modified}], truncated, maxResults, skipped:{inaccessible, links,
+cloudOnly}, incomplete?}`: `max_results` (1–10,000, default 1,000) caps the hits. A folder that
+cannot be listed is skipped and counted, junctions, directory symlinks and file symlinks are not
+followed (`links`), and cloud-only files are counted, never downloaded; a root, or a folder named
+in the pattern (`sub\*.txt`), that cannot be opened is refused, as is a rooted pattern or one with
+a `:`. `find_duplicates` hashes with SHA-256 and returns whole groups; `incomplete` says which
+bound stopped it — `maxResults`, `candidateBudget` (250,000 files) or `hashBudget` (4 GiB). The content reply is `{matches:[{path, line, text,
 before?, after?}], filesSearched, filesSkipped, truncated, maxMatches}`: `max_matches` (1–1000,
 default 100) stops the search with `truncated: true`, `context_lines` (0–5) adds the lines
 around each match, lines are clipped at 400 characters, and the search also stops with
@@ -515,6 +597,11 @@ files (never downloaded) are skipped and counted; unreadable folders are passed 
 junctions are not entered (other folders, OneDrive's included, are); with `content`, `pattern`
 is a file-name glob and a folder in it is refused. A pattern that takes over 2 s on one line stops the search with an
 error. `content` cannot be combined with `find_duplicates`.
+
+`disk_inspect`'s `usage`, `file_types` and `stale` modes stream the same walk with no search cap:
+cloud-only files, links (junctions, directory and file symlinks) and folders that cannot be listed
+are left out of the totals, and a root that cannot be opened is refused. `stale` returns the 1,000
+oldest files, oldest first, files with the same write time ordered by path (repeatable).
 
 `registry_get(hive, path)` without `value_name` returns the whole key —
 `{Path, Values: [{Path, Name, Data, Kind}], SubKeys: [...]}`, an empty path listing the hive
@@ -542,10 +629,25 @@ parameter cannot be combined with `background: true` — a job runs until it fin
 recent tail kept, as a job's output already was; `StdoutTrimmedChars`/`StderrTrimmedChars` say how
 much was dropped.
 
+Every `powershell` call and background job runs in its own Win32 job object, so a timeout,
+`job(cancel)`, server shutdown or the server's own death — even a hard kill — ends every process
+the script started that is still attached, including one whose parent has already exited. A
+script's explicit `CREATE_BREAKAWAY_FROM_JOB` still leaves the job. A normal exit never kills
+anything: processes the script left running (an MSBuild node, a dev server) are detached and
+counted in `ChildrenLeftRunning`, and output waits at most 2 s after the script exits —
+`OutputIncomplete: true` means one of them still held stdout or stderr open. When the job object
+is unavailable the call falls back to the old tree kill and says `ProcessOwnership: "treeKill"`
+(the count is then not taken). Each result carries a `CallId` (`ps-<n>`) that matches one
+`WindowsMcp.Timing` record on stderr (`queueMs`, `execMs`, `drainMs`, `cleanupMs`, `outcome`;
+never the command). At most 8 jobs run at once, counting jobs still starting; a call or job start
+during shutdown is refused with `The server is shutting down; …`.
+
 `scrape(url?, query?, source?, summarize?, max_chars?, window?)` returns
-`{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source: "http"`
-(the default) fetches `url` and converts the HTML to markdown, reporting the URL it ended up at
-after any redirect; `source: "dom"` reads the page already open in a Chromium browser (Edge,
+`{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note, DownloadTruncated,
+BytesRead}`. `source: "http"` (the default) fetches `url` and converts the HTML to markdown,
+reporting the URL it ended up at after any redirect; it reads at most 8 MiB of HTML, and
+`DownloadTruncated` says a larger page was cut there (`BytesRead` is how much was read);
+`source: "dom"` reads the page already open in a Chromium browser (Edge,
 Chrome, Brave, Opera, Vivaldi — not Firefox, which exposes no page to UI Automation): the window
 named by `window`, else the frontmost one, ending with a scroll hint saying whether there is more
 of the page above or below. `Chars` is the size before `max_chars` (default 100 000, max
@@ -553,6 +655,22 @@ of the page above or below. `Chars` is the size before `max_chars` (default 100 
 stopped early — `Note` then names `--max-tree-elements`. `summarize: true` hands the text to
 *your* client's model through MCP sampling, with `query` as the question to answer from it, and
 falls back to the plain text with a `Note` whenever the client cannot or will not answer.
+
+`http_request(url, method?, headers_json?, body?, max_bytes?)` reads the response body up to
+`max_bytes` (default 4 MiB, 1 KiB–64 MiB) and returns `{Status, Headers, Body, BodyTruncated,
+BytesRead}`; `BodyTruncated` says the body was longer and was cut there. Both web tools decode the
+body by its `charset`, then a byte-order mark, then UTF-8, and a body that ends before its
+`Content-Length` is an error, not a short answer.
+
+`watch(mode, path?, filter?, subdirs?, id?, max?)` buffers a directory's events between `poll`s.
+At most 32 sessions are open at once (a failed one counts until it is stopped), and `poll` of an
+unknown or stopped id is an error listing the open ids. Besides `created`/`changed`/`deleted`/
+`renamed` (with `OldPath`), `poll` can return `overflow` (the watcher missed events; it keeps
+running), one leading `dropped` with a `Count` (the ring dropped events since the last poll) and
+`error` (the watcher failed, for example because the directory was deleted, renamed or moved;
+every later poll repeats it). After `overflow` or `dropped`, rescan the directory; after `error`,
+stop the session. `list` shows each session's `Status` (`ok`, `degraded`, `failed`), `Buffered`,
+`Dropped`, `Overflows` and `LastError`.
 
 Every tool also carries MCP annotations — a title plus `readOnlyHint`, `destructiveHint`,
 `idempotentHint` and `openWorldHint` — so a client can auto-approve reads and confirm the
@@ -607,7 +725,8 @@ is requested, so a public page cannot redirect the fetch onto a private address;
 redirects are followed. A redirect from https down to http, or to another scheme, is refused by
 `scrape` and returned unfollowed (the 3xx and its `Location`) by `http_request`, which also never
 re-sends `Authorization`/`Proxy-Authorization` on a redirect or a `Cookie` to another origin.
-One 100 s budget covers a whole fetch, every hop and the body included.
+One 100 s budget covers a whole fetch, every hop and the body included, and the body itself is
+read to a byte budget (8 MiB for `scrape`, `max_bytes` for `http_request`), never held whole.
 
 ## Performance notes
 

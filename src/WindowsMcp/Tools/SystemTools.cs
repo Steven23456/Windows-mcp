@@ -18,6 +18,9 @@ public sealed class SystemTools
     private readonly IDriverService _drivers;
     private readonly ISessionService _session;
 
+    /// <summary>P4-A: power_action holds a lease from this (lock and logoff end the session's desktop); the private one when constructed directly.</summary>
+    private readonly IDesktopCoordinator _desk;
+
     public SystemTools(
         IWmiService wmi,
         IEnvService env,
@@ -27,8 +30,10 @@ public sealed class SystemTools
         ISecurityService security,
         IReliabilityService reliability,
         IDriverService drivers,
-        ISessionService session)
+        ISessionService session,
+        IDesktopCoordinator? coordinator = null)
     {
+        _desk = coordinator ?? new Services.DesktopCoordinator();
         _session = session;
         _wmi = wmi;
         _env = env;
@@ -232,6 +237,7 @@ public sealed class SystemTools
     }
 
     [McpServerTool(Title = "Power action", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Execute a system power action. action: shutdown|reboot|logoff|lock|sleep|hibernate. Requires confirm:true.")]
+    [DesktopAction]
     public async Task<string> PowerAction(
         [Description("Power action: shutdown, reboot, logoff, lock, sleep, hibernate")] string action,
         [Description("Must be true to confirm the power action")] bool confirm = false,
@@ -239,7 +245,10 @@ public sealed class SystemTools
     {
         if (!confirm)
             throw new ArgumentException("'confirm: true' is required for power actions");
+        Services.PowerService.CheckAction(action);
 
+        // After the refusals: an unconfirmed or unknown call is refused at once, not after waiting for the desktop.
+        using var lease = await _desk.AcquireAsync("power_action", ct);
         await _power.ExecuteAsync(action, ct);
         return $"power action '{action}' executed";
     }

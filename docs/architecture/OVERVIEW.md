@@ -20,7 +20,7 @@ The primary goal of Windows-MCP is to provide AI agents with the ability to:
 | Feature | Description |
 |---------|-------------|
 | **Native Windows Integration** | Direct access to Windows UI Automation API via `FlaUI.UIA3` |
-| **Dependency Injection** | All 41 services are singleton-scoped, registered in `Hosting/WindowsMcpHost.AddWindowsMcp` via `Microsoft.Extensions.Hosting` |
+| **Dependency Injection** | All 42 services are singleton-scoped, registered in `Hosting/WindowsMcpHost.AddWindowsMcp` via `Microsoft.Extensions.Hosting` |
 | **Source-Generated Tool Discovery** | `[McpServerTool]` attributes are discovered at compile time by the MCP SDK source generator |
 | **Annotated Tools** | Every tool declares a title and all four MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so clients can auto-approve reads and confirm destructive calls |
 | **Interface-Driven Architecture** | Every service backed by an `IXxxService` interface in a separate Abstractions assembly |
@@ -29,7 +29,8 @@ The primary goal of Windows-MCP is to provide AI agents with the ability to:
 | **Dual Transport** | stdio (default) or Streamable HTTP/HTTPS on a TCP port, gated by a bearer API key — opt-in via `--transport http` |
 | **Tool Filter** | `--tools`, `--exclude-tools` and named `--toolset`s (`ui`, `files`, `admin`, `forensics`; env `WINDOWSMCP_TOOLS` / `_EXCLUDE_TOOLS` / `_TOOLSET`) serve a subset of the 71 tools on either transport (S-1 / E-10, `Hosting/Toolsets.cs`); a filtered tool is absent from the tool list and from `sequence`. By name, not capability: excluding `powershell` leaves `start_process`, `launch`, `scheduled_task` and `service` |
 | **Act and Observe** | `click`, `type`, `key`, `shortcut`, `scroll`, `drag` and `interact_element` take `observe` (`none` default \| `foreground` \| `window`) and `settle_ms`: after the action the tool waits, takes a snapshot — including the observed process's open menus, dropdowns and tooltips — and appends it to the same result, so one UI step is one call (E-5, `Tools/Observation.cs`) |
-| **Batched UI Steps** | `sequence` runs up to 20 allowlisted input, UI Automation and wait steps in one call, validated whole before the first runs and stopping at the first failure, unsatisfied `wait_for`, failed `assert_element` or takeover (E-6, `Tools/SequenceTools.cs`) |
+| **Batched UI Steps** | `sequence` runs up to 20 allowlisted input, UI Automation, wait and (P4) `focus` / `switch_to_window` steps in one call, validated whole before the first runs and stopping at the first failure, unsatisfied `wait_for`, failed `assert_element`, failed activation or takeover (E-6, `Tools/SequenceTools.cs`) |
+| **One Actor at a Time** | Every tool call that changes focus or the foreground, or injects input, holds the `IDesktopCoordinator` lease for its whole call (P4-A, strict FIFO across callers on both transports, re-entrant inside a `sequence`); a queued call waits up to 30 s and then gets a "desktop is busy" error with nothing performed. Observations never wait for it |
 | **Server Instructions** | The `initialize` result carries a sub-2 000-character playbook (`Hosting/ServerInstructions.cs`) on both transports — the snapshot → act → confirm loop and the safety rails — so a client without the plugin skill still gets them |
 | **Visible Control** | While a tool drives the mouse or keyboard, a person at the machine sees a ring around the pointer and a banner naming the takeover hotkey (default Ctrl+Alt+Shift+Backspace); pressing it hides them and the agent's next result says so. Never in a capture, never refuses or blocks anything — only a `sequence` batch stops before its next step; `--control-indicator off` turns it off |
 
@@ -91,11 +92,11 @@ Windows-MCP exposes **71 MCP tools** across 20 tool classes:
 |------|---------|
 | `Click` | Click at coordinates *or* on a snapshot element (`element_id` → its centre): left/right/middle, single/double/triple, `clicks:0` = hover only; `modifiers` (`ctrl`/`shift`/`alt`, e.g. `shift` for a range select, `ctrl` to add to a selection) are held around the click and always released |
 | `Drag` | Drag from a point, an element, or the current cursor to a point or an element — a nudge past the drag threshold then `steps` interpolated moves over `duration_ms` |
-| `Hover` | Hover cursor at coordinates with optional duration |
-| `Type` | Type into a target (`x`/`y`, `element_id`) or the focused input: optional `clear`, `caret` (start/end), `press_enter`; keys or a clipboard paste for long text |
+| `Hover` | Hover cursor at coordinates with an optional dwell (`duration_ms` 0-10000) |
+| `Type` | Type into a target (`x`/`y`, `element_id`) or the focused input: optional `clear`, `caret` (start/end), `press_enter`, `pace_ms` (0-1000); keys or a clipboard paste for long text. The paste borrows the clipboard only when it holds text or nothing (P4): a newer value copied during the paste is kept, and `clipboardRestored` / `clipboardNote` say what happened |
 | `Key` | Press one key: a character (`a`, `7`, `/`), `f1`-`f24`, or a name (enter, tab, esc, arrows, win, printscreen, …); `repeat` (1-100) presses it N times in one call, or `hold_ms` (0-10000) holds a non-modifier key down and releases it |
 | `Shortcut` | Press a chord (`ctrl+c`, `ctrl+shift+s`, `win+r`); a single key such as `win` also works |
-| `Scroll` | Scroll the mouse wheel (up/down/left/right) at a point, an element's centre, or wherever the cursor is; `shift_wheel` for sideways scrolling with the vertical wheel |
+| `Scroll` | Scroll the mouse wheel (up/down/left/right, `amount` -100 to 100 notches) at a point, an element's centre, or wherever the cursor is; `shift_wheel` for sideways scrolling with the vertical wheel |
 | `Wait` | Pause for `seconds` (more than 0, at most 60) in-process, instead of a PowerShell sleep; returns `{"waited": seconds}` |
 | `MultiSelect` | Click a JSON array of `{x,y}` / `{element_id}` targets in one call with Ctrl held for the whole batch (`ctrl:false` to click without it); every target is resolved before the first click, and the batch stops at the first failure reporting `failedIndex`/`error` with the results so far |
 | `MultiEdit` | Click and type a JSON array of entries — a target plus `text` and the optional `clear`/`press_enter` — through the same path as `type`; same resolve-first and stop-at-first-failure rules, `method` per entry |
@@ -138,8 +139,8 @@ the result, never an error.
 | `FileWrite` | Write text to a file (`confirm:true`), `append` to it, and create the parent directory unless `create_parents:false` |
 | `FileManage` | Copy, move (`overwrite:true` replaces an existing destination — set aside first, removed only once the copy or move has landed, put back on any failure or cancel), delete (`confirm:true`, plus `recursive:true` for a non-empty directory; a junction is unlinked, a missing path says so), or list `{Entries:[{Path, Name, IsDirectory, Size, Modified, Hidden, IsLink}], Truncated, MaxEntries}` (`pattern`, `recursive`, `include_hidden`, `max_entries`). Volume roots, device paths and a destination inside its own source are refused before anything is touched |
 | `FileInfo` | Get file/directory metadata |
-| `FileSearch` | Search for files by pattern, size and date; with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
-| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9) |
+| `FileSearch` | Search for files by pattern, size and date — `{hits, truncated, maxResults, skipped, incomplete?}`, capped by `max_results`, unreadable folders, links and cloud-only files skipped and counted, duplicates by SHA-256 within a candidate and a hash budget (P2); with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
+| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9). Edits of one file are serialized, and a change another program makes during the edit is kept, never overwritten (P2) |
 | `FileHash` | Compute SHA256/SHA1/MD5 hex digest |
 | `FileStreams` | NTFS alternate data streams + reparse target |
 | `FileDialog` | Interact with open/save dialogs |
@@ -177,19 +178,19 @@ the result, never an error.
 | `Process` | List/inspect/kill processes: plain list with a `CpuPercent` column, `sort_by` and `limit` (C-3), recycle-aware lineage + orphan detection (`orphans`), root-grouping, name/cmdline filtering, and recycle-safe kill by PID/name or whole tree — `graceful:true` asks the pid's windows to close and waits `grace_ms` before forcing |
 | `ProcessInspect` | Deep per-process detail: parent PID, command line, start time, loaded modules |
 | `StartProcess` | Start a detached process from a command line, or an executable plus an `args_json` array passed verbatim, with an optional `cwd` and `use_shell_execute`; returns `{pid, executable, args, cwd}` |
-| `Service` | List/status/start/stop/restart Windows services |
+| `Service` | List/status/start/stop/restart Windows services. Start/stop wait up to 15 s for the request and 15 s for the state; a timeout or refusal names the Windows reason and the state the service is in now; `stop` never stops dependants and `restart` refuses a Disabled service (P5) |
 | `ScheduledTask` | List/get/run/create/delete scheduled tasks |
 | `EventLog` | Query the Windows Event Log |
 
 ### Shell Tool (`ShellTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the child tree and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting |
+| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the call's processes and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting. Each call runs in its own Win32 job object (killed with the server); output waits at most 2 s after the script exits (`OutputIncomplete`), and processes the script left running are reported (`ChildrenLeftRunning`), not killed |
 
 ### Job Tool (`JobTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate, with bounded output capture and a per-job backstop |
+| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate (at most 8 running or starting), each in its own job object, with bounded output capture, a 2 s output drain after the exit and a per-job backstop |
 
 ### Registry Tools (`RegistryTools` — 3 tools)
 | Tool | Purpose |
@@ -207,13 +208,13 @@ the result, never an error.
 ### Web Tools (`WebTools` — 2 tools)
 | Tool | Purpose |
 |------|---------|
-| `Scrape` | Read a page as text → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`: `source:"http"` fetches the URL and converts the HTML to Markdown, `source:"dom"` reads the page already open in a Chromium browser with a scroll hint, `max_chars` caps the text, and `summarize:true` asks the client's own model through MCP sampling (http/https only, private address ranges rejected on the URL and every redirect hop) |
-| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional headers and body (http/https only, private address ranges rejected on the URL and every redirect hop; at most 10 redirects, an https→http or other-scheme redirect returned unfollowed) |
+| `Scrape` | Read a page as text → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note, DownloadTruncated, BytesRead}`: `source:"http"` fetches the URL (at most 8 MiB of HTML; `DownloadTruncated` says it was cut there) and converts the HTML to Markdown, `source:"dom"` reads the page already open in a Chromium browser with a scroll hint, `max_chars` caps the text, and `summarize:true` asks the client's own model through MCP sampling (http/https only, private address ranges rejected on the URL and every redirect hop) |
+| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional headers and body (http/https only, private address ranges rejected on the URL and every redirect hop; at most 10 redirects, an https→http or other-scheme redirect returned unfollowed); the body is read up to `max_bytes` (default 4 MiB, 1 KiB–64 MiB), with `BodyTruncated` and `BytesRead` in the reply |
 
 ### Disk Tool (`DiskTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `DiskInspect` | List drives with capacity, free space, file system |
+| `DiskInspect` | Disk usage analysis: `usage` (top folders by size), `reclaimable` (temp/cache/recycle bin), `file_types` (by extension), `stale` (the 1,000 oldest files older than 365 days); the walking modes stream every file, with no search cap |
 
 ### Storage Tool (`StorageTools` — 1 tool)
 | Tool | Purpose |
@@ -223,7 +224,7 @@ the result, never an error.
 ### Startup Tools (`StartupTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives incl. per-user SIDs, with enabled state), Startup folders, scheduled tasks, auto-start services (plus any whose start type is unreadable), hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone sites. Every file-backed entry has a catalog-aware code-signing trust flag. `format=summary` (default — counts + only flagged entries, inline) \| `json` \| `text` \| `both`; `includeProcesses` opt-in |
+| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives incl. per-user SIDs, with enabled state), Startup folders, scheduled tasks, auto-start services (plus any whose start type is unreadable), kernel and file-system drivers that load at boot, system start or automatically (P5 `Drivers`, chosen by the registry `Start` value, registry-only ones included), hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone sites. Every file-backed entry has a catalog-aware code-signing trust flag; COM-handler scheduled tasks are resolved in the task principal's own registry context, with no trust verdict (`Trusted:null`, `[UNVERIFIED: reason]`) when the effective handler cannot be established (P7). `format=summary` (default — counts + only flagged entries, grouped High / Medium / Low, inline) \| `json` \| `text` \| `both`; `includeProcesses` opt-in |
 
 ### Integrity Tool (`IntegrityTools` — 1 tool)
 | Tool | Purpose |
@@ -238,12 +239,12 @@ the result, never an error.
 ### Watch Tool (`WatchTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Watch` | Live directory watching via `FileSystemWatcher`: `start` (returns a session id), `poll` (drain buffered events), `stop`, `list`; events buffer in a bounded ring between polls |
+| `Watch` | Live directory watching via `FileSystemWatcher`: `start` (returns a session id; at most 32 open sessions), `poll` (drain buffered events, plus `overflow`, `dropped` and `error` entries when events were missed or the watcher failed; an unknown id is an error), `stop`, `list` (each session's `Status`, `Overflows`, `LastError`); events buffer in a bounded ring between polls |
 
 ### Sequence Tool (`SequenceTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Sequence` | Run up to 20 UI steps in order in one call (E-6): `steps_json` is a JSON array of `{"tool", "args"}` steps drawn from `click`, `type`, `key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element` only, each run through that tool's own method. The whole array is validated before step 0; the batch stops at the first step that throws, a `wait_for` not satisfied, an `assert_element` not `PASS`, or a takeover between steps, returning `{count, completed, results, failedIndex, error, stoppedBy}`. `observe:foreground` appends one snapshot after the batch; `observe:window` is refused |
+| `Sequence` | Run up to 20 UI steps in order in one call (E-6): `steps_json` is a JSON array of `{"tool", "args"}` steps drawn from `click`, `type`, `key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element`, `focus`, `switch_to_window` only, each run through that tool's own method. The whole array, each step's argument values included, is validated before step 0; the batch holds the desktop lease for its whole run and stops at the first step that throws, a `wait_for` not satisfied, an `assert_element` not `PASS`, a `focus` / `switch_to_window` whose window did not become the foreground, or a takeover between steps, returning `{count, completed, results, failedIndex, error, stoppedBy}`. `observe:foreground` appends one snapshot after the batch; `observe:window` is refused |
 
 ## Core NuGet Dependencies
 

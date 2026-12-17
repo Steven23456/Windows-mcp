@@ -31,11 +31,15 @@ public static class StartupReportRenderer
 
         Section(sb, "Scheduled tasks", r.ScheduledTasks.Length);
         foreach (var t in r.ScheduledTasks)
-            sb.AppendLine($"  {t.Path} [{t.State}] -> {t.ActionPath ?? "(no exec action)"}  triggers=[{string.Join(",", t.Triggers)}]  {Flag("target", t.TargetExists)} {Sig(t.Trusted, t.Signer)}");
+            sb.AppendLine(StartupFlags.OneLine($"  {t.Path} [{t.State}] -> {t.ActionPath ?? "(no exec action)"}  triggers=[{string.Join(",", t.Triggers)}]  {(t.Trusted is null ? $"[unverified: {t.ComResolution?.Reason ?? "no trust verdict"}]" : $"{Flag("target", t.TargetExists)} {Sig(t.Trusted.Value, t.Signer)}")}"));
 
         Section(sb, "Auto-start services", r.Services.Length);
         foreach (var s in r.Services)
             sb.AppendLine($"  {s.Name} ({s.DisplayName}) [{s.Status}/{s.StartType}] -> {s.BinaryPath ?? "(path n/a)"}  {Sig(s.Trusted, s.Signer)}");
+
+        Section(sb, "Drivers", r.Drivers.Length);
+        foreach (var d in r.Drivers)
+            sb.AppendLine($"  {OneLine(d.Name)} ({OneLine(d.DisplayName)}) [{d.Status}/{d.StartType}] -> {OneLine(d.ImagePath) ?? "(path n/a)"}  {(d.ImageUnreadable ? "[image unreadable]" : $"{Flag("target", d.TargetExists)} {Sig(d.Trusted, d.Signer)}")}");
 
         Section(sb, "Hosts file", r.Hosts.Length);
         foreach (var e in r.Hosts) sb.AppendLine($"  {e.Ip}  {e.Host}");
@@ -108,48 +112,23 @@ public static class StartupReportRenderer
         sb.AppendLine();
         sb.AppendLine("== Section counts ==");
         sb.AppendLine($"  processes={r.Processes.Length} run={r.RunEntries.Length} startupFolders={r.StartupFolders.Length} " +
-                      $"tasks={r.ScheduledTasks.Length} services={r.Services.Length} hosts={r.Hosts.Length} dns={r.Dns.Length}");
+                      $"tasks={r.ScheduledTasks.Length} services={r.Services.Length} drivers={r.Drivers.Length} hosts={r.Hosts.Length} dns={r.Dns.Length}");
         sb.AppendLine($"  lsp={r.Lsp.Length} shellExt={r.ShellExtensions.Length} controlPanel={r.ControlPanelApplets.Length} " +
                       $"accessibility={r.AccessibilityTools.Length} ifeo={r.ImageFileExecutionOptions.Length} winlogon={r.WinlogonHooks.Length}");
         sb.AppendLine($"  appInitDlls={r.AppInitDlls.Length} activeSetup={r.ActiveSetup.Length} proxy={r.BrowserProxy.Length} " +
                       $"trustedZone={r.TrustedZone.Length} errors={r.Errors.Length}");
 
-        var flagged = new List<string>();
-        void Consider(bool trusted, bool targetExists, string line)
-        {
-            if (trusted && targetExists) return;
-            string note = (targetExists ? "" : "MISSING ") + (trusted ? "" : "UNTRUSTED");
-            flagged.Add($"{line}  [{note.Trim()}]");
-        }
-        foreach (var e in r.Processes) Consider(e.Trusted, true, $"[process] {e.Name} {e.Path}");
-        foreach (var e in r.RunEntries) Consider(e.Trusted, e.TargetExists, $"[run] {e.Hive} {e.Name} = {e.Command}");
-        foreach (var e in r.StartupFolders) Consider(e.Trusted, e.TargetExists, $"[startupFolder] {e.Scope} {e.FileName} -> {e.Target}");
-        // Tasks with no exec action (COM-handler tasks) have no executable to verify — skip them
-        // rather than flagging benign Microsoft handler tasks as missing/untrusted.
-        foreach (var e in r.ScheduledTasks)
-            if (!string.IsNullOrEmpty(e.ActionPath)) Consider(e.Trusted, e.TargetExists, $"[task] {e.Path} -> {e.ActionPath}");
-        // A service whose ImagePath could not be read (or has none) had no binary to check: say
-        // so, rather than reporting a failed signature check as UNTRUSTED.
-        foreach (var e in r.Services)
-        {
-            if (string.IsNullOrWhiteSpace(e.BinaryPath))
-                flagged.Add($"[service] {e.Name} -> (ImagePath unreadable)  [UNREADABLE]");
-            else
-                Consider(e.Trusted, true, $"[service] {e.Name} -> {e.BinaryPath}");
-        }
-        foreach (var e in r.Lsp) Consider(e.Trusted, true, $"[lsp] #{e.CatalogEntryId} {e.ProtocolName} -> {e.ProviderPath}");
-        foreach (var e in r.ShellExtensions) Consider(e.Trusted, true, $"[shellExt] {e.Category} {e.Clsid} -> {e.Dll}");
-        foreach (var e in r.ControlPanelApplets) Consider(e.Trusted, e.TargetExists, $"[cpl] {e.Source} {e.Name} -> {e.Path}");
-        foreach (var e in r.AccessibilityTools) Consider(e.Trusted, e.TargetExists, $"[at] {e.Name} -> {e.StartExe}");
-        foreach (var e in r.ImageFileExecutionOptions) Consider(e.Trusted, e.TargetExists, $"[ifeo] {e.Image} [{e.Kind}] = {e.Value}");
-        foreach (var e in r.WinlogonHooks) Consider(e.Trusted, e.TargetExists, $"[winlogon] {e.Name} = {e.Value}");
-        foreach (var e in r.AppInitDlls) Consider(e.Trusted, e.TargetExists, $"[appinit] {e.Scope} {e.Dll}");
-        foreach (var e in r.ActiveSetup) Consider(e.Trusted, e.TargetExists, $"[activeSetup] {e.Hive} {e.Component} -> {e.StubPath}");
-
+        // P7 SR-2: ranked from the entries themselves (a caller's DTO need not carry Flagged), High,
+        // then Medium, then Low; every tier heading appears, and lines keep their order within a tier.
+        var flagged = StartupFlags.Collect(r, KnownFolders.Current);
+        int Count(Severity s) => flagged.Count(e => e.Severity == s.ToString());
         sb.AppendLine();
-        sb.AppendLine($"== Flagged: untrusted or missing target ({flagged.Count}) ==");
-        foreach (var f in flagged) sb.AppendLine($"  {f}");
-
+        sb.AppendLine($"== Flagged ({Count(Severity.High)} high, {Count(Severity.Medium)} medium, {Count(Severity.Low)} low) ==");
+        foreach (var tier in new[] { Severity.High, Severity.Medium, Severity.Low })
+        {
+            sb.AppendLine($"-- {tier} ({Count(tier)}) --");
+            foreach (var f in flagged.Where(e => e.Severity == tier.ToString())) sb.AppendLine($"  {f.Line}");
+        }
         if (r.BrowserProxy.Length > 0 || r.TrustedZone.Length > 0)
         {
             sb.AppendLine();
@@ -180,4 +159,7 @@ public static class StartupReportRenderer
 
     private static string Sig(bool trusted, string? signer) =>
         trusted ? $"trusted={(signer is null ? "Y" : signer)}" : "trusted=N";
+
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(s))]
+    private static string? OneLine(string? s) => s?.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
 }

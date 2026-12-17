@@ -28,8 +28,9 @@ internal static class SequenceSteps
 
     /// <summary>
     /// The allowlist, in the order the refusal lists it: wire name → the standalone tool's own
-    /// method. Input, UI Automation and wait tools only; never a shell, file, registry, process or
-    /// window tool, and not <c>sequence</c> itself.
+    /// method. Input, UI Automation and wait tools, plus (P4-A) the two foreground changes the input
+    /// steps depend on, <c>focus</c> and <c>switch_to_window</c>; never a shell, file, registry,
+    /// process or other window tool, and not <c>sequence</c> itself.
     /// </summary>
     private static readonly (string Name, MethodInfo Method)[] Allowed =
     [
@@ -43,6 +44,8 @@ internal static class SequenceSteps
         ("wait", Tool<InputTools>(nameof(InputTools.Wait))),
         ("wait_for", Tool<UIAutomationTools>(nameof(UIAutomationTools.WaitFor))),
         ("assert_element", Tool<UIAutomationTools>(nameof(UIAutomationTools.AssertElement))),
+        ("focus", Tool<WindowTools>(nameof(WindowTools.Focus))),
+        ("switch_to_window", Tool<WindowTools>(nameof(WindowTools.SwitchToWindow))),
     ];
 
     /// <summary>The allowlisted wire names, comma-separated, for refusals and the tool description.</summary>
@@ -153,7 +156,48 @@ internal static class SequenceSteps
         if (argsElement is { ValueKind: not JsonValueKind.Object } notObject)
             throw RefuseAt(index, $"'args' must be an object of {name}'s arguments, got {Kind(notObject)}.");
 
-        return new SequenceStep(index, name, method, Bind(name, method, argsElement, index));
+        var bound = Bind(name, method, argsElement, index);
+        CheckValues(name, bound, index);
+        return new SequenceStep(index, name, method, bound);
+    }
+
+    /// <summary>
+    /// Review N4: the value refusals the step's own tool makes before it waits for the desktop, run
+    /// on the bound values through the tool's own checks (shared, not copied), so a bad value in a
+    /// later step refuses the whole batch before its first step acts.
+    /// </summary>
+    private static void CheckValues(string tool, IReadOnlyDictionary<string, object?> args, int index)
+    {
+        try
+        {
+            switch (tool)
+            {
+                case "click":
+                    InputTools.CheckClick((string)args["button"]!, (int)args["clicks"]!, (string?)args["modifiers"]);
+                    break;
+                case "type":
+                    InputTools.CheckType((string)args["caret"]!, (int)args["pace_ms"]!);
+                    break;
+                case "key":
+                    InputTools.CheckKey((int)args["repeat"]!, (int)args["hold_ms"]!);
+                    break;
+                case "scroll":
+                    InputTools.CheckScroll((string)args["direction"]!, (int)args["amount"]!, (bool)args["shift_wheel"]!);
+                    break;
+                case "drag":
+                    InputTools.CheckDrag((string)args["button"]!, (int)args["duration_ms"]!, (int)args["steps"]!);
+                    break;
+                case "interact_element":
+                    Services.UIAutomationService.CheckInteract((string)args["action"]!, (string?)args["value"]);
+                    break;
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            // The tool's own message, without the parameter suffix: the refusal is for steps_json.
+            var message = ex.ParamName is { } param ? ex.Message.Replace($" (Parameter '{param}')", "", StringComparison.Ordinal) : ex.Message;
+            throw RefuseAt(index, $"{tool}: {message}");
+        }
     }
 
     private static Dictionary<string, object?> Bind(string tool, MethodInfo method, JsonElement? args, int index)
@@ -206,6 +250,8 @@ internal static class SequenceSteps
             return value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : throw Wrong(Expected(type));
         if (type == typeof(int))
             return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int number) ? number : throw Wrong(Expected(type));
+        if (type == typeof(long))   // P4-A: focus and switch_to_window take a window handle
+            return value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long handle) ? handle : throw Wrong(Expected(type));
         if (type == typeof(double))
             return value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out double real) ? real : throw Wrong(Expected(type));
 
@@ -216,7 +262,7 @@ internal static class SequenceSteps
     private static string Expected(Type type) =>
         type == typeof(string) ? "a string"
         : type == typeof(bool) ? "true or false"
-        : type == typeof(int) ? "a whole number (JSON number, no quotes, no fraction)"
+        : type == typeof(int) || type == typeof(long) ? "a whole number (JSON number, no quotes, no fraction)"
         : "a number (JSON number, no quotes)";
 
     private static string Kind(JsonElement element) => element.ValueKind switch

@@ -262,3 +262,123 @@ as the index's **step** command (headless exclusions appended).
 3. **attended** (P8 slot, or here if Steve is present): the UIAutomation suite plus acceptance 2
    to 4. Record them as rows TYPE-xx, DRAG-xx and CLIPBOARD-xx in the e2e plan.
 4. `review-agent` → `docs-agent` → PR.
+
+## As built (0.12.0)
+
+Where the code differs from the steps above, the code is what shipped. The version is **0.12.0**
+(`Directory.Build.props` and `.claude-plugin/plugin.json`), for the `clipboardRestored` meaning
+change, the new parameter bounds and the desktop lease. Still 71 tools; one new service,
+`IDesktopCoordinator` / `DesktopCoordinator` (42 registered singletons), and the new
+`[DesktopAction]` attribute (`src/WindowsMcp/Tools/DesktopActionAttribute.cs`).
+
+**Not run: the attended acceptance steps 2 to 4** (Paint and Notepad, the cancelled 5 s drag, two
+HTTP clients). They need Steve at the machine; they are rows TYPE-09 to TYPE-12, DRAG-09 and
+SEQUENCE-07 in `docs/testing/e2e-test-plan.md`, all NOT RUN. The plan's **live** rows have not run
+either.
+
+**Step 1 (WMCP-04).**
+
+- **Interop.** `ClipboardService` reaches Win32 through the internal `IClipboardNative` seam
+  (`Win32ClipboardNative`, private `DllImport`s), not `NativeMethods.txt` as the Files list
+  planned. `GetTextAsync` / `SetTextAsync` (the `clipboard` tool) still use TextCopy.
+- **Unchanged means two things** (review F1): Windows synthesizes `CF_LOCALE`, `CF_TEXT` and
+  `CF_OEMTEXT` at our `CloseClipboard`, each moving the sequence number, so `ReturnAfterPaste`
+  treats the clipboard as ours only when the number moved by at most `SynthesizedAtClose` (3)
+  **and** it still holds exactly the text we set (`ClipboardLease.Ours`). Otherwise it is left as
+  is with `clipboardNote:"the clipboard changed during the paste; left as is"`.
+- **Clipboard-history exclusion** (review F6): the text we set and the text we restore carry
+  `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 and
+  `CanUploadToCloudClipboard` = 0, each a zeroed DWORD. These marker formats count as "text" for
+  the borrow rule. A failed `RegisterClipboardFormat` is retried on the next use, not cached
+  (review N6).
+- **Protected content is never borrowed** (review N2): a clipboard carrying exclusion markers that
+  are not exactly ours (all three, each a 4-byte zero) is typed key by key with
+  `clipboardNote:"clipboard holds protected content; typed instead of pasting"`.
+- **More declines than the plan:** text that cannot be read (`clipboard text could not be read;
+  typed instead of pasting`, review F8) and a clipboard another application holds open through
+  every retry (`the clipboard could not be borrowed (…); typed instead of pasting`). Clipboard text
+  is read up to its first NUL (review N3), which is what is put back.
+- **The keyed fallback** (review F5) runs `TypePlanner.KeySteps`, so `\n` is Enter and `\t` is Tab
+  as in keys mode, `pace_ms` apart.
+- **Cancellation around the paste** (review F2): a cancel that arrived during the borrow returns
+  the clipboard and sends no Ctrl+V; once Ctrl+V is out, the 150 ms settle runs on
+  `CancellationToken.None` (the target may read the clipboard at any moment of it) and the return
+  always runs. The settle now runs on every paste, through the `SettleDelay` seam the tests
+  replace.
+
+**Step 2 (WMCP-08).**
+
+- Six more tools take the request's `CancellationToken`: `multi_select`, `multi_edit`,
+  `interact_element`, `file_dialog`, `window` and `clipboard`, besides the five the plan named.
+- **Bounds instead of an unbounded pace** (review F4): `type` `pace_ms` 0–1000, `hover`
+  `duration_ms` 0–10000, `scroll` `amount` -100 to 100 (`int.MinValue` refused). The interruptible
+  pace wait was built as planned.
+- **Drag** (review F3, N1, R1): a drag that did not reach its destination moves the pointer back
+  to the origin and releases there, with no keyboard input, **only if** the top-level window under
+  the origin is still the one recorded at button-down (`IMouseSink.RootWindowAt` =
+  `GetAncestor(WindowFromPoint(p), GA_ROOT)`; `WindowFromPoint` added to `NativeMethods.txt`). A
+  different window, or a check that fails, means no move back: it sends `esc` (which ends an OLE
+  drag loop whatever has the focus) and releases where the pointer is. `esc` is also sent, best
+  effort, when the move back throws. A cancel after the pointer reached the destination releases there. A middle
+  button is refused at the tool. The legacy `DragAsync(from, to, button)` was kept for the
+  interface, with the same `finally` release. The pointer goes through the new internal
+  `IMouseSink` (`SimulatorMouseSink`).
+
+**Step 3 (P4-A).**
+
+- **Who acquires it** is the `[DesktopAction]` attribute, pinned by reflection in
+  `DesktopCoordinatorTests.Acting_tools_acquire_and_observations_do_not`. `window` takes it for
+  `minimize`, `maximize`, `restore`, `close`, `move`, `resize` and `set_bounds`; `clipboard` for
+  `set` only.
+- **Refusals before the lease** (review F7): every argument refusal that needs no lookup runs
+  before the tool waits for the desktop (`Observation.Validate` and the tools' `internal static`
+  `Check*` validators; `PowerService.CheckAction`; `UIAutomationService.CheckInteract`), so a bad
+  call comes back at once while another call holds the desktop. Side effects callers can see: a
+  null `action` on `interact_element` or `power_action` is now an `ArgumentException` (it was a
+  masked fault); `start_process` with a null or blank `command` is refused by name; `scroll`
+  checks the direction before `shift_wheel`, and its message now lists the four directions.
+- **`sequence`** (review N4): every step's argument **values** are checked at parse, through the
+  step tool's own validators, before step 0 runs; the error names `steps_json[i]` and the tool.
+  The allowlist grew from 10 to 12 (`focus`, `switch_to_window`; `long` arguments bind via
+  `TryGetInt64` for `hwnd`). A failed activation stops the batch with `stoppedBy:"focus"` or
+  `"switch_to_window"` (error `… activation failed; '<title>' did not become the foreground window
+  …`), not a `stoppedBy:"activation failed"` as the plan wrote; one that throws is
+  `stoppedBy:"error"` with the error prefixed `activation failed for <hwnd N | 'title'>: `. A
+  sequence constructed without the window services refuses an activation step at parse.
+- **Server instructions:** the decision-12 sentence ("A focus change made by one call does not
+  protect a later call; put dependent steps in one sequence.") was added and other lines were
+  shortened so the text stays under 2 000 characters.
+
+**Compatibility, corrected.** The plan's "No tool parameter changes" is not true as built: the
+three bounds above are new refusals, and the messages listed under Step 3 changed.
+
+**Known limits.**
+
+- **`esc` as the last resort still goes to the focused window**, which is not necessarily the drag
+  source; it is sent when the drag does not go back (another window under the origin, a failed
+  check) or the move back fails, and the button then comes up where the pointer stopped.
+- **A cancel between button-down and the first move is a click at the origin** (R1).
+- **`launch`, `start_process` and a program that raises a UAC prompt can hold the lease** for as
+  long as they take; a queued call waits up to 30 s and then gets the busy error.
+- **A long keyed fallback is slow:** a clipboard that is not borrowed types the whole text key by
+  key, `pace_ms` apart.
+- **Delayed-render clipboards** are treated like non-text ones: not borrowed, the text is typed.
+- **The +3 threshold assumes we set only `CF_UNICODETEXT`.** Setting any of the three synthesized
+  formats ourselves would change `SynthesizedAtClose`.
+- The lease covers MCP callers only; another application's input is not excluded, and nothing
+  holds the desktop between two calls.
+
+**Privacy.** The exclusion markers keep the paste text, and the user's text when it is restored,
+out of Windows clipboard history, the cloud clipboard and clipboard monitors that honour them. The
+`clipboard` tool's `set` does not add them.
+
+**Tests.** Every row above exists under its planned name (`InputServiceTypeTests`,
+`SimulatorKeyboardSinkTests`, `InputServiceDragTests`, `InputServiceScrollTests`,
+`InputServiceHoverTests`, `InputServiceShortcutTests`, `InputToolsTests`,
+`DesktopCoordinatorTests`, `SequenceToolsTests`, `ClipboardServiceTests`), plus
+`ClipboardStationTests` (Integration: the real Win32 borrow and return in a child process on a
+private window station, never the user's clipboard), `PreLeaseValidatorTests`,
+`SimulatorMouseSinkTests` and additions to `SequenceStepsTests`, `PowerServiceTests` and the
+`InputTools*Tests`. The real-clipboard rows of `ClipboardServiceTests`
+(`Formats_and_sequence_on_the_real_clipboard`, `SetTextAsync_then_GetTextAsync_roundtrips`) are
+`Category=UIAutomation`, so they run only in the attended pass.

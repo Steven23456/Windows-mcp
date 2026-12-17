@@ -99,6 +99,7 @@ internal static class WindowsMcpHost
             });
         }
 
+        services.AddSingleton<IDesktopCoordinator, DesktopCoordinator>();   // P4-A: one desktop interaction at a time, both transports
         services.AddSingleton<IInputService, InputService>();
         services.AddSingleton<IScreenshotService, ScreenshotService>();
         services.AddSingleton<IOcrService, OcrService>();
@@ -214,6 +215,24 @@ internal static class WindowsMcpHost
         var at = takeover.At.ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
         return $"Note: the user pressed {takeover.Hotkey} at {at} ({ago} s ago) and took over " +
                "the mouse and keyboard; the screen may have changed since your last snapshot.";
+    }
+
+    /// <summary>
+    /// H-3 (P6 step 5): builds (does not run) the stdio host - what <c>Program.RunStdioAsync</c> does
+    /// minus the console encoding and <c>RunAsync</c>. Mirrors <see cref="BuildHttpApp"/>.
+    /// </summary>
+    public static IHost BuildStdioHost(ServerOptions options, Action<IServiceCollection>? configureServices = null)
+    {
+        // No args: ServerOptions.Parse is the only command-line reader, as for HTTP, so a stray
+        // "--Logging:..." argument cannot reconfigure the host behind the options parser's back.
+        var builder = Host.CreateApplicationBuilder();
+        ConfigureStderrLogging(builder.Logging, http: false);
+
+        builder.AddWindowsMcp(options)
+            .WithStdioServerTransport();
+
+        configureServices?.Invoke(builder.Services);
+        return builder.Build();
     }
 
     /// <summary>

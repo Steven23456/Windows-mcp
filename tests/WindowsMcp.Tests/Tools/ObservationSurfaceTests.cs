@@ -58,12 +58,12 @@ public sealed class ObservationSurfaceTests
     public static TheoryData<string, string[]> ParameterLists => new()
     {
         { "click", ["x", "y", "element_id", "button", "clicks", "modifiers", "observe", "settle_ms", "ct"] },
-        { "type", ["text", "x", "y", "element_id", "clear", "caret", "press_enter", "pace_ms", "observe", "settle_ms"] },
+        { "type", ["text", "x", "y", "element_id", "clear", "caret", "press_enter", "pace_ms", "observe", "settle_ms", "ct"] },
         { "key", ["key", "repeat", "hold_ms", "observe", "settle_ms", "ct"] },
-        { "shortcut", ["shortcut", "observe", "settle_ms"] },
-        { "scroll", ["direction", "amount", "x", "y", "element_id", "shift_wheel", "observe", "settle_ms"] },
-        { "drag", ["from_x", "from_y", "to_x", "to_y", "element_id", "from_element_id", "button", "duration_ms", "steps", "observe", "settle_ms"] },
-        { "interact_element", ["element_id", "action", "value", "observe", "settle_ms"] },
+        { "shortcut", ["shortcut", "observe", "settle_ms", "ct"] },
+        { "scroll", ["direction", "amount", "x", "y", "element_id", "shift_wheel", "observe", "settle_ms", "ct"] },
+        { "drag", ["from_x", "from_y", "to_x", "to_y", "element_id", "from_element_id", "button", "duration_ms", "steps", "observe", "settle_ms", "ct"] },
+        { "interact_element", ["element_id", "action", "value", "observe", "settle_ms", "ct"] },
     };
 
     [Theory]

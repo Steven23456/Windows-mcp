@@ -48,6 +48,13 @@ to an unserved tool: `AddWindowsMcp` removed it from `McpServerOptions.ToolColle
 the SDK's unknown-tool error. The call-tool filter runs before that lookup, so it brackets only a
 *served* driving tool with the indicator.
 
+Inside the tool method, an acting tool (P4-A: one marked `[DesktopAction]` — every tool call that
+changes focus or the foreground, or injects input) first runs every argument refusal that needs
+no lookup, then awaits `IDesktopCoordinator.AcquireAsync(<wire name>, ct)` and holds the lease
+until it returns. Calls from different clients, on either transport, act one at a time in
+arrival order; a queued call that waits 30 s gets a "desktop is busy" `TimeoutException` with
+nothing performed. Observations take no lease.
+
 All tool methods follow the same shape:
 ```csharp
 [McpServerTool, Description("...")]
@@ -331,6 +338,10 @@ work is the parameter check and the result is the body's string untouched.
 ```
 1. MCP Request: click(element_id="el_7", observe="window", settle_ms=400)
 
+1a. P4: Observation.Validate + the tool's own value checks (CheckClick, CheckTarget, …)
+    — refused here at once, without waiting for the desktop
+1b. P4-A: IDesktopCoordinator.AcquireAsync("click", ct) — FIFO; held until the result returns
+
 2. Observation.PrepareAsync — before anything is sent
    ├─► observe ∈ none|foreground|window (any case)   else ArgumentException
    ├─► settle_ms ∈ 0..5000 (checked even for none)   else ArgumentException
@@ -348,7 +359,7 @@ work is the parameter check and the result is the body's string untouched.
                (throws → propagates; nothing is observed)
              → "{\"action\":\"click\",...}"
 
-4. Delay(settle_ms, ct)          — ct is the request's token for click and key, None otherwise
+4. Delay(settle_ms, ct)          — ct is the request's token (every acting tool since P4)
 
 5. IUIAutomationService.SnapshotAsync
      foreground: SnapshotRequest(Foreground, IncludePopups: true)
@@ -392,19 +403,34 @@ the pure `TypePlanner` (roadmap C8); `InputService` executes the plan against it
 Input:  text="report.txt", element_id="el_7", clear=true, press_enter=true, pace_ms=5
 
 Processing:
+  CheckType (caret; pace_ms 0..1000), CheckTarget   — refused before the lease (P4)
+  IDesktopCoordinator.AcquireAsync("type", ct)       — held for the whole call (P4-A)
   ResolveTargetAsync(…, "el_7") → (420, 260)   → ClickAsync(420, 260, Left, 1)
   TypePlanner.Plan("report.txt", TypeOptions(Clear:true, Idle, PressEnter:true, 5)):
     ├─► shortcut "ctrl+a"      (Clear)
     ├─► key      "backspace"   (Clear)
     ├─► text     "report.txt"  (< 200 chars → keys; a "\n" here would be key "enter")
     └─► key      "enter"       (PressEnter)
-  InputService.TypeAsync: each step on the sink, Task.Delay(PaceMs) between steps
+  InputService.TypeAsync: each step on the sink, Task.Delay(PaceMs, ct) between steps;
+    a text step types one character per SendInput, ct checked before each
 
-  A ≥ 200-character step with no control characters other than \n/\t becomes ONE paste step:
-    GetTextAsync() → previous  ·  SetTextAsync(text)  ·  shortcut "ctrl+v"
-    · 150 ms settle · SetTextAsync(previous)          → clipboardRestored: true
+  A ≥ 200-character step with no control characters other than \n/\t becomes ONE paste step
+  (P4, WMCP-04 — ClipboardService, two clipboard-open sessions):
+    BorrowForPaste(text)  [one OpenClipboard]
+      non-text formats                → null: typed by KeySteps instead, untouched
+      foreign exclusion markers       → "clipboard holds protected content; typed instead of pasting"
+      unreadable text / held open     → typed instead, clipboardNote says why
+      else save previous (to 1st NUL) · EmptyClipboard · set text + 3 exclusion markers
+           · read the sequence number  → lease
+    cancelled already?                → ReturnAfterPaste, no Ctrl+V, OperationCanceledException
+    shortcut "ctrl+v" · 150 ms settle (CancellationToken.None)
+    finally ReturnAfterPaste(lease)  [one OpenClipboard]
+      sequence moved by > 3, or no longer our text → left as is
+                                         → clipboardRestored: false, clipboardNote "…changed during the paste…"
+      else empty again / previous text + markers back → clipboardRestored: true
+    (not borrowed → method "keys", clipboardRestored: null)
 
-Output: {"typed":10,"method":"keys","clipboardRestored":null,
+Output: {"typed":10,"method":"keys","clipboardRestored":null,"clipboardNote":null,
          "x":420,"y":260,"elementId":"el_7","name":"File name"}
 ```
 
@@ -566,7 +592,7 @@ PowerShell.
      │              │                    │ close stdin; read        │
      │              │  progress          │ stdout+stderr; on cancel │
      │  progress    │  heartbeat / 10s   │ or a clock: kill the     │
-     │  notification│  while waiting     │ tree, harvest the pumps  │
+     │  notification│  while waiting     │ job, drain pumps ≤ 2 s   │
      │◄─────────────┤                    │◄─────────────────────────┤
      │              │ PSResult           │                          │
      │              │◄───────────────────┤                          │
@@ -576,9 +602,9 @@ PowerShell.
 
 `timeout_seconds` (C-6, 1–900) is what the tool turns into that `timeout`; `0` passes `null` and
 leaves the backstop as the only clock. A clock expiry is **not** an exception on this path: the
-tree is killed, `HarvestAsync` gives the two pumps a 2-second grace to drain what the script wrote
-before it died, and the tool serialises a `PSResult` with `TimedOut:true`, `Success:false`,
-`ExitCode:-1` and `"timed out after Ns"` last in `Errors`. The one-argument
+call's job object is terminated, the two `OutputPump`s get the same 2-second drain as every other
+exit path to take what the script wrote before it died, and the tool serialises a `PSResult` with
+`TimedOut:true`, `Success:false`, `ExitCode:-1` and `"timed out after Ns"` last in `Errors`. The one-argument
 `RunAsync(command, ct)` every *internal* caller uses turns the same expiry into a caller-facing
 `TimeoutException` instead, so no service parses a partial stdout as an answer.
 
@@ -586,7 +612,59 @@ before it died, and the tool serialises a `PSResult` with `TimedOut:true`, `Succ
 builds the child via the same `PowerShellInvocation` helper but runs it **outside** the
 serialization gate, pumps stdout/stderr into bounded buffers, and returns a `JobInfo`
 immediately. The agent then polls via the `job` tool (`status`/`output`/`cancel`/`list`);
-a per-job 60-min backstop tears down runaway jobs as `timedOut`.
+a per-job 60-min backstop tears down runaway jobs as `timedOut`. A start is admitted and reserved
+in one step, so starts still launching count against the 8-job limit (WMCP-01).
+
+### Process lifecycle (P1: job object, exit decision, bounded drain)
+
+Both services launch through `OwnedProcess.Start`, and both end a run the same way:
+
+```
+OwnedProcess.Start ─► ProcessJob.Create (KILL_ON_JOB_CLOSE | BREAKAWAY_OK)
+                      Process.Start(powershell.exe) ─► AssignProcessToJobObject
+                      (create or assign failed while the process runs → tree-kill mode,
+                       ProcessOwnership:"treeKill", one stderr warning, never the command)
+        │
+        ▼  kill sources: caller cancel · clock/backstop · job cancel · shutdown
+           each calls OwnedProcess.Terminate(reason) ─► TerminateJobObject (or Kill(tree))
+        │
+  process exits
+        │
+        ▼  one decision under the state lock
+  ┌─────┴─────────────────────────────┬────────────────────────────────────────┐
+  ▼                                   ▼                                        ▼
+MarkExitedNormally won           Terminate won first                     Caller cancel
+  │                                   │                                  (foreground)
+  ▼                                   ▼                                        │
+DetachLeftovers: live members    the job is already dead;                      ▼
+not conhost → clear the flag,    no detach                               drain with 0 s,
+close the handle,                     │                                  throw cancelled
+ChildrenLeftRunning = N               │
+  │                                   │
+  └──────────────┬────────────────────┘
+                 ▼
+  OutputPump.DrainAsync(2 s) on stdout and stderr
+    end of stream within 2 s  → Complete
+    still open                → Incomplete: OutputIncomplete:true, the pump switches to discard
+                                (reads on to end of stream, appends nothing, then closes our end)
+                 ▼
+  build the result → OwnedProcess.Dispose (closes the job: a member still attached dies)
+  → WindowsMcp.Timing record → release the gate (foreground) / free the slot (job)
+```
+
+The detach happens **before** the drain, so neither a kill source that fires during the 2 s nor
+a server death can reach what a normal exit left running (decision 1); `job cancel` and a late
+caller cancel then do nothing (`job cancel` answers `false`, the call returns its completed
+result). The ownership boundary: the server owns every process in the job. A descendant started
+between `Process.Start` and the assignment, and every process of a tree-kill-mode call, are not in
+it — a hard server kill does not reach them, and `ChildrenLeftRunning` is not counted in that mode.
+
+Shutdown (`Dispose` on either service, WMCP-10) sets `_disposed` under the same lock as the
+launch decision, so nothing launches afterwards (`…; the call was not started.` / `…; the job was
+not started.`), terminates every in-flight call and running job, and waits up to 5 s outside the
+lock. A terminated call ends with `The server is shutting down; the call was terminated.` in
+`Errors`; a job start that registers only after that wait terminates itself and throws `…; the
+job was started and then terminated.`
 
 ### Data
 
@@ -598,14 +676,19 @@ Processing:
      the caller's timeout when it is the shorter, else the 15-min backstop
   2. PowerShellInvocation.BuildArgumentsAsync — UTF-8 preamble + -EncodedCommand
      (temp .ps1 -File fallback for oversized scripts), under the CALLER's token only
-  3. Process.Start(powershell.exe); close stdin (protects the MCP stdio channel)
+  3. OwnedProcess.Start: a job object, Process.Start(powershell.exe), assign; close stdin
+     (protects the MCP stdio channel)
   4. Await exit (ShellTools reports a progress heartbeat every 10s meanwhile);
      both streams are pumped into 1 000 000-char bounded buffers, tail kept
+  5. Detach what the script left running, then drain both pumps for at most 2 s
+  6. Dispose the job, write the WindowsMcp.Timing record, release the gate
 
 Output: PSResult { Success=true, Stdout="[{...}]", Stderr="", ExitCode=0, Errors=[],
-                   TimedOut=false, StdoutTrimmedChars=0, StderrTrimmedChars=0 }
+                   TimedOut=false, StdoutTrimmedChars=0, StderrTrimmedChars=0, CallId="ps-1" }
         → JSON: {"Success":true,"Stdout":"[{...}]","Stderr":"","ExitCode":0,"Errors":[],
-                 "TimedOut":false,"StdoutTrimmedChars":0,"StderrTrimmedChars":0}
+                 "TimedOut":false,"StdoutTrimmedChars":0,"StderrTrimmedChars":0,"CallId":"ps-1"}
+        (OutputIncomplete, ChildrenLeftRunning and ProcessOwnership are omitted at their
+         defaults)
 ```
 
 ---
@@ -849,7 +932,14 @@ SequenceSteps.Parse(steps_json, served)  — parse (or unwrap a JSON string), 1.
   │                                S-1: a step naming a tool outside ToolFilterOptions.Served
   │                                is refused with its index (refusals list served tools only),
   │                                bind each step's args to the tool method's parameters with
-  │                                its defaults; any refusal → ArgumentException, nothing run
+  │                                its defaults, then (P4) check each step's values through the
+  │                                tool's own Check* methods; any refusal → ArgumentException
+  │                                naming steps_json[i], nothing run
+  │                                P4-A: built without window services → a focus or
+  │                                switch_to_window step is refused here too
+  ▼
+IDesktopCoordinator.AcquireAsync("sequence", ct)  — P4-A: one lease for the whole batch; each
+  │                                step's own acquisition is nested (same flow, same coordinator)
   ▼
 Observation.AroundAsync(observe, settle_ms, elementId: null)  — window refused, settle_ms 0..5000
   │
@@ -858,8 +948,10 @@ takeoversAtStart = indicator.TakeoverCount
 for each step:
   ct cancelled?                         → OperationCanceledException (the call ends)
   TakeoverPending or TakeoverCount moved → stoppedBy "takeover", failedIndex null, break
-  invoke InputTools.X / UIAutomationTools.X (the step's own method; ct where it takes one)
+  invoke InputTools.X / UIAutomationTools.X / WindowTools.X (the step's own method; ct where it takes one)
     throws (not the caller's cancel)    → ok:false, error (masked), stoppedBy "error", break
+                                          (focus/switch_to_window: error "activation failed for …: …")
+    focus/switch_to_window not Success:true → ok:false, stoppedBy that tool, "activation failed", break
     wait_for not Satisfied:true          → ok:false, stoppedBy "wait_for", break
     assert_element not "PASS"            → ok:false, stoppedBy "assert_element", break
     otherwise                           → ok:true, completed++
@@ -958,11 +1050,11 @@ calls them any more.
 ## DI Resolution Flow at Startup
 
 ```
-Host.CreateApplicationBuilder(args)
+Host.CreateApplicationBuilder()     ← no args (WindowsMcpHost.BuildStdioHost); HTTP: WebApplication.CreateBuilder()
         │
         ▼
 builder.Services.AddSingleton<IInputService, InputService>()
-  ...  (41 services + the ScreenshotOptions record from --screenshot-scale,
+  ...  (42 services, P4-A's IDesktopCoordinator first, + the ScreenshotOptions record from --screenshot-scale,
        --flash, --profile-snapshot and --screenshot-backend, the
        UiTreeOptions record from --max-tree-elements and --profile-snapshot,
        the TransportOptions record from --transport: Stateless over HTTP,
@@ -987,6 +1079,7 @@ builder.Build()
   │  InputTools ← IInputService (InputService)      │
   │            ← IClipboardService (ClipboardSvc)  │
   │            ← IUIAutomationService (element_id) │
+  │            ← IDesktopCoordinator (P4-A lease)  │
   │                                                 │
   │  UIAutomationTools ← IUIAutomationService       │
   │                      (UIAutomationService)      │
@@ -1106,7 +1199,7 @@ PowerShellService.RunAsync(command, timeout)
 Success              Clock fired        Exception
   │                     │                  │
   ▼                     ▼                  ▼
-PSResult{...}       Kill tree, harvest   Return PSResult{
+PSResult{...}       Kill job, drain      Return PSResult{
                     the pumps, return      Success=false, Stdout="",
                     PSResult{              Stderr=ex.Message,
                       TimedOut=true,       ExitCode=-1,
@@ -1178,7 +1271,9 @@ app, and every file tool's own not-found / access-denied answer with the path in
 D-10: what a library or the OS throws for a refusal is translated at the call site into one of
 these — UiRefusals (pattern, disabled, element gone), ProcessStartErrors (missing executable,
 access denied, activation HRESULT), RegistryErrors (access denied naming hive and key),
-PowerService (the OS refused the action), TaskSchedulerService.ParseTrigger (not a date-time).
+PowerService (the OS refused the action), TaskSchedulerService.ParseTrigger (not a date-time),
+ServiceControlService (P5: the SCM refusal with its Win32 reason and the state now; the wait's
+System.ServiceProcess.TimeoutException is gone, a deadline is System.TimeoutException).
 ToolErrorsTests scans the server's IL so a new non-caller-facing construction fails the suite
 unless it is on the reasoned, site-keyed MaskedOnPurpose list.
 ```
@@ -1244,22 +1339,24 @@ Scrollable (1):
 
 | Location | Behavior | Notes |
 |----------|----------|-------|
-| `WaitFor` | Polls immediately, then every `interval_ms` (default 500 ms, range 0-5000, 10 ms floor) up to `timeout_ms` (default 10 s, range 0-120000); the sleep is clamped to the remaining budget, and under 1 ms left ends the loop; an `Unavailable` snapshot ends a `text_exists`/`focused_element` wait at once (E-8) | Only tool with a polling loop; a failed poll is retried, and a timeout — every-poll-failed included — is a `WaitForResult` with `Satisfied:false`, never a throw (roadmap C4) |
+| `WaitFor` | Polls immediately, then every `interval_ms` (default 500 ms, range 0-5000, 10 ms floor) up to `timeout_ms` (default 10 s, range 0-120000); the sleep is clamped to the remaining budget, and under 1 ms left ends the loop; an `Unavailable` snapshot ends a `text_exists`/`focused_element` wait at once (E-8) The general-purpose polling loop (`launch`'s window wait and `service` start/stop poll too); a failed poll is retried, and a timeout — every-poll-failed included — is a `WaitForResult` with `Satisfied:false`, never a throw (roadmap C4) |
 | `InputService` clicks | No delays: clicks are back-to-back `SendInput`; the cursor is placed with `SetCursorPos` and read back before any button event | A clamped (off-monitor) point throws rather than clicking elsewhere |
-| `InputService.TypeAsync` | `TypeOptions.PaceMs` (default 5 ms) between the steps of a typing plan, never after the last one; a paste waits 150 ms after `ctrl+v` before restoring the previous clipboard text | The settle only runs on the real simulator sink, so the unit tests do not pay it. The target reads the clipboard on its own schedule, which is what the settle covers |
-| `InputService.DragAsync(…, durationMs, steps)` | `durationMs / steps` between the interpolated moves (default 300 ms / 20 = 15 ms), including after the last one; `durationMs:0` moves without pausing | A drop target needs real motion, not a teleport; the button is released in a `finally`, so a cancelled drag never leaves it down |
+| `InputService.TypeAsync` | `TypeOptions.PaceMs` (default 5 ms; the tool accepts 0–1000) between the steps of a typing plan, never after the last one, and between the characters of a text step (an interruptible `ct.WaitHandle.WaitOne`); a paste waits 150 ms after `ctrl+v` before returning the clipboard, on `CancellationToken.None` | The target reads the clipboard on its own schedule, which is what the settle covers, so a cancel does not shorten it once Ctrl+V is out (P4). Every paste goes through the `SettleDelay` seam, which the unit tests replace. A keyed fallback for a clipboard that could not be borrowed is paced like keys mode, so a long text typed that way is slow |
+| `DesktopCoordinator.AcquireAsync` (P4-A) | A queued acting call waits for the holder, in arrival order, at most 30 s (`WaitBoundSeconds`) and no longer than its own token allows | Past the bound: a caller-facing `TimeoutException` naming the holder's action and how long it has run; nothing was performed. A `launch`, a `start_process` or a UAC-prompting program holds the lease for as long as it takes |
+| `InputService.DragAsync(…, durationMs, steps)` | `durationMs / steps` between the interpolated moves (default 300 ms / 20 = 15 ms), including after the last one (`Task.Delay(pause, ct)`, P4); `durationMs:0` moves without pausing | A drop target needs real motion, not a teleport; the button is released in a `finally`, so a cancelled drag never leaves it down. P4: a drag that did not reach its destination goes back to the origin and releases there if the origin still shows the top-level window it showed at button-down; otherwise (or if the check or the move fails) it sends Esc and releases where the pointer is (R1) |
 | `wait` (`InputTools`) | The only tool whose *job* is a delay: one `Task.Delay(seconds)` on the request's cancellation token, `seconds` in (0, 60] | Validated in the tool before the delay; outside the range is an `ArgumentException` naming it and pointing at `wait_for`. No process is spawned — it replaces `powershell("Start-Sleep")`, which paid a cold start and took the serialization gate |
 | `key` (`InputTools`, E-3) | `repeat:N` waits `RepeatPace` (5 ms) between presses, never after the last; `hold_ms:M` (0–10000) is one key-down, a `Delay` of M ms on the request's token, one key-up | Both delays go through the internal `InputTools.Delay` seam so the unit tests do not sleep. A cancelled hold still releases the key (on a non-cancellable token); a held key is not auto-repeated |
 | `observe` (`Observation`, E-5) | After the action of `click`, `type`, `key`, `shortcut`, `scroll`, `drag` or `interact_element` with `observe` other than `none`: one `Delay` of `settle_ms` (0–5000, default 250; 0 skips it), then one snapshot | Through the internal `Observation.Delay` seam so the unit tests do not sleep. Cancellable only on `click` and `key` (the request's token); the other five wait it out (parity D-40) |
 | `launch`'s window wait | `LaunchWait.ForWindowAsync` reads the inventory immediately, then every 250 ms until `timeout_ms` (default 10 000, max 60 000); the last sleep is clamped to the remaining budget | A timeout is `WindowDetected:false` with the pid, never an exception — a packaged app or a browser may hand its window to another process |
 | `AppCatalogService` | The catalog is read from the Start Menu and the package manager at most once per 5 minutes; a resolve miss forces one extra refresh | Enumerating a few hundred packages costs ~1 s cold, which is why it is cached rather than read per `launch` |
 | `ProcessService.ListAsync(ProcessListOptions)` | One 250 ms window (`CpuSampleWindow`) between the two `TotalProcessorTime` readings of every plain `process(list)` | Each reading is timestamped per process, so a walk of a few hundred processes does not over-credit the ones read first. `orphans`, `includeLineage`, `groupByRoot` and the `ListAsync(nameFilter)` overload do not sample and pay nothing; the delay is injected, so the unit tests do not pay it either |
+| `ServiceControlService` start/stop (P5) | The control request is bounded at 15 s (`WaitAsync`) and by the caller's token; then the refreshed status is read every 250 ms for up to 15 s on a `Stopwatch`, the last sleep clamped to what is left. `restart` is stop then start, each with those bounds | A deadline is a caller-facing `TimeoutException` naming the state the service is in now. A failed status read is retried until the deadline. A cancelled start or stop returns at once, leaving the request in flight; once a restart has passed its Disabled check, it runs on `CancellationToken.None` (worst case about 60 s) and honours the cancel only at the end |
 | `ProcessService.KillAsync(pid, KillOptions)` | `graceful:true` waits up to `GraceMs` (default 3000, range 0–60000) after posting `WM_CLOSE` before forcing the process; the budget is **per process**, so a name kill matching five of them can wait five times over | A pid with no visible window is forced at once (`waitedMs:0`); a hard kill (`graceful:false`) waits nothing at all. When the wait times out, `HasExited` is read once more — a process that answered late is `exitedGracefully:true, forced:false`, not forced (round 4); a caller cancellation during the wait rethrows and kills nothing |
-| `PowerShellService` | Async wait on process exit, bounded by the earlier of `timeout_seconds` (C-6, 1–900 s) and the 15-min execution backstop — both armed **after** the serialization gate, so a queued caller does not burn its budget waiting | A clock expiry kills the process tree and **returns** `TimedOut:true` with the partial stdout (the one-argument `RunAsync` throws a `TimeoutException` instead); after the kill the stream pumps get a 2 s `HarvestGrace` to drain before the result is built. Caller cancellation still kills the tree and throws |
+| `PowerShellService` | Async wait on process exit, bounded by the earlier of `timeout_seconds` (C-6, 1–900 s) and the 15-min execution backstop — both armed **after** the serialization gate, so a queued caller does not burn its budget waiting | A clock expiry terminates the call's job object and **returns** `TimedOut:true` with the partial stdout (the one-argument `RunAsync` throws a `TimeoutException` instead). On every exit path but the caller's cancel the two `OutputPump`s get at most 2 s (`OutputPump.DefaultGrace`) after the script exits, then switch to discard with `OutputIncomplete:true`. Caller cancellation still kills the job and throws, without the wait. `Dispose` waits up to 5 s for in-flight calls |
 | `scrape(summarize:true)` (`WebTools`) | The sampling request to the client's model is bounded by `SamplingTimeout` (120 s) on a token linked to the caller's | A client whose handler prompts a person who walks away would otherwise hang the call; the expiry returns the page text with a `Note`, never an error. Only the caller's own cancellation propagates |
-| `scrape` / `http_request` (`WebService`) | One budget per fetch (100 s by default) on a token linked to the caller's, covering every redirect hop (at most 10) and the final body; the `HttpClient`'s own per-request timeout is off | A chain of slow hops cannot stretch a call to ten times the limit; the expiry is a caller-facing `TimeoutException` naming the URL and the seconds |
+| `scrape` / `http_request` (`WebService`) | One budget per fetch (100 s by default) on a token linked to the caller's, covering every redirect hop (at most 10) and the final body; the `HttpClient`'s own per-request timeout is off | A chain of slow hops cannot stretch a call to ten times the limit; the expiry is a caller-facing `TimeoutException` naming the URL and the seconds. P3: `http_request` now passes the caller's token too, and the body is read to a byte budget (8 MiB for `scrape`, `max_bytes` for `http_request`), so a slow, huge body ends at whichever comes first |
 | `ShellTools` heartbeat | Progress notification every 10s during a foreground `powershell` call | Lets spec-compliant clients reset their request timeout |
-| `JobService` | Background jobs poll-based; per-job 60-min backstop | Runs outside the PowerShell serialization gate |
+| `JobService` | Background jobs poll-based; per-job 60-min backstop; the monitor drains for at most 2 s after the exit before it writes the final state; `Dispose` waits up to 5 s for starts past the launch gate, then up to 5 s for the monitors | Runs outside the PowerShell serialization gate; a child holding the pipe cannot keep a job `running` |
 | `FlashOverlay` | The post-capture glow is up for 3.5 s, then taken down by its own timer — and unconditionally at the start of the next capture | `Show`/`Hide` marshal to the overlay thread and wait for it, bounded by a 2 s call timeout; both are silent no-ops with no interactive window station |
 | `ControlIndicator` (S-11) | `BeginAction` waits at most 50 ms for the overlay thread to show the indicator; the thread ticks every 16 ms while it is shown (pointer follow + fade check) and every 100 ms otherwise; the indicator fades 5 s after the last driving call ends | The tool is never held up beyond that 50 ms and never refused. Below Windows 10 2004, `SuspendForCapture` waits up to 2 s for the windows to come down before a grab; with display affinity (2004+) it costs nothing |
 | `NotificationService` | One retry, 1 s later, when the toast fails with `COMException 0x80070490` (element not found) — the platform has not picked a freshly written AppUserModelId registration up yet | The delay is injected, so the unit tests do not pay it; a second failure is `shown:false` with the reason in `note`, never a throw |

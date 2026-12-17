@@ -21,6 +21,25 @@ public record FileInfoDto(
 
 public record FileSearchHit(string Path, long Size, DateTime Modified);
 
+/// <summary>
+/// P2 (WMCP-09): what a search walk passed over and counted - folders it could not list (and
+/// files that vanished or could not be read), directory and file links it did not follow, and
+/// cloud-only files it did not open.
+/// </summary>
+public record SearchSkips(int Inaccessible, int Links, int CloudOnly);
+
+/// <summary>
+/// P2-B: why a <c>file_search</c> stopped short and how far it got. <see cref="Reason"/> is
+/// <c>candidateBudget</c> | <c>hashBudget</c> | <c>maxResults</c>.
+/// </summary>
+public record SearchCoverage(string Reason, int CandidatesExamined, long BytesHashed);
+
+/// <summary>
+/// P2 decision 1: a name-mode <c>file_search</c>. <see cref="Truncated"/> is true whenever any
+/// bound was hit; <see cref="Incomplete"/> is null when the pass was complete.
+/// </summary>
+public record FileSearchResult(FileSearchHit[] Hits, bool Truncated, int MaxResults, SearchSkips Skipped, SearchCoverage? Incomplete);
+
 public record RegistryValueDto(string Path, string Name, object? Data, string Kind);
 
 public record ServiceDto(string Name, string DisplayName, string Status, string StartType);
@@ -32,6 +51,10 @@ public record ScheduledTaskDto(string Name, string Path, string State, DateTime?
 /// <summary>
 /// Richer scheduled-task projection used by persistence reporting: includes the primary
 /// exec action (path + arguments) and the distinct trigger types, across all task folders.
+/// P7 SR-1 (additive, trailing, defaulted): <c>ActionKind</c> is "exec", "comHandler", "other" or
+/// null (no action); a COM-handler task carries its braced <c>ComClassId</c> and <c>ComData</c>; the
+/// principal is <c>PrincipalSid</c> (null when it does not translate), <c>PrincipalIsGroup</c>
+/// (GroupId set or a Group logon) and <c>RunsElevated</c> (RunLevel Highest).
 /// </summary>
 public record ScheduledTaskDetailDto(
     string Name,
@@ -39,7 +62,13 @@ public record ScheduledTaskDetailDto(
     string State,
     string? ActionPath,
     string? ActionArguments,
-    string[] Triggers);
+    string[] Triggers,
+    string? ActionKind = null,
+    string? ComClassId = null,
+    string? ComData = null,
+    string? PrincipalSid = null,
+    bool PrincipalIsGroup = false,
+    bool RunsElevated = false);
 
 /// <summary>
 /// One registry key as <c>registry_get</c> returns it without a value name: the key's own values
@@ -89,7 +118,8 @@ public record FileEditResult(
     bool Bom,
     string LineEndings,
     long BytesBefore,
-    long BytesAfter);
+    long BytesAfter,
+    string? RetainedBackup = null);
 
 /// <summary>E-9: <c>file_search</c> with <c>content</c>. <see cref="Content"/> is a .NET regex matched per line.</summary>
 public record ContentSearchRequest(

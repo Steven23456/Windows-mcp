@@ -1090,6 +1090,228 @@
   digest) is pending credential provisioning. Design survived two adversarial review rounds
   (Claude-opus + cross-model Gemini/OpenAI), which caught and fixed a workflow script-injection and
   a rename bypass before merge.
+- **Reproducible restores: every package pinned, a committed lock file per project** (WMCP-11,
+  plan P6; version 0.7.4). The floating ranges are gone: `H.InputSimulator` 1.5.0,
+  `Microsoft.Windows.CsWin32` 0.3.371, `System.Drawing.Common` / `System.Management` /
+  `System.ServiceProcess.ServiceController` 10.0.16, `TextCopy` 6.2.1 and, in the test project,
+  `Moq` 4.21.0. `Directory.Build.props` sets `RestorePackagesWithLockFile`, so each project has a
+  committed `packages.lock.json`, and gives the two `src` projects `RuntimeIdentifiers=win-x64`
+  plus `EnableSingleFileAnalyzer`, so a plain build and the release publish restore the same graph
+  (the test project, never published, keeps the plain shape). `scripts/build-release.ps1` adds
+  `-p:RestoreLockedMode=true`; `dotnet restore Windows-mcp.slnx --locked-mode` is the check. A
+  package update is now a deliberate change that moves the pin and the lock file together.
+- **`WindowsMcpHost.BuildStdioHost` — a testable seam for the stdio host** (H-3, plan P6). It
+  builds (never runs) what `Program.RunStdioAsync` used to build inline, mirroring
+  `BuildHttpApp`; `RunStdioAsync` now only sets the console encoding and runs it.
+  `Hosting/StdioHostTests` covers the parsed options reaching the services, the tool filter
+  matching the HTTP host, the stdio transport registered but not started, stderr-only logging,
+  and the test-bin (and, when current, `bundle/`) exe honouring `--toolset` over real stdio.
+- **README "From a clone"** (H-2, plan P6, decision 10: document only). A clone has no binaries,
+  so the plugin's `Windows-mcp` entry stays disconnected until `.\scripts\build-release.ps1` (or
+  `.\build.ps1`) has created `bundle/WindowsMcp.exe`; the section says so. No release assets.
+- **Every `powershell` call and background job runs in its own Win32 job object** (WMCP-10,
+  plan P1; version 0.7.5; no new tool, parameter or service). `Services/ProcessJob.cs` wraps one
+  job object per call or job, created with `KILL_ON_JOB_CLOSE` — the server holds the only
+  handle, so a server that dies, even killed hard, takes every attached child with it — and
+  `BREAKAWAY_OK`, so a script's explicit `CREATE_BREAKAWAY_FROM_JOB` still leaves the job (plain
+  `Start-Process` children stay in it). `Services/OwnedProcess.cs`, shared by both services,
+  launches the process, assigns it, and is the single termination path for the timeout, the
+  backstop, the caller's cancel, `job cancel` and shutdown: `TerminateJobObject`, which also
+  reaches a grandchild whose parent has already exited (the tree kill misses it, experiment
+  P1-X2). It is a state machine that decides **once** between the script exiting on its own and
+  any kill source, so a kill that arrives after a normal exit does nothing. When the job object
+  cannot be created, or a still-running process cannot be assigned, the call is not failed: one
+  stderr warning names the Win32 error (never the command) and the call runs in **tree-kill
+  mode** (`Kill(entireProcessTree:true)`, as before), reported as `ProcessOwnership:"treeKill"`.
+  The ownership boundary: the server owns every process in the job; a descendant started between
+  `Process.Start` and the assignment, and every process of a tree-kill-mode call, are not owned.
+  The job-object family (`CreateJobObject`, `SetInformationJobObject`,
+  `AssignProcessToJobObject`, `TerminateJobObject`, `QueryInformationJobObject` and the
+  `JOBOBJECT_*` structs) joins `NativeMethods.txt`.
+- **`PSResult`, `JobInfo` and `JobOutput` report what a script left behind** (plan P1; additive,
+  PascalCase like the rest of the JSON). `OutputIncomplete` (omitted when false): a process the
+  script started still held stdout or stderr open when the 2 s drain ran out. `ChildrenLeftRunning`
+  (omitted when 0): the script exited on its own and left N live processes in its job, console
+  hosts (`conhost.exe`) not counted; they were detached, not killed (decision 1). The two are
+  independent: a child can hold the pipe, stay alive, or both. `ProcessOwnership` (omitted when
+  null): `"treeKill"` when the job object was unavailable, and then `ChildrenLeftRunning` is not
+  counted, so its absence means nothing. `CallId` (`PSResult` only, always written): `ps-<n>`,
+  unique per server process. The `powershell` and `job` descriptions say what each means.
+- **One timing record per `powershell` call and per job** (P8-D, plan P1). At `Information` under
+  the logger category `WindowsMcp.Timing` (stderr, both transports): `Timing <CallId> queueMs=…
+  execMs=… drainMs=… cleanupMs=… outcome=… outputIncomplete=… childrenLeftRunning=…`, from one
+  monotonic clock. `outcome` is `completed`, `timedOut`, `cancelled` or `failed` (a call
+  terminated by shutdown records `cancelled`); a job's record is keyed by its job id and its
+  outcome is the job's final state. A record never contains the command, the script path,
+  arguments, environment or output. `queueMs` includes the previous call's drain and cleanup,
+  because the gate is released only after both. Tests for this entry and the two below:
+  `OutputPumpTests`, `OwnedProcessTests`, `ProcessJobTests`, `HostLifetimeTests` (a server killed
+  hard over stdio, with and without a detached child), and the `DrainRaces`, `Lifecycle` and
+  `Round2` parts of `PowerShellServiceTests` and `JobServiceTests`, with the pipe-holding fixture
+  `tests/WindowsMcp.Tests/Assets/pipe-holding-fixture.ps1`.
+- **`file_search` gains `max_results`, `skipped` and `incomplete`; `file_edit` gains
+  `retainedBackup` and `note`** (WMCP-09, WMCP-02, plan P2; additive inside the 0.8.0 shape change
+  under *Changed*). `max_results` (1–10,000, default 1,000, range-checked on every call) caps a
+  name search. `skipped:{inaccessible, links, cloudOnly}` counts what the walk passed over.
+  `incomplete:{reason, candidatesExamined, bytesHashed}`, omitted when the pass was complete, says
+  which bound stopped it: `maxResults`, `candidateBudget` or `hashBudget`. `retainedBackup` (the
+  path) and `note` appear only when an edit kept the displaced original because another program
+  still had it open (see *Fixed*). New records `FileSearchResult`, `SearchSkips` and
+  `SearchCoverage` (`Models/FileSystemDtos.cs`), the trailing `FileEditResult.RetainedBackup`, and
+  `IFileSystemService.EnumerateAsync(root, pattern)`, a streamed, uncapped walk for `DiskService`.
+  Tests: `FileSystemServiceSearchTests`, `FileToolsTests`, `FileToolsTimeTests`,
+  `FileToolsTimeIntegrationTests`, `FileSystemServiceEditTests`, `FileToolsEditTests`,
+  `DiskServiceTests`, `DiskServiceUsageIntegrationTests`.
+- **`http_request` gains `max_bytes`, `BodyTruncated` and `BytesRead`; `scrape` gains
+  `DownloadTruncated` and `BytesRead`** (WMCP-07, plan P3 decision 4; additive). `max_bytes`
+  (1 KiB–64 MiB, default 4 MiB) is range-checked before anything is sent, as an
+  `ArgumentException` naming the range. `BodyTruncated` / `DownloadTruncated` say the body was
+  longer than the budget and was cut there; `BytesRead` is how many body bytes were read, at most
+  the budget. `DownloadTruncated` is distinct from `Truncated`, which still means the Markdown was
+  cut at `max_chars`. `IWebService.RequestAsync` takes `maxBytes` before its token;
+  `HttpResponseDto` and `ScrapeResult` gain the trailing fields (`Models/WebDtos.cs`).
+- **`watch` reports what it lost** (WMCP-06, plan P3; additive fields and entries). `poll` can
+  return three synthetic entries besides file events: `overflow` (the watcher's buffer
+  overflowed; `Message` set; the session keeps running), `dropped` (once, leading the batch, with
+  `Count` = events the ring dropped since the last poll) and `error` (the watcher failed;
+  `Message` says why). A `renamed` event carries `OldPath`. `list` shows each session's `Status`
+  (`ok`, `degraded` after an overflow, `failed` after an error), `Buffered`, `Dropped`,
+  `Overflows` and `LastError`. `WatchEvent` gains `OldPath`, `Message` and `Count`;
+  `WatchSession` gains `Status`, `Overflows` and `LastError` (`Models/WatchDtos.cs`). The `dropped`
+  entry is not counted against `max`, and a failed session's trailing `error` is not either, so a
+  poll can return `max`+2 entries. Tests for this entry and the P3 entries under *Changed* and
+  *Fixed*: `WebServiceBodyTests` (new), `WebServiceRequestTests`, `WebServiceScrapeTests`,
+  `WebToolsTests`, `WatchServiceTests`, `EventRingBufferTests`, `WatchToolsTests` (new), with new
+  endpoints in `Fixtures/LocalHttpServerFixture.cs`.
+- **`startup_report` lists kernel and file-system drivers: `Drivers`** (SVC-4, plan P5 decision 7;
+  additive, no new tool or service). `ServiceController.GetServices()` returns Win32 services
+  only, so drivers, a classic persistence point, never reached the report. The JSON gains
+  `Drivers`, an init-only member of `StartupReportDto` that defaults to empty, so every existing
+  key is unchanged; each `StartupDriverEntry` carries `Name`, `DisplayName`, `Status`,
+  `StartType`, `ImagePath`, `TargetExists`, `Trusted`, `Signer` and `ImageUnreadable`. Kept: Boot,
+  System, Automatic and Unknown start types. The new `IServiceControlService.ListDriversAsync`
+  reads `ServiceController.GetDevices()` with the start type from the registry's `Start` value
+  first, then the SCM (the SCM can report a boot driver as Manual), and adds every `Services` key
+  of `Type` 1 or 2 that is not loaded, with `Status:"NotLoaded"`: a driver written to the
+  registry since boot. `ImagePath` is normalised as the kernel reads it: `\SystemRoot`,
+  `System32\`, `\??\`, `\??\UNC\`, `\DosDevices\`, `\GLOBAL??\`, `\Device\HarddiskVolumeN` to
+  its drive letter, and a root-less path under `%windir%`; no value means
+  `System32\drivers\<name>.sys`. A path that is not fully qualified is never probed (it would
+  resolve against the server's own directory), and only an existing, readable image gets the
+  catalog-aware signature check. The text format gets a `Drivers` section after the services and
+  `drivers=N` in the counts line; the summary adds a `[driver] <name> -> <path>` line only for
+  `[UNREADABLE]`, `[MISSING]` or `[UNTRUSTED]`, so a clean box adds nothing but the count. CR and
+  LF in a driver's name, display name or path are flattened, so a registry value cannot forge a
+  report line (`Services/StartupReportService.cs`, `Startup/StartupReportRenderer.cs`,
+  `Models/StartupReportDtos.cs`). Tests: `ServiceControlServiceStartTypeTests`,
+  `ServiceControlServiceTests`, `StartupReportServiceTests`,
+  `StartupReportServiceIntegrationTests` (new), `StartupHelpersTests`, `StartupToolsTests`.
+- **`startup_report` resolves COM-handler scheduled tasks in the task principal's own context**
+  (SR-1, plan P7 with review item P7-A and decision 13; no new tool or service). A task such as
+  NGEN exposes a CLSID, not a program, so it was listed with no action path and the summary
+  skipped it, and a per-user `CLSID` override (COM hijacking, which COM honours over the machine
+  registration) could never be seen. `TaskSchedulerService.ListDetailedAsync` now fills six new
+  trailing, defaulted `ScheduledTaskDetailDto` fields: `ActionKind` (`exec`, `comHandler`,
+  `other` or null), `ComClassId` (braced, upper case), `ComData`, `PrincipalSid` (the user or
+  group account through `NTAccount.Translate`, cached per account; `LocalSystem`,
+  `LocalService` and `NetworkService` mapped directly; null when it does not translate),
+  `PrincipalIsGroup` (a `GroupId` or a Group logon) and `RunsElevated` (RunLevel Highest). The new
+  `Startup/ComHandlerResolver.cs` reads HKLM and `HKEY_USERS` only, **never the server's own
+  HKCU**: for a user principal, the principal's 64-bit classes (`HKU\<sid>_Classes`, or
+  `HKU\<sid>\Software\Classes` for the three service accounts), then the machine's 64-bit
+  classes, then the 32-bit view; `InprocServer32` before `LocalServer32`. Only machine-wide
+  environment variables are expanded, and a bare file name is looked up in the system folder. A
+  group principal checks every loaded `HKU\<sid>_Classes` hive it can read; `CheckedProfiles`
+  counts them, and profiles that are not loaded are not checked. Each COM task entry gains
+  `ComClassId` and `ComResolution` (`Source` `user`/`machine`/`unresolved`, `RegistryView`,
+  `Certain`, `Reason`, `Candidates`, `MachineCandidate`, `CheckedProfiles`; new `ComCandidate`
+  records with `Source`, `Sid`, `Path`, `Exists`, `Trusted`, `Signer`), `ActionPath` is the
+  effective handler, and `ActionArguments` is `(COM handler {id})`. **No trust verdict when the
+  effective handler is uncertain:** an unloaded or unreadable profile, no SID, an elevated task
+  with a per-user registration, a group with a per-user override or an unreadable loaded hive,
+  TreatAs/AutoTreatAs redirection (reported, not followed), a host binary (`mscoree.dll`,
+  `scrobj.dll`, `rundll32.exe`), a per-user environment variable or a relative path in the
+  registration, or a 32-bit-only `LocalServer32` give `Certain:false`, `Trusted` and `Signer`
+  null, and the candidates' own verdicts only under `ComResolution`. A class hosted by an AppID or
+  a packaged COM class is unresolved and uncertain; a 32-bit-only `InprocServer32` (it cannot load
+  in the 64-bit task host) and an unregistered CLSID are unresolved. A COM task is listed when it
+  has a Logon or Boot trigger, when its handler is unresolved, or when a located candidate is
+  missing. The text section prints `[unverified: <reason>]` in place of the target and trust flags
+  (`Services/TaskSchedulerService.cs`, `Services/StartupReportService.cs`,
+  `Models/FileSystemDtos.cs`, `Models/StartupReportDtos.cs`). Tests: `ComHandlerResolverTests`,
+  `ComHandlerResolverReviewTests` and `ComHandlerResolverRegistryReaderTests` (all new, over
+  `ComFakes.cs`), `TaskSchedulerServiceTests`, `StartupReportServiceTests`,
+  `StartupReportServiceIntegrationTests`.
+- **`startup_report`'s flagged entries carry a severity: `Flagged`** (SR-2, plan P7 decision 8;
+  additive). The JSON gains `Flagged`, an init-only member of `StartupReportDto` that defaults to
+  empty: one `FlaggedEntry` per summary line with `Kind`, `Line`, `Tag` (`UNTRUSTED`, `MISSING`,
+  `UNREADABLE` or `UNVERIFIED`), `Path` and `Severity` (`High`, `Medium` or `Low`). The rules are
+  `StartupFlags.Classify` in the new `Startup/StartupFlags.cs`: **High** is an untrusted target
+  outside Windows and Program Files, and any untrusted driver, Winlogon, AppInit or IFEO
+  `Debugger` entry; **Medium** is untrusted under Windows or Program Files, or missing outside
+  Windows; **Low** is missing under Windows, `[UNREADABLE]` or `[UNVERIFIED]`. The user-writable
+  folders under Windows (`Temp`, `Tasks`, `tracing`, `System32\Tasks`,
+  `System32\spool\drivers\color`, `SysWOW64\Tasks`) count as outside it, `..` segments are
+  normalised before the folder test, the match is case-insensitive and never a prefix of a
+  longer name, and a command line is ranked by its executable. An uncertain COM handler whose
+  inspected candidate is itself untrusted or missing is flagged at that candidate's tier with a
+  note (that a per-user override was not checked, or which SID's registration it is), not as
+  `[UNVERIFIED]`. Tests: `StartupFlagsTests`, `StartupFlagsReviewTests`,
+  `StartupReportRendererTests` (all new), `StartupHelpersTests`, `StartupReportServiceTests`.
+- **One desktop interaction at a time: `IDesktopCoordinator`** (P4-A, plan P4 decision 12; still
+  71 tools, one new service, 41 → 42 singletons; closes parity D-28). Client A could focus an
+  editor, client B a terminal, and A's keystrokes then landed in the terminal; nothing ordered two
+  callers' input, focus changes or held keys. The new `Services/DesktopCoordinator.cs` singleton,
+  registered in `Hosting/WindowsMcpHost.AddWindowsMcp` and so shared by both transports, grants
+  one lease at a time in strict arrival order (an explicit `TaskCompletionSource` queue, not
+  `SemaphoreSlim`). Every tool call that changes focus or the foreground, or injects input, holds
+  it for its **whole** call, its focus step, settle and observation included: `click`, `drag`,
+  `hover`, `type`, `key`, `shortcut`, `scroll`, `multi_select`, `multi_edit`, `interact_element`,
+  `file_dialog`, `focus`, `switch_to_window`, `launch`, `start_process`, `power_action`, `window`
+  `minimize`/`maximize`/`restore`/`close`/`move`/`resize`/`set_bounds`, `clipboard` `set`, and a
+  whole `sequence`. They are marked with the new `[DesktopAction]` attribute
+  (`Tools/DesktopActionAttribute.cs`). Observations (`snapshot`, `screenshot`, `find_element`,
+  `wait_for`, `clipboard` `get`, …) take none and stay concurrent. A call that already holds the
+  lease gets a nested no-op one (an `AsyncLocal`), so `sequence` steps never wait on their own
+  batch. A queued call honours its token and waits at most 30 s, then fails with a caller-facing
+  `TimeoutException`: `the desktop is busy with another call (<action>, running for N s); nothing
+  was performed. …`. Every argument refusal that needs no lookup runs **before** the lease, so a
+  bad call comes back at once instead of queueing. The lease is released after the tool's own key
+  and button releases, on success, failure, cancellation and takeover. **Not across calls, by
+  decision:** a `focus` in one call does not protect a `type` in the next; the `focus`/`sequence`
+  `[Description]`s and the server instructions (`Hosting/ServerInstructions.cs`, still under 2 000
+  characters) say to put dependent steps in one `sequence`. New `IDesktopCoordinator`
+  (`AcquireAsync(action, ct)` → `DesktopLease`, `Models/DesktopLease.cs`); the tool classes that
+  act take it as an optional constructor argument. Tests: `DesktopCoordinatorTests`,
+  `PreLeaseValidatorTests` (both new), `SequenceToolsTests`, `ObservationToolsTests`.
+- **`sequence` runs `focus` and `switch_to_window` steps** (P4-A; the allowlist grows from 10 to 12
+  tools). The focus change the input steps depend on can now be in the same batch, under the same
+  lease. A `focus` or `switch_to_window` step whose window did not become the foreground stops the
+  batch (`stoppedBy:"focus"` or `"switch_to_window"`, error `… activation failed; '<title>' did
+  not become the foreground window, so the remaining steps were not run.`), so no later input
+  lands in the wrong window; one that throws (no window matching) is `stoppedBy:"error"` with the
+  error prefixed `activation failed for <hwnd N | 'title'>: `. `hwnd` binds as a JSON whole number
+  (`long`). A `SequenceTools` built without the window services refuses an activation step at
+  parse (`Tools/SequenceSteps.cs`, `Tools/SequenceTools.cs`). Tests: `SequenceToolsTests`,
+  `SequenceStepsTests`, `SequenceSurfaceTests`, `SequenceServedTests`.
+- **`type` reports `clipboardNote`, and its paste keeps the clipboard out of history** (WMCP-04,
+  plan P4; additive). `TypeResult` gains a trailing, defaulted `ClipboardNote`: why the clipboard
+  was not borrowed or not put back (`clipboard held non-text content; typed instead of pasting`,
+  `clipboard holds protected content; typed instead of pasting`, `clipboard text could not be
+  read; typed instead of pasting`, `the clipboard changed during the paste; left as is`, an open
+  or restore failure), null otherwise. **Privacy:** the text the paste puts on the clipboard, and
+  the previous text it puts back, carry the three Windows clipboard-history exclusion formats —
+  `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 and
+  `CanUploadToCloudClipboard` = 0, each a zeroed DWORD — so neither is added to clipboard history
+  (Win+V), synced to the cloud clipboard or passed to clipboard monitors that honour them, and a
+  restore does not add the user's text to history a second time. The `clipboard` tool's `set` does
+  not add them. New `IClipboardService` members `SequenceNumber`, `HoldsOnlyText`, `IsEmpty`,
+  `BorrowForPaste` → `ClipboardLease?` and `ReturnAfterPaste` → `ClipboardReturn`
+  (`Models/ClipboardDtos.cs`), over the internal `IClipboardNative` seam
+  (`Services/IClipboardNative.cs`). Tests: `ClipboardServiceTests` (Unit over
+  `FakeClipboardNative`; the real-clipboard rows are `UIAutomation`), `ClipboardStationTests`
+  (new, Integration: the real Win32 borrow and return in a child process on a private window
+  station), `InputServiceTypeTests`.
 
 ### Changed
 
@@ -1523,17 +1745,297 @@
   rather than kept alongside: two solution files in the root make a bare `dotnet build` fail with
   `MSB1011`. CI (`ci.yml`) and `ServerInfoTests.RepoRoot()` (which located the repo by the `.sln`)
   now look for the `.slnx`.
+- **The stdio host no longer reads the command line** (H-3, plan P6). `Program.RunStdioAsync`
+  passed `args` to `Host.CreateApplicationBuilder(args)`, so a stray `--Logging:...` or other
+  configuration-style argument could reconfigure the host behind `ServerOptions`. The builder is
+  now created with no arguments (in `WindowsMcpHost.BuildStdioHost`), as the HTTP host already
+  was: `ServerOptions.Parse` is the only command-line reader on both transports.
+- **Version 0.7.4** (`Directory.Build.props` and `.claude-plugin/plugin.json`).
+- `todo.md` now points at `docs/plans/README.md` (P1 to P8) for the open review findings and the
+  remaining items; the plugin-delivery, `ruff`-hook and stdio-seam entries closed with P6, and the
+  two `startup_report` items moved to P7.
+- **A normal exit returns at most 2 s after the script exits** (plan P1, behaviour change). A
+  `powershell` call or job whose script started a process that still holds the output pipe used
+  to wait for that process; it now returns (or reaches its final state) after the 2 s drain with
+  `OutputIncomplete:true` and the output read so far, and the process keeps running.
+- **The job limit counts starting jobs** (WMCP-01, plan P1, behaviour change). A start whose
+  process is still launching holds one of the 8 slots, and the count in `Job limit reached (N
+  running, max 8)` includes it.
+- **Children still attached to a call die with the server** (WMCP-10, plan P1, behaviour change).
+  Before, a server that exited or was killed left them orphaned. Processes reported in
+  `ChildrenLeftRunning` were detached and are not touched; neither are the processes of a
+  tree-kill-mode call. A script's explicit `CREATE_BREAKAWAY_FROM_JOB` still works, as before.
+- **Shutdown refuses new work and terminates what is in flight** (WMCP-10, plan P1, behaviour
+  change). A `powershell` call that reaches the launch after shutdown began is refused with `The
+  server is shutting down; the call was not started.`, and one that shutdown terminated returns
+  with `The server is shutting down; the call was terminated.` last in `Errors`. A job start that
+  loses to shutdown gets `The server is shutting down; the job was not started.`; one that
+  launched but registered only after shutdown's 5 s wait gets `The server is shutting down; the
+  job was started and then terminated.`
+- **`job cancel` returns `false` once the script has exited on its own** (plan P1, behaviour
+  change, decision 1), even while the job is still `running` through its drain: what the script
+  left running is not the job's to kill. Likewise a caller's cancel that arrives during the drain
+  after a normal exit returns the completed result instead of killing anything.
+- **Version 0.7.5** (plan P1; `Directory.Build.props` and `.claude-plugin/plugin.json`).
+- **`file_search` without `content` returns an object, not a bare array** (WMCP-09, plan P2
+  decision 1, breaking: hence 0.8.0). The reply is `{hits:[{Path, Size, Modified}], truncated,
+  maxResults, skipped:{inaccessible, links, cloudOnly}, incomplete?}`; the hits keep their
+  PascalCase records. At most 1,000 hits are returned by default, with `truncated:true` past the
+  cap (it was unbounded: e2e FILE_SEARCH-06).
+- **Both `file_search` modes share one walk** (WMCP-09, plan P2; closes parity D-74). The name
+  search used `Directory.EnumerateFiles(…, AllDirectories)`, which failed outright on the first
+  folder it could not list and descended into junctions. Now a folder that cannot be listed is
+  skipped and counted under `inaccessible`; junctions and directory symlinks are not entered and
+  file symlinks are not returned (`links`); cloud-only files are counted, never downloaded
+  (`cloudOnly`). A root, or a folder named in the pattern, that cannot be opened is still refused
+  (`UnauthorizedAccessException` or `DirectoryNotFoundException` naming it). A name-mode pattern
+  may still name a folder under `root` (`sub\*.txt`); a rooted pattern or one containing `:` is
+  refused, in both modes; `.` means every file. The content search uses the same walk and keeps
+  refusing a folder in `pattern` (`Services/FileSystemService.cs`, `Walk`).
+- **`find_duplicates` hashes with SHA-256 within three bounds** (WMCP-09, plan P2-B), replacing
+  MD5. The walk holds at most 250,000 candidates, then at most 4 GiB is hashed (a size group cut
+  short contributes nothing), then whole groups are returned up to `max_results`: a group that does
+  not fit is skipped, and later groups are still returned. Each candidate's attributes are read
+  again just before it is hashed, so one that became a link or cloud-only since the walk is
+  counted, not followed or downloaded. Hashing is cancellable per 64 KiB buffer.
+- **`modified_since` is ISO 8601 only, and a value without an offset is local time** (WMCP-05,
+  plan P2 decision 3, behaviour change; closes parity D-78). Accepted: ISO 8601 / RFC 3339,
+  `yyyy-MM-dd[(T|t| )HH:mm[:ss[(.|,)f]]][Z|z|±HH|±HHmm|±HH:mm]` — RFC 3339's lowercase `t` and
+  `z` and ISO 8601's comma decimal (`10:00:00,5`) included. US-style and other non-ISO forms such
+  as `12/01/2026`, `2026/12/01` or `Dec 1` are refused. `T24:00` (exactly; `24:01` is refused) is
+  00:00 the next day. An offset or `Z` is that instant, and a date alone with one
+  (`2026-12-01-05:00`) is midnight at that offset. No offset is this host's local time (it was
+  read as UTC by accident). A date alone or `T24:00` without an offset is the start of that local
+  day; in a zone that skips midnight at the spring-forward change (Chile's Pacific SA Standard
+  Time, Cuba) that is the end of the gap, not a refusal. An explicit local time in the gap is
+  refused, and one in the fall-back hour means the earlier instant. The cutoff reaches the service as `DateTimeKind.Utc` (anything else is an
+  `ArgumentException`) and is inclusive in both modes (`FileTools.ParseCutoffUtc`).
+- **`disk_inspect` `usage`, `file_types` and `stale` stream the walk** (WMCP-09, plan P2). They
+  call `IFileSystemService.EnumerateAsync` instead of `SearchAsync`, so no search cap applies and
+  no hit list is held. Folders that cannot be listed, links (junctions, directory and file
+  symlinks) and cloud-only files are left out of the totals (before, one unlistable folder failed
+  the call), and a root that cannot be opened is refused; the `disk_inspect` description says so.
+  `stale` returns the 1,000 oldest files, oldest first; it was unbounded (about 9 MB for
+  `C:\Program Files`). Files with the same write time are ordered by path, so which ones survive
+  the 1,000 cut, and their order, is the same on every run (`Services/DiskService.cs`,
+  `StaleOrder`).
+- **Version 0.8.0** (plan P2; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `file_search` shape change.
+- **`watch poll` of an unknown or stopped id is an error, not `[]`** (WMCP-06, plan P3 decision 5,
+  **behaviour change**). It throws a caller-facing `KeyNotFoundException`: `No watch session '<id>'
+  (it was never started, or it was stopped).` followed by the open ids, or `No sessions are open.`
+  Before, it answered `[]`, exactly like an idle session, so a dead session looked healthy. A
+  client that polled after `stop` must stop doing so. `watch stop` of an unknown id still returns
+  `{stopped:false}`.
+- **At most 32 watch sessions are open at once** (WMCP-12, plan P3 decision 6, behaviour change; a
+  constant, not a flag). Failed sessions count until they are stopped. A start past the cap is
+  refused with an `InvalidOperationException` naming the open ids, the failed ones separately,
+  and `watch stop`. Admission is atomic: the check and the add are one lock, the watcher is built
+  outside it and disposed when the start is refused, and a start that fails takes no slot.
+- **`http_request` bodies over 4 MiB are cut by default, and `scrape` reads at most 8 MiB of
+  HTML** (WMCP-07, plan P3 decision 4, behaviour change). Both read the body as a stream into one
+  private buffer capped at the budget plus one byte (the extra byte tells "exactly the budget"
+  from "more"); a `Content-Length` past the budget is not refused up front, it is read to the
+  budget. Peak allocation for the body is about 3× the budget with a declared length and about 5×
+  without one. The 100 s fetch budget covers the body read (`WebService.ReadBodyAsync`).
+- **`watch` watchers use a 64 KiB buffer** (`InternalBufferSize`; was the 8 KiB default), and a
+  watcher error is classified by what Windows raised (experiment P3-X1): an overflow keeps the
+  watcher running (`degraded`); anything else (deleting the watched directory or its parent
+  raises `Win32Exception` "Access is denied") fails the session and disposes its watcher. Renaming
+  or moving the watched directory raises nothing, so `poll` and `list` compare the final path of
+  the server's own handle on it with the one read at the start, and a move fails the session the
+  same way. A failed session stays listed until stopped, and every later `poll` of it ends with
+  its `error` entry (`Services/WatchService.cs`).
+- **Version 0.9.0** (plan P3; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `watch poll` behaviour change and the new body budgets.
+- **`service start`/`stop` refusals now carry the Windows reason and the state the service is in
+  now** (SVC-1, plan P5; **behaviour change** in the error text). The SCM's `Cannot start service
+  X on computer '.'` hid the reason; a refusal is now the `InvalidOperationException` `Could not
+  <verb> service 'X': <Windows reason>. It is now <state>.` The control request is bounded at
+  15 s and by the caller's token, then the status is polled every 250 ms for up to 15 s on a
+  monotonic clock; a failed status read is retried until the deadline, and one denied
+  (Win32 error 5) is answered from the service list, then the driver list. A start that goes
+  `StartPending` and then `Stopped` fails at once instead of after 15 s. Cancelling a start or
+  stop returns at once and leaves a request already sent in flight.
+- **`service stop` no longer stops dependent services** (plan P5; **behaviour change**). It used
+  `ServiceController.Stop()`, which first stops every running dependant itself, each with its
+  own 30 s wait outside the deadline and the token. It is now `Stop(stopDependentServices:
+  false)`: a service with running dependants is refused by the SCM (error 1051), the refusal says
+  so, and nothing is stopped.
+- **`service restart` refuses a Disabled service, and every failure says what state it left**
+  (SVC-2, plan P5; **behaviour change**). A Disabled service (SCM start type, else the registry's)
+  is refused before anything is sent, since its start would fail after the stop. Every other
+  failure ends with a fresh read of the service's state (or that it could not be read), so a
+  service left stopped is reported as stopped. Once the restart is past that check, the stop, the
+  stop wait, one start attempt and its wait run to completion on their own 15 s bounds even if the
+  caller cancels; the cancellation is honoured after them as an `OperationCanceledException`. The
+  `service` `[Description]` says all of this.
+- **Version 0.10.0** (plan P5; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `service` behaviour changes and the `startup_report` `Drivers` section.
+- **`startup_report`'s summary groups the flagged entries by severity** (SR-2, plan P7 decision
+  8; **behaviour change** in the summary text). `== Flagged: untrusted or missing target (n) ==`
+  is now `== Flagged (H high, M medium, L low) ==`, followed by `-- High (n) --`,
+  `-- Medium (n) --` and `-- Low (n) --` (every heading always appears), each line keeping its
+  text, its tag and its order within the tier. COM-handler tasks now appear in it (see *Added*),
+  tagged `[UNTRUSTED]`/`[MISSING]` when resolved, `[UNREADABLE]` when unresolved (with the
+  reason) and `[UNVERIFIED: <reason>]` when uncertain. The summary ranks from the entries
+  themselves, so a DTO without `Flagged` renders the same (`Startup/StartupReportRenderer.cs`).
+- **`StartupTaskEntry.Trusted` is `bool?`** (SR-1, plan P7; **type change**). It is `null`, with
+  `Signer` null, exactly for a COM-handler task whose effective handler is uncertain (and for an
+  AppID-hosted or packaged class), and serializes as `"Trusted": null`; an exec task and every
+  other entry type still write `true` or `false`. The `startup_report` `[Description]` states the
+  tiers, `[UNVERIFIED: reason]`, the null verdict and that `CheckedProfiles` covers only loaded,
+  readable profiles.
+- **Version 0.11.0** (plan P7; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  summary layout change and the `Trusted` type change.
+- **`type`'s `clipboardRestored` is `null` when the clipboard was not borrowed** (WMCP-04, plan
+  P4; **meaning change**). It was `false` both for "the clipboard held no text" and for "the
+  restore failed". Now `true` means the clipboard holds what it held before the paste (or is empty
+  again), `false` means it does not and `clipboardNote` says why, and `null` means no paste
+  borrowed it. A clipboard holding an image, files, rich text, text someone else marked as
+  protected, or unreadable text is **not borrowed**: the text is typed key by key instead (slower
+  for long text) and `method` is `keys`. That keyed fallback types like keys mode (`\n` as Enter,
+  `\t` as Tab, `pace_ms` apart). The `type` `[Description]` states the `null` meaning, that
+  non-text, protected or unreadable clipboard content is never borrowed, that a value copied during
+  the paste is kept, and that the paste text is kept out of clipboard history and cloud sync; the
+  `sequence` `[Description]` says a value the step's tool would refuse is refused at parse.
+- **New bounds on input parameters** (plan P4 review F4; **behaviour change**; closes parity D-50).
+  `type` `pace_ms` must be 0–1000 (`pace_ms must be between 0 and 1000, got N`; it was "0 or
+  more"), `hover` `duration_ms` 0–10000 (a negative value used to be accepted), and `scroll`
+  `amount` -100 to 100 notches (`int.MinValue` refused). `drag` refuses `button:"middle"` at the
+  tool, before anything is resolved.
+- **Argument refusals come before the desktop lease, and some messages changed** (plan P4 review
+  F7). A refused call returns at once even while another call holds the desktop. Callers may see:
+  `scroll` checks the direction before `shift_wheel`, and the message is now `Invalid direction:
+  '<d>'; expected up|down|left|right`; `start_process` with a null or blank `command` is refused
+  naming `command`; a null `action` on `interact_element` or `power_action` is an
+  `ArgumentException` (it was a masked fault). `PowerService` builds its action list and its
+  dispatch from one table (`PowerService.CheckAction`).
+- **`sequence` checks every step's values before step 0** (plan P4 review N4). Each step's bound
+  arguments go through that tool's own refusals (`InputTools.CheckClick`/`CheckType`/`CheckKey`/
+  `CheckScroll`/`CheckDrag`, `UIAutomationService.CheckInteract`), so `pace_ms:5000` or an unknown
+  `direction` in step 3 refuses the batch with `steps_json[3]: <tool>: <the tool's message>` and
+  nothing is performed.
+- **Version 0.12.0** (plan P4; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `clipboardRestored` meaning change, the new parameter bounds and the desktop lease.
 
 ### Removed
 
+- **The Python-era `ruff` PostToolUse hook** (H-1, plan P6, decision 11). `.claude/settings.json`
+  ran `ruff format` / `ruff check` on every Edit and Write — a process spawned per edit that did
+  nothing to a `.cs` file. The PreToolUse sensitive-file guard drops its `pypi_key` pattern and
+  keeps `token` and `.env`.
+- **The binaries tracked under `scripts/dist/`** (H-4, plan P6, decision 9: `WindowsMcp.exe`,
+  `aspnetcorev2_inprocess.dll`, `libSkiaSharp.dll`) are untracked and the folder is in
+  `.gitignore`. History is not rewritten. The release exe is `bundle/WindowsMcp.exe`, also
+  gitignored.
 - **The Node dev utilities under `tools/`** (`create-dependency-graph`, `chunking-for-files`,
   `compress-for-context`). They predate the C# rewrite, nothing in the build, tests, scripts or
   docs used them, and their output was already removed on 2026-09-04; their three npm lockfiles
   were the only JavaScript dependencies left in the repo. The code stays in git history
   (last at `09c7b39`).
+- **`PowerShellService.Pump`, `HarvestAsync` and `HarvestGrace`, and
+  `PowerShellServiceHarvestTests`** (internal, plan P1). C-6's timeout-only harvest is replaced by
+  the shared `OutputPump` and its bounded drain on every exit path (see *Fixed*); its tests moved
+  to `OutputPumpTests` and the `DrainRaces` parts of `PowerShellServiceTests` and
+  `JobServiceTests`.
 
 ### Fixed
 
+- **A process left holding the output pipe no longer holds the call, the gate or the job slot**
+  (WMCP-03, plan P1). Both services read stdout and stderr to end of stream after the script
+  exited, and only the foreground timeout path was bounded, so a child that inherited the pipe
+  (`start /b`, MSBuild node reuse, a dev server) kept a `powershell` call — and the serialization
+  gate every PowerShell-backed tool shares — waiting until it exited, and kept a job `running`
+  with its slot taken. The new `Services/OutputPump.cs`, used by both services, drains every exit
+  path (normal exit, timeout, backstop, shutdown) for at most 2 s (`OutputPump.DefaultGrace`)
+  after the script exits; the caller's own cancel does not wait at all. When the drain gives up,
+  the pump switches to discard: it keeps reading to end of stream without appending, so a child
+  left running never blocks on a full pipe, and closes our end at end of stream. A normal exit
+  detaches what the script left running from the job **before** the drain, so neither a late
+  kill source nor a server death during the drain can reach it.
+- **Concurrent job starts can no longer exceed the 8-job limit** (WMCP-01, plan P1). The limit
+  counted only registered jobs, so a burst of starts could all pass the check before any of them
+  registered. `JobService.StartAsync` now admits and reserves in one critical section, and a
+  start that fails or is cancelled releases its reservation exactly once, with its process
+  terminated and its temp script deleted.
+- **Shutdown no longer misses a starting job or an in-flight call** (WMCP-10, plan P1). A launch
+  gate under each service's lock decides between launching and shutdown, so nothing launches
+  after `Dispose` begins. `PowerShellService.Dispose` and `JobService.Dispose` terminate every
+  in-flight call and running job through its `OwnedProcess` and wait up to 5 s, outside the lock
+  the calls need to finish; a job start still launching after that wait terminates itself. The
+  messages are under *Changed*.
+- **`file_edit` no longer overwrites a change another program makes during the edit** (WMCP-02,
+  plan P2; closes parity D-83). The change check compared only size and write time, so a
+  same-length write with the write time put back, or a write between the check and the swap, was
+  lost. Now:
+  - **Serialized.** Edits of one file are serialized in-process by a per-file lock. Its key is the
+    full path with the folder resolved through its final path, compared case-insensitively.
+  - **The change check** compares size, write time, file ID and a SHA-256 of the content against
+    the read, before the first replace and again after every retry. A brief exclusive holder or a
+    byte-range lock is retried after 50 ms and then 100 ms; after that the edit fails with
+    "… is in use by another program …; nothing was written".
+  - **The displaced original is deleted only if** an exclusive open
+    (`GENERIC_READ | DELETE`, `FILE_SHARE_READ`) re-hashes it as what was read. If another program
+    still holds it open, it is kept and returned as `retainedBackup` with a `note` ("Another
+    program still had the previous version open, so it was kept; anything that program writes to
+    it now goes to '<path>'.").
+  - **Another writer's content wins.** If the displaced file's content differs (another program
+    wrote during the edit), that content is put back at the path and ours is moved aside to
+    `~wmcp-<16 hex>.edit`. The `IOException` names both. If the path reappears meanwhile, nothing is
+    overwritten and all three files are named.
+  - **A displaced file that cannot be read is judged by its attributes.** When another program
+    holds it without read sharing, its ACL denies us read, or a byte-range lock stops the read, its
+    file ID, size and last-write time, read through an attributes-only open, are compared with what
+    the edit read. The file ID counts only on a volume that reports `FILE_SUPPORTS_OPEN_BY_FILE_ID`
+    (NTFS, ReFS): on FAT/exFAT the rename to the backup name can change it, so size and write time
+    alone decide there. All equal: it is kept and returned as `retainedBackup`. Any difference: it
+    is a conflict, handled as above. Nothing is reported only when the open says the file is gone:
+    not found (Win32 error 2 or 3), or error 5 with the NT status `STATUS_DELETE_PENDING` (read
+    through `RtlGetLastNtStatus`). Any other failure (an ACL denial, which is
+    `STATUS_ACCESS_DENIED`; a dropped share; a device not ready) keeps the backup and names it. The
+    first check that a backup exists, which used `File.Exists`, and the exclusive open's error 5
+    use the same rule. An edit never succeeds with an unreported backup holding another program's
+    change.
+  - **Long paths.** A backup path over 260 characters is opened in its extended-length form.
+- **Editing through another spelling of the name no longer renames the file** (plan P2).
+  `File.Replace` gives the result the destination's spelling, so `file_edit` on `a.TXT` renamed
+  `A.txt`, and a short (8.3) name replaced the long one. The replace now targets the name as the
+  folder stores it.
+- **A web fetch no longer holds an unbounded body in memory** (WMCP-07, plan P3). `scrape` and
+  `http_request` used `ReadAsStringAsync`, which buffered the whole response, however large. See
+  *Changed* for the budgets.
+- **A body that ends before its `Content-Length` is an error, not a short success** (WMCP-07,
+  plan P3). It is a caller-facing `IOException`: `The response from <url> ended early, before its
+  whole body arrived: …`.
+- **`scrape` of a page in `windows-1252` or another code page no longer fails** (plan P3). Bodies
+  are decoded by the `Content-Type` charset, then a byte-order mark, then UTF-8, with the code-page
+  encodings registered. An unknown or unusable charset (`utf-7` included) falls back to the mark,
+  then UTF-8, instead of failing the read. A multi-byte character split by the budget's cut is
+  dropped, never turned into U+FFFD.
+- **`http_request` is cancellable** (WMCP-07, plan P3). `WebTools.HttpRequest` now takes the
+  request's `CancellationToken` and passes it to `RequestAsync`; before, it passed none.
+- **A watcher that dies is no longer silent** (WMCP-06, plan P3). `FileSystemWatcher.Error` had no
+  handler, so a buffer overflow or a deleted watched directory just stopped the events, and the
+  next `poll` answered `[]`. See *Added* for the entries and fields, *Changed* for the behaviour.
+  `EventRingBuffer.Dropped` is now read under the ring's lock.
+- **A `service` start or stop that times out is no longer masked** (SVC-1, plan P5).
+  `ServiceController.WaitForStatus` throws `System.ServiceProcess.TimeoutException`, which
+  `ToolErrors` does not treat as caller-facing, so a 15 s timeout reached the client as `An error
+  occurred invoking 'service'`, and the token passed to `Task.Run` was never seen inside the wait.
+  The polled wait now throws a caller-facing `System.TimeoutException` naming the service, the
+  target state, the 15 s limit and the state it is in now (e2e SERVICE-08)
+  (`Services/ServiceControlService.cs`; tests `ServiceControlServiceWaitTests` (new),
+  `ProcessToolsTests`).
+- **`service status` agrees with `service list` for a service that denies status queries**
+  (SVC-3, plan P5). Opening the service needs `SERVICE_QUERY_STATUS`, so such a service was listed
+  but `status` failed with `Cannot open X service`. A describe denied with Win32 error 5 now
+  answers from the enumerated row (by service name, then display name); a name that is not
+  enumerated still rethrows the denial, never "not found" (`ServiceControlServiceStartTypeTests`).
+- **`startup_report`'s services section checks the right file for two `ImagePath` forms** (plan
+  P5). A fully quoted `ImagePath` with a space in it was cut at the space before the signature
+  check; it is now kept whole. A `\SystemRoot\…` path was checked as written, which resolves
+  nowhere; it is now checked at the path under the Windows directory (`StartupReportServiceTests`).
 - **`service list` no longer fails outright when one service's start type cannot be read, and
   `startup_report` no longer loses its services section with it.** The SCM start-type query needs
   `SERVICE_QUERY_CONFIG`, which some services' DACLs deny (McmSvc) and which fails for a service
@@ -1548,6 +2050,57 @@
   of `[UNTRUSTED]`. The `service` and `startup_report` descriptions say so
   (`Services/ServiceControlService.cs`, `Services/StartupReportService.cs`,
   `Startup/StartupReportRenderer.cs`).
+- **`startup_report` no longer calls a process with no readable path untrusted** (SR-2, plan P7).
+  With `includeProcesses:true`, a process whose image path could not be read (a protected process
+  under an unelevated server) was summarised `[UNTRUSTED]`; it is now `[process] <name> (path
+  unreadable)  [UNREADABLE]`, ranked Low. **Every flagged line is one line:** CR and LF were
+  flattened only in driver lines, and are now flattened in every flagged line and in the text
+  format's scheduled-task lines, so a registry value, file name or task definition cannot forge a
+  report line (`Startup/StartupFlags.cs`, `Startup/StartupReportRenderer.cs`).
+- **A long `type` no longer overwrites a value copied during its paste, or destroys non-text
+  clipboard content** (WMCP-04, plan P4). The paste read the clipboard's text, set its own, sent
+  Ctrl+V and put the old text back unconditionally: an image or file list on the clipboard was
+  replaced by text, and anything the user copied during the paste was overwritten. Now the paste
+  runs in two clipboard-open sessions (`ClipboardService.BorrowForPaste` / `ReturnAfterPaste`, on
+  Win32 directly), with the clipboard released between them for the target's Ctrl+V. The borrow
+  takes the clipboard only when it holds text or nothing (read up to the first NUL); a clipboard
+  carrying exclusion markers that are not exactly ours (a password manager's) is never borrowed.
+  The return restores only when the sequence number moved by at most 3 since our write (the
+  `CF_LOCALE`, `CF_TEXT` and `CF_OEMTEXT` that Windows synthesizes at our close, because we set
+  only `CF_UNICODETEXT`) **and** the clipboard still holds exactly our text; otherwise it is left
+  as is. A failed `RegisterClipboardFormat` for the markers is retried on the next use, not
+  cached. A paste cancelled before Ctrl+V sends no paste and returns the clipboard; after Ctrl+V
+  the 150 ms settle and the return always run (`Services/ClipboardService.cs`,
+  `Services/InputService.cs`).
+- **Input tools honour cancellation and always release what they hold** (WMCP-08, plan P4; closes
+  parity D-40). `drag`, `type`, `shortcut`, `scroll` and `hover` passed `CancellationToken.None`,
+  so a cancelled call ran to the end; six more tools — `multi_select`, `multi_edit`,
+  `interact_element`, `file_dialog`, `window` and `clipboard` — now take the request's token too.
+  The keyboard sink types one character at a time with the token checked before each and an
+  interruptible pace wait; `scroll` checks it between notches; `hover`'s dwell ends on cancel.
+  Held keys and buttons (modifiers, `multi_select`'s Ctrl, Shift for `shift_wheel`, the drag
+  button) are released in a `finally` on an uncancellable token. **A drag that does not reach its
+  destination** (cancelled, or a move that threw) moves the pointer back to the origin and releases
+  there, so nothing is dropped on the way — but only if the top-level window under the origin is
+  still the one recorded at button-down (`GetAncestor(WindowFromPoint(origin), GA_ROOT)`, review
+  R1; `WindowFromPoint` joins `NativeMethods.txt`). If a different window is there, or either check
+  fails, it does not go back: it sends `esc` (which ends an OLE drag loop whatever has the focus)
+  and releases where the pointer is. `esc` is also sent, best effort, if the move back throws. A
+  cancel after the pointer reached the destination releases there. Mouse input goes
+  through the new internal `IMouseSink` (`Services/IMouseSink.cs`, `SimulatorMouseSink`). Tests:
+  `InputServiceDragTests`, `InputServiceScrollTests`, `InputServiceHoverTests`,
+  `InputServiceShortcutTests`, `SimulatorKeyboardSinkTests`, `SimulatorMouseSinkTests` (all new),
+  `InputServiceTypeTests`, `InputServiceKeyHoldTests`, `InputToolsTests` and the other
+  `InputTools*Tests`.
+- **Known limits of P4** (not fixed): `esc`, when the drag does not go back (another window now
+  under the origin, a failed check or a failed move), goes to whatever window has the focus, and
+  the button is released where the pointer stopped; a drag cancelled between button-down and its
+  first move is a click at the origin; `launch`, `start_process` and a program that raises a UAC prompt can hold
+  the desktop lease while they run, so a queued call can reach its 30 s bound; a long text typed
+  key by key because the clipboard was not borrowed is slow; a delayed-render clipboard is treated
+  like a non-text one (typed, not borrowed); the +3 sequence threshold assumes the paste sets only
+  `CF_UNICODETEXT`. The attended acceptance steps (Paint and Notepad, a cancelled 5 s drag, two HTTP
+  clients) were **not run**; they are e2e rows TYPE-09 to TYPE-12, DRAG-09 and SEQUENCE-07.
 - **A redirect can no longer carry `scrape` or `http_request` to a private address** (the SSRF
   guard was one hop deep; recorded by C-5's review as pre-existing). The private-address check ran
   on the URL as given and `HttpClient` then followed redirects on its own, so a public page

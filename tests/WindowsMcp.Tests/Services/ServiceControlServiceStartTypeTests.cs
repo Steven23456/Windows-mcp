@@ -390,4 +390,437 @@ public class ServiceControlServiceStartTypeTests
         await act.Should().ThrowAsync<OperationCanceledException>();
         describes.Should().Be(0);
     }
+
+    // ---- P5 SVC-3: status agrees with list when the status query is denied ------------------
+    // describe opens the service with SERVICE_QUERY_STATUS; list takes Status from enumeration.
+    // A service whose DACL denies the first was listed but failed status with "Cannot open X".
+
+    [Theory]
+    [InlineData("Denied")]
+    [InlineData("denied")]          // GetServices() keys are case-insensitive
+    [InlineData("Denied Service")]  // ServiceController accepts a display name
+    [InlineData("DENIED SERVICE")]
+    public async Task Status_denied_falls_back_to_enumeration(string input)
+    {
+        var registryReads = new List<string>();
+        var svc = Make(Three,
+            n => throw ScmAccessDenied(n),
+            n => { registryReads.Add(n); return n == "Denied" ? 3 : null; },
+            describe: n => throw ScmAccessDenied(n));
+
+        var dto = await svc.GetStatusAsync(input);
+
+        dto.Name.Should().Be("Denied");
+        dto.DisplayName.Should().Be("Denied Service");
+        dto.Status.Should().Be("Running", "the status comes from the enumeration row, as list shows it");
+        dto.StartType.Should().Be("Manual", "the start type goes through the existing #58 fallback");
+        registryReads.Should().Equal(new[] { "Denied" }, "the fallback uses the enumerated service name, not the caller's input");
+    }
+
+    [Fact]
+    public async Task Status_denied_matches_service_name_before_display_name()
+    {
+        // "Beta" is one service's name and another's display name: the service name wins.
+        var rows = new[]
+        {
+            ("Alpha", "Beta", "Running"),
+            ("Beta", "Beta Service", "Stopped"),
+        };
+        var svc = Make(rows, _ => "Manual", _ => null, describe: n => throw ScmAccessDenied(n));
+
+        var dto = await svc.GetStatusAsync("Beta");
+
+        dto.Name.Should().Be("Beta");
+        dto.Status.Should().Be("Stopped");
+    }
+
+    [Fact]
+    public async Task Status_denied_and_not_enumerated_rethrows_the_denial()
+    {
+        var denial = ScmAccessDenied("Hidden");
+        var svc = Make(Three, _ => "Manual", _ => null, describe: _ => throw denial);
+
+        var ex = (await svc.Invoking(s => s.GetStatusAsync("Hidden"))
+            .Should().ThrowAsync<InvalidOperationException>()).Which;
+
+        ex.Should().BeSameAs(denial, "a denial is never turned into \"not found\"");
+        ex.Message.Should().NotContainEquivalentOf("not found");
+    }
+
+    /// <summary>Resolved ambiguity: if the fallback enumeration itself fails, the caller still hears the original denial.</summary>
+    [Fact]
+    public async Task Status_denied_and_enumeration_failing_rethrows_the_denial()
+    {
+        var denial = ScmAccessDenied("Denied");
+        var svc = new ServiceControlService(
+            () => throw new Win32Exception(1722, "The RPC server is unavailable"),
+            _ => throw denial,
+            _ => "Manual",
+            _ => null);
+
+        var ex = (await svc.Invoking(s => s.GetStatusAsync("Denied"))
+            .Should().ThrowAsync<InvalidOperationException>()).Which;
+
+        ex.Should().BeSameAs(denial);
+    }
+
+    [Fact]
+    public async Task Status_readable_by_describe_does_not_enumerate()
+    {
+        var enumerations = 0;
+        var svc = new ServiceControlService(
+            () => { enumerations++; return Three; },
+            n => DescribeFrom(Three, n),
+            _ => "Manual",
+            _ => null);
+
+        var dto = await svc.GetStatusAsync("Alpha");
+
+        dto.Status.Should().Be("Running");
+        enumerations.Should().Be(0, "the enumeration is a fallback, not a per-status cost");
+    }
+
+    [Fact]
+    public async Task Status_unexpected_describe_failure_does_not_fall_back()
+    {
+        var enumerations = 0;
+        var svc = new ServiceControlService(
+            () => { enumerations++; return Three; },
+            _ => throw new FormatException("not an SCM failure"),
+            _ => "Manual",
+            _ => null);
+
+        await svc.Invoking(s => s.GetStatusAsync("Alpha")).Should().ThrowAsync<FormatException>();
+        enumerations.Should().Be(0);
+    }
+
+    /// <summary>
+    /// Only ERROR_ACCESS_DENIED (5) falls back. "Does not exist" (1060), another SCM error, or an
+    /// SCM exception with no Win32 cause is rethrown as is: a service the enumeration happens to
+    /// list under that display name must not answer for a name the SCM says is unknown.
+    /// </summary>
+    [Theory]
+    [InlineData(1060)]  // ERROR_SERVICE_DOES_NOT_EXIST
+    [InlineData(1722)]  // RPC_S_SERVER_UNAVAILABLE
+    [InlineData(null)]
+    public async Task Status_describe_failure_other_than_access_denied_does_not_fall_back(int? win32)
+    {
+        var enumerations = 0;
+        var failure = win32 is null
+            ? new InvalidOperationException("Cannot open Alpha service on computer '.'.")
+            : new InvalidOperationException("Cannot open Alpha service on computer '.'.", new Win32Exception(win32.Value));
+        var svc = new ServiceControlService(
+            () => { enumerations++; return Three; },
+            _ => throw failure,
+            _ => "Manual",
+            _ => null);
+
+        var ex = (await svc.Invoking(s => s.GetStatusAsync("Alpha"))
+            .Should().ThrowAsync<InvalidOperationException>()).Which;
+
+        ex.Should().BeSameAs(failure);
+        enumerations.Should().Be(0, "only a denial is answered from the enumeration");
+    }
+
+    [Fact]
+    public async Task Status_denied_and_enumeration_failing_with_an_scm_error_rethrows_the_denial()
+    {
+        var denial = ScmAccessDenied("Denied");
+        var svc = new ServiceControlService(
+            () => throw new InvalidOperationException("Cannot open Service Control Manager on computer '.'."),
+            _ => throw denial,
+            _ => "Manual",
+            _ => null);
+
+        var ex = (await svc.Invoking(s => s.GetStatusAsync("Denied"))
+            .Should().ThrowAsync<InvalidOperationException>()).Which;
+
+        ex.Should().BeSameAs(denial);
+    }
+
+    // ---- P5 SVC-4: ListDriversAsync, the same per-entry fallback over GetDevices() ----------
+
+    private static readonly (string Name, string DisplayName, string Status)[] Drivers =
+    {
+        ("Tcpip", "TCP/IP Protocol Driver", "Running"),
+        ("LockedDrv", "Locked Driver", "Running"),
+        ("Beep", "Beep", "Running"),
+    };
+
+    /// <summary>
+    /// The registry-only driver seam (F1) is pinned to an empty list when the constructor has it, so
+    /// these rows never read the live registry's Services key; before F1 lands it is simply absent.
+    /// </summary>
+    private static ServiceControlService MakeWithDrivers(
+        Func<string, string> queryStartType,
+        Func<string, object?> readRegistryStart,
+        Func<IEnumerable<(string Name, string DisplayName, string Status)>>? enumerateDrivers = null)
+    {
+        Func<IEnumerable<(string Name, string DisplayName, string Status)>> services = () => Three;
+        Func<string, (string Name, string DisplayName, string Status)> describe = n => DescribeFrom(Three, n);
+        Func<IEnumerable<(string Name, string? DisplayName, int? Type, int? Start)>> noRegistryOnly = () => [];
+        return P5Seams.NewService(strict: false,
+            ("enumerate", services),
+            ("describe", describe),
+            ("queryStartType", queryStartType),
+            ("readRegistryStart", readRegistryStart),
+            ("enumerateDrivers", enumerateDrivers ?? (() => Drivers)),
+            ("enumerateRegistryDrivers", noRegistryOnly));
+    }
+
+    /// <summary>F1: the same, with the registry-only driver seam REQUIRED (a RED row until it exists).</summary>
+    private static ServiceControlService MakeWithRegistryDrivers(
+        Func<string, string> queryStartType,
+        Func<string, object?> readRegistryStart,
+        Func<IEnumerable<(string Name, string DisplayName, string Status)>> enumerateDrivers,
+        Func<IEnumerable<(string Name, string? DisplayName, int? Type, int? Start)>> enumerateRegistryDrivers)
+    {
+        Func<IEnumerable<(string Name, string DisplayName, string Status)>> services = () => Three;
+        Func<string, (string Name, string DisplayName, string Status)> describe = n => DescribeFrom(Three, n);
+        return P5Seams.NewService(strict: true,
+            ("enumerate", services),
+            ("describe", describe),
+            ("queryStartType", queryStartType),
+            ("readRegistryStart", readRegistryStart),
+            ("enumerateDrivers", enumerateDrivers),
+            ("enumerateRegistryDrivers", enumerateRegistryDrivers));
+    }
+
+    [Fact]
+    public async Task ListDrivers_returns_the_devices_not_the_services()
+    {
+        var svc = MakeWithDrivers(_ => "System", _ => null);
+
+        var result = await svc.ListDriversAsync();
+
+        result.Select(d => (d.Name, d.DisplayName, d.Status)).Should().Equal(Drivers);
+        result.Should().NotContain(d => d.Name == "Alpha" || d.Name == "Gamma");
+    }
+
+    [Theory]
+    [InlineData(0, "Boot")]
+    [InlineData(1, "System")]
+    [InlineData(2, "Automatic")]
+    [InlineData(null, "Unknown")]
+    public async Task ListDrivers_applies_the_start_type_fallback_per_entry(object? registryStart, string expected)
+    {
+        var svc = MakeWithDrivers(
+            n => n == "LockedDrv" ? throw ScmAccessDenied(n) : "Boot",
+            n => n == "LockedDrv" ? registryStart : null);
+
+        var result = await svc.ListDriversAsync();
+
+        result.Should().HaveCount(3, "one unreadable start type never fails the list");
+        result.Single(d => d.Name == "LockedDrv").StartType.Should().Be(expected);
+        result.Single(d => d.Name == "Tcpip").StartType.Should().Be("Boot");
+    }
+
+    [Fact]
+    public async Task ListDrivers_with_token_cancelled_throws_before_enumerating()
+    {
+        var enumerations = 0;
+        var svc = MakeWithDrivers(_ => "Boot", _ => null, () => { enumerations++; return Drivers; });
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await svc.Invoking(s => s.ListDriversAsync(cts.Token)).Should().ThrowAsync<OperationCanceledException>();
+        enumerations.Should().Be(0);
+    }
+
+    // ---- P5 review F1: a driver's start type is decided by the registry ---------------------
+    // The SCM reports 52 drivers on the dev box as Manual whose registry Start is 0 (stornvme and
+    // others the boot loader loads before the SCM exists); SCM-first dropped them from
+    // startup_report as "Manual". For drivers the registry's Start value is read first.
+
+    [Theory]
+    [InlineData(0, "Manual", "Boot")]
+    [InlineData(1, "Manual", "System")]
+    [InlineData(2, "Manual", "Automatic")]
+    [InlineData(3, "Boot", "Manual")]
+    [InlineData(4, "Manual", "Disabled")]
+    public async Task ListDrivers_start_type_comes_from_the_registry_before_the_scm(int registryStart, string scm, string expected)
+    {
+        var svc = MakeWithDrivers(
+            n => n == "LockedDrv" ? scm : "System",
+            n => n == "LockedDrv" ? registryStart : null);
+
+        var result = await svc.ListDriversAsync();
+
+        result.Single(d => d.Name == "LockedDrv").StartType.Should().Be(expected,
+            "the registry Start value decides a driver's start type; the SCM is only the fallback");
+        result.Single(d => d.Name == "Tcpip").StartType.Should().Be("System", "no registry value: the SCM answers");
+    }
+
+    [Fact]
+    public async Task ListDrivers_keeps_a_demoted_boot_driver_as_boot()
+    {
+        // stornvme on the dev box: registry Start=0, SCM StartType=Manual, Stopped.
+        var svc = MakeWithDrivers(
+            _ => "Manual",
+            n => n == "stornvme" ? 0 : null,
+            () => new[] { ("stornvme", "Microsoft NVM Express Storage Driver", "Stopped") });
+
+        var result = await svc.ListDriversAsync();
+
+        result.Should().ContainSingle().Which.Should().Be(
+            new WindowsMcp.Abstractions.Models.ServiceDto("stornvme", "Microsoft NVM Express Storage Driver", "Stopped", "Boot"));
+    }
+
+    /// <summary>
+    /// F1 fallback: the registry value is absent, unreadable, out of range or not a DWORD, so the
+    /// SCM's answer stands. Resolved ambiguity: "unreadable" includes a value that is not one of the
+    /// five start types (the old registry fallback treated those as unknown too).
+    /// </summary>
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("out-of-range")]
+    [InlineData("string")]
+    [InlineData("unauthorized")]
+    [InlineData("security")]
+    [InlineData("io")]
+    public async Task ListDrivers_falls_back_to_the_scm_when_the_registry_start_is_absent_or_unreadable(string kind)
+    {
+        Func<string, object?> registry = kind switch
+        {
+            "absent" => _ => null,
+            "out-of-range" => _ => 7,
+            "string" => _ => "2",
+            "unauthorized" => _ => throw new UnauthorizedAccessException("denied"),
+            "security" => _ => throw new SecurityException("Requested registry access is not allowed."),
+            _ => _ => throw new IOException("The specified registry key is marked for deletion."),
+        };
+        var svc = MakeWithDrivers(_ => "System", registry);
+
+        var result = await svc.ListDriversAsync();
+
+        result.Should().HaveCount(3);
+        result.Should().OnlyContain(d => d.StartType == "System");
+    }
+
+    [Fact]
+    public async Task ListDrivers_neither_registry_nor_scm_is_unknown()
+    {
+        var svc = MakeWithDrivers(n => throw ScmAccessDenied(n), _ => null);
+
+        var result = await svc.ListDriversAsync();
+
+        result.Should().OnlyContain(d => d.StartType == "Unknown");
+    }
+
+    /// <summary>F1 is drivers only: Win32 services keep SCM-first, and the registry is not read when the SCM answers.</summary>
+    [Fact]
+    public async Task List_services_still_ask_the_scm_first()
+    {
+        var registryReads = 0;
+        var svc = Make(Three, _ => "Manual", _ => { registryReads++; return 0; });
+
+        var result = await svc.ListAsync();
+
+        result.Should().OnlyContain(s => s.StartType == "Manual");
+        registryReads.Should().Be(0);
+    }
+
+    // ---- F1: registry-only drivers (Type 1 or 2, absent from GetDevices) --------------------
+
+    [Fact]
+    public async Task ListDrivers_adds_registry_only_kernel_and_file_system_drivers()
+    {
+        var starts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Tcpip"] = 0,
+            ["Ghost"] = 2,
+            ["GhostFs"] = 0,
+        };
+        var svc = MakeWithRegistryDrivers(
+            n => n == "Tcpip" ? "Boot" : throw new InvalidOperationException($"Service {n} was not found on computer '.'.", new Win32Exception(1060)),
+            n => starts.TryGetValue(n, out var s) ? s : null,
+            () => new[] { ("Tcpip", "TCP/IP Protocol Driver", "Running") },
+            () => new (string, string?, int?, int?)[]
+            {
+                ("Tcpip", "TCP/IP Protocol Driver", 1, 0),
+                ("Ghost", "Ghost Driver", 1, 2),
+                ("GhostFs", null, 2, 0),
+            });
+
+        var result = await svc.ListDriversAsync();
+
+        result.Should().HaveCount(3, "a driver GetDevices listed is not added a second time");
+        result.Single(d => d.Name == "Tcpip").Status.Should().Be("Running");
+        var ghost = result.Single(d => d.Name == "Ghost");
+        ghost.Should().Be(new WindowsMcp.Abstractions.Models.ServiceDto("Ghost", "Ghost Driver", "NotLoaded", "Automatic"));
+        var ghostFs = result.Single(d => d.Name == "GhostFs");
+        ghostFs.Should().Be(new WindowsMcp.Abstractions.Models.ServiceDto("GhostFs", "GhostFs", "NotLoaded", "Boot"),
+            "no DisplayName value: the key name stands in");
+    }
+
+    /// <summary>
+    /// F1: only kernel (1) and file-system (2) drivers are added from the registry. Win32 services
+    /// (16, 32, 0x110 interactive), adapters (4) and keys with no Type value are not drivers.
+    /// Resolved ambiguity: 8 (recognizer driver) is left out of this row; the design names 1 and 2.
+    /// </summary>
+    [Theory]
+    [InlineData(16)]
+    [InlineData(32)]
+    [InlineData(272)]
+    [InlineData(4)]
+    [InlineData(null)]
+    public async Task ListDrivers_does_not_add_registry_keys_that_are_not_drivers(int? type)
+    {
+        var svc = MakeWithRegistryDrivers(
+            _ => "System",
+            _ => 2,
+            () => new[] { ("Tcpip", "TCP/IP Protocol Driver", "Running") },
+            () => new (string, string?, int?, int?)[] { ("SomeSvc", "Some Service", type, 2) });
+
+        var result = await svc.ListDriversAsync();
+
+        result.Select(d => d.Name).Should().Equal("Tcpip");
+    }
+
+    [Fact]
+    public async Task ListDrivers_matches_registry_keys_to_devices_case_insensitively()
+    {
+        var svc = MakeWithRegistryDrivers(
+            _ => "Boot",
+            _ => 0,
+            () => new[] { ("Tcpip", "TCP/IP Protocol Driver", "Running") },
+            () => new (string, string?, int?, int?)[] { ("TCPIP", "TCP/IP Protocol Driver", 1, 0) });
+
+        var result = await svc.ListDriversAsync();
+
+        result.Should().ContainSingle().Which.Status.Should().Be("Running", "the registry key is the device GetDevices listed");
+    }
+
+    [Fact]
+    public async Task ListDrivers_registry_only_driver_with_no_readable_start_is_unknown()
+    {
+        var svc = MakeWithRegistryDrivers(
+            n => throw new InvalidOperationException($"Service {n} was not found on computer '.'.", new Win32Exception(1060)),
+            _ => null,
+            () => Array.Empty<(string, string, string)>(),
+            () => new (string, string?, int?, int?)[] { ("Ghost", "Ghost Driver", 1, null) });
+
+        var result = await svc.ListDriversAsync();
+
+        result.Should().ContainSingle().Which.Should().Be(
+            new WindowsMcp.Abstractions.Models.ServiceDto("Ghost", "Ghost Driver", "NotLoaded", "Unknown"));
+    }
+
+    [Fact]
+    public async Task ListDrivers_with_token_cancelled_reads_neither_enumeration()
+    {
+        var devices = 0;
+        var registry = 0;
+        var svc = MakeWithRegistryDrivers(
+            _ => "Boot",
+            _ => null,
+            () => { devices++; return Drivers; },
+            () => { registry++; return Array.Empty<(string, string?, int?, int?)>(); });
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await svc.Invoking(s => s.ListDriversAsync(cts.Token)).Should().ThrowAsync<OperationCanceledException>();
+        devices.Should().Be(0);
+        registry.Should().Be(0);
+    }
 }

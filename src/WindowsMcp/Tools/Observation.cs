@@ -76,25 +76,37 @@ internal sealed class Observation
         return plan.Mode == Mode.None ? result : await AppendAsync(result, plan, ct);
     }
 
-    private async Task<Plan> PrepareAsync(string observe, int settleMs, string? elementId, CancellationToken ct)
+    /// <summary>
+    /// Review F7: every refusal <see cref="AroundAsync"/> can make about observe and settle_ms, with
+    /// no UI Automation call, so an acting tool can run it before it waits for the desktop.
+    /// </summary>
+    internal static void Validate(string observe, int settleMs, string? elementId)
     {
-        var mode = (observe ?? "").ToLowerInvariant() switch
-        {
-            "none" => Mode.None,
-            "foreground" => Mode.Foreground,
-            "window" => Mode.Window,
-            _ => throw new ArgumentException($"Unknown observe '{UiRefusals.Clip(observe ?? "")}'; expected none|foreground|window", nameof(observe)),
-        };
+        var mode = ParseMode(observe);
         if (settleMs is < 0 or > 5000)
             throw new ArgumentException($"settle_ms must be between 0 and 5000, got {settleMs}", "settle_ms");
-        if (mode != Mode.Window) return new Plan(mode, settleMs, 0);
-
-        if (string.IsNullOrWhiteSpace(elementId))
+        if (mode == Mode.Window && string.IsNullOrWhiteSpace(elementId))
             throw new ArgumentException(
                 "observe:window observes the window the target element belongs to, and this call has no element_id. Use observe:foreground.", nameof(observe));
+    }
+
+    private static Mode ParseMode(string observe) => (observe ?? "").ToLowerInvariant() switch
+    {
+        "none" => Mode.None,
+        "foreground" => Mode.Foreground,
+        "window" => Mode.Window,
+        _ => throw new ArgumentException($"Unknown observe '{UiRefusals.Clip(observe ?? "")}'; expected none|foreground|window", nameof(observe)),
+    };
+
+    private async Task<Plan> PrepareAsync(string observe, int settleMs, string? elementId, CancellationToken ct)
+    {
+        Validate(observe, settleMs, elementId);   // one set of refusals, shared with the tools' pre-lease checks
+        var mode = ParseMode(observe);
+        if (mode != Mode.Window) return new Plan(mode, settleMs, 0);
+
         // Now, not after the action: the click may close the dialog the element is in, and a dead
         // element cannot say which window it was part of.
-        return new Plan(mode, settleMs, await Uia.GetElementWindowAsync(elementId, ct));
+        return new Plan(mode, settleMs, await Uia.GetElementWindowAsync(elementId!, ct)   /* Validate refused a window plan without one */);
     }
 
     private async Task<string> AppendAsync(string result, Plan plan, CancellationToken ct)

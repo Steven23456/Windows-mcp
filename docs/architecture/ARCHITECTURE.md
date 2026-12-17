@@ -38,7 +38,7 @@ Windows-MCP follows a four-layer architecture built on .NET 10 with dependency i
 │  ITaskSchedulerService · IProcessService · IWindowService · IWmiService      │
 │  IEnvService · IPowerService · INotificationService · INetworkService        │
 │  IWebService · IVirtualDesktopService · IFlashOverlay · IControlIndicator    │
-│  ISessionService                                (41 interfaces total)        │
+│  ISessionService · IDesktopCoordinator          (42 interfaces total)        │
 └──────────────────────────────────────────────────────────────────────────────┘
                                     │ implemented by
                                     ▼
@@ -51,7 +51,7 @@ Windows-MCP follows a four-layer architecture built on .NET 10 with dependency i
 │  TaskSchedulerService · ProcessService · WindowService · WmiService          │
 │  EnvService · PowerService · NotificationService · NetworkService            │
 │  WebService · VirtualDesktopService · FlashOverlay · ControlIndicator        │
-│  SessionService (41 singletons — registered in Hosting/WindowsMcpHost)       │
+│  SessionService · DesktopCoordinator (42 singletons — in WindowsMcpHost)     │
 └──────────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
@@ -77,7 +77,7 @@ Windows-MCP follows a four-layer architecture built on .NET 10 with dependency i
 The MCP SDK (`ModelContextProtocol.Server`) handles all protocol concerns:
 
 - **Transport** — selected by `Hosting/ServerOptions` from the command line (`WINDOWSMCP_*` env fallbacks):
-  - **stdio** (default, no arguments): `WithStdioServerTransport()` — JSON-RPC on stdin/stdout, for hosts that spawn the exe.
+  - **stdio** (default, no arguments): `WithStdioServerTransport()` — JSON-RPC on stdin/stdout, for hosts that spawn the exe. Built by `Hosting/WindowsMcpHost.BuildStdioHost` (H-3), which creates the generic host with **no args**, as the HTTP host is created, so `ServerOptions.Parse` is the only command-line reader on both transports; `StdioHostTests` drives it without starting it.
   - **Streamable HTTP** (`--transport http`): `WithHttpTransport(o => o.Stateless = true)` + `MapMcp("/mcp")` on Kestrel, built by `Hosting/WindowsMcpHost.BuildHttpApp`. `--port`/`--bind` choose the endpoint, `--cert-thumbprint` (resolved by `Hosting/CertificateLocator`) makes it HTTPS-only, and `--api-key` installs a constant-time bearer gate ahead of every route. Stateless so a restart stays invisible to clients — the one tool that would use a session, `scrape(summarize:true)`'s sampling request, is told so by the `TransportOptions` record and returns the page text with a note instead (C-5).
 - **Tool Discovery**: `WithToolsFromAssembly()` — discovers all `[McpServerTool]` methods, registering them with their parameter schemas automatically
 - **Server Info**: `ServerInfo = new() { Name = "Windows-mcp", Version = Program.ServerVersion }` — the version comes from `<Version>` in `Directory.Build.props`
@@ -116,12 +116,15 @@ public sealed class InputTools
     private readonly IInputService _input;
     private readonly IClipboardService _clipboard;
     private IUIAutomationService Uia { get; }        // B-4: turns element_id into a point
+    private readonly IDesktopCoordinator _desk;      // P4-A: the desktop lease every acting call holds
 
-    public InputTools(IInputService input, IClipboardService clipboard, IUIAutomationService uia)
+    public InputTools(IInputService input, IClipboardService clipboard, IUIAutomationService uia,
+                      IDesktopCoordinator? coordinator = null)
     {
         _input = input;
         _clipboard = clipboard;
         Uia = uia;
+        _desk = coordinator ?? new DesktopCoordinator();   // DI passes the singleton; tests get a private one
     }
 
     // C-7: every tool names all five annotation arguments, even where the value is the SDK default
@@ -132,6 +135,8 @@ public sealed class InputTools
                                     string? modifiers = null, CancellationToken ct = default)
     {
         var held = ParseModifiers(modifiers);   // E-3: refused before the target is resolved
+        // P4-A: every argument refusal runs before this, so a bad call never waits for the desktop
+        using var lease = await _desk.AcquireAsync("click", ct);
         var target = await ResolveTargetAsync(x, y, element_id, allowCursor: false);
         // … HoverAsync when clicks == 0, else ClickAsync at target.X/target.Y —
         //   with modifiers: HoverAsync, then HoldingAsync(held, ClickAsync) releases them in reverse
@@ -143,12 +148,12 @@ public sealed class InputTools
 
 | Tool Class | Tools | Services Injected |
 |------------|-------|------------------|
-| `InputTools` | 11 | `IInputService`, `IClipboardService`, `IUIAutomationService` (B-4: resolves `element_id` to a point; E-5: the `Observation` it builds from it takes the observe snapshot) |
-| `UIAutomationTools` | 9 | `IUIAutomationService` (also behind `interact_element`'s E-5 `Observation`) |
-| `FileTools` | 10 | `IFileSystemService`, `IInputService`, `IFileStreamService` |
-| `SystemTools` | 9 | `IWmiService`, `IEnvService`, `IPowerService`, `INotificationService`, `IAudioService`, `ISecurityService`, `IReliabilityService`, `IDriverService`, `ISessionService` |
-| `WindowTools` | 5 | `IWindowService`, `IVirtualDesktopService` |
-| `ProcessTools` | 6 | `IProcessService`, `IServiceControlService`, `ITaskSchedulerService`, `IEventLogService` |
+| `InputTools` | 11 | `IInputService`, `IClipboardService`, `IUIAutomationService` (B-4: resolves `element_id` to a point; E-5: the `Observation` it builds from it takes the observe snapshot), optional `IDesktopCoordinator` (P4-A: every tool here but `wait` and `clipboard get` holds the lease) |
+| `UIAutomationTools` | 9 | `IUIAutomationService` (also behind `interact_element`'s E-5 `Observation`), optional `IDesktopCoordinator` (P4-A: `interact_element` only) |
+| `FileTools` | 10 | `IFileSystemService`, `IInputService`, `IFileStreamService`, optional `IDesktopCoordinator` (P4-A: `file_dialog` only) |
+| `SystemTools` | 9 | `IWmiService`, `IEnvService`, `IPowerService`, `INotificationService`, `IAudioService`, `ISecurityService`, `IReliabilityService`, `IDriverService`, `ISessionService`, optional `IDesktopCoordinator` (P4-A: `power_action` only) |
+| `WindowTools` | 5 | `IWindowService`, `IVirtualDesktopService`, optional `IDesktopCoordinator` (P4-A: `focus`, `switch_to_window`, `launch`, and the `window` actions that change a window) |
+| `ProcessTools` | 6 | `IProcessService`, `IServiceControlService`, `ITaskSchedulerService`, `IEventLogService`, optional `IDesktopCoordinator` (P4-A: `start_process` only) |
 | `ScreenTools` | 2 | `IScreenshotService`, `IOcrService`, `IWindowService`, `IInputService`, `IUIAutomationService`, `IFlashOverlay` (+ the `ScreenshotOptions` record) |
 | `WebTools` | 2 | `IWebService`, `IUIAutomationService` (C-5: the `source:"dom"` page walk), `IWindowService` (the frontmost Chromium window) (+ the `TransportOptions` record) |
 | `RegistryTools` | 3 | `IRegistryService` |
@@ -162,14 +167,14 @@ public sealed class InputTools
 | `IntegrityTools` | 1 | `IIntegrityService` |
 | `UsnTools` | 1 | `IUsnService` |
 | `WatchTools` | 1 | `IWatchService` |
-| `SequenceTools` | 1 | `IInputService`, `IClipboardService`, `IUIAutomationService`, `IControlIndicator`, optional `ToolFilterOptions` (E-6: builds its own `InputTools`, `UIAutomationTools` and `Observation` from the first three and runs each step through the real tool method; reads the indicator's takeover state between steps; S-1: refuses a step naming a tool the server does not serve) |
+| `SequenceTools` | 1 | `IInputService`, `IClipboardService`, `IUIAutomationService`, `IControlIndicator`, optional `ToolFilterOptions`, `IWindowService`, `IVirtualDesktopService` and `IDesktopCoordinator` (P4-A: the window services build the `WindowTools` behind the `focus` and `switch_to_window` steps; every step tool shares the batch's coordinator, so a step's own lease is nested; E-6: builds its own `InputTools`, `UIAutomationTools` and `Observation` from the first three and runs each step through the real tool method; reads the indicator's takeover state between steps; S-1: refuses a step naming a tool the server does not serve) |
 
 ---
 
 ### 3. Service Abstraction Layer (`WindowsMcp.Abstractions`)
 
 A separate assembly (`WindowsMcp.Abstractions.csproj`) containing:
-- **41 `IXxxService` interfaces** — define the contract for each domain
+- **42 interfaces** (`IXxxService`, plus `IFlashOverlay`, `IControlIndicator`, `IDesktopCoordinator` and the like) — define the contract for each domain
 - **Model DTOs** in `WindowsMcp.Abstractions.Models` — records/classes shared between tools and services
 
 The abstraction layer exists so tool classes compile against interfaces, not concrete types. This enforces the dependency inversion principle and makes services independently testable.
@@ -178,11 +183,13 @@ The abstraction layer exists so tool classes compile against interfaces, not con
 ```csharp
 public interface IInputService
 {
+    // Every member ends with CancellationToken ct = default (P4, WMCP-08: held keys and buttons
+    // are released whatever the token does); elided below except where it is the point.
     Task<ClickResult> ClickAsync(int x, int y, MouseButton button, int clicks);
     Task<DragResult> DragAsync(int fromX, int fromY, int toX, int toY, MouseButton button);
     Task<DragResult> DragAsync(int fromX, int fromY, int toX, int toY, MouseButton button,
-                               int durationMs, int steps);          // B-2: nudge + interpolated moves
-    Task HoverAsync(int x, int y, int durationMs);
+                               int durationMs, int steps, CancellationToken ct);   // B-2: nudge + interpolated moves
+    Task HoverAsync(int x, int y, int durationMs, CancellationToken ct);           // P4: the dwell ends on cancel
     Task<TypeResult> TypeAsync(string text);
     Task<TypeResult> TypeAsync(string text, TypeOptions options);   // B-1: clear/caret/enter, keys or paste
     Task PressKeyAsync(string key);
@@ -199,7 +206,7 @@ public interface IInputService
 
 ### 4. Service Implementation Layer
 
-All 41 services are registered as **singletons** in `Hosting/WindowsMcpHost.AddWindowsMcp(ServerOptions)`, which both transports call; the parsed options enter the container alongside them as five options records — `ScreenshotOptions` (read by the screen tools), `UiTreeOptions` (injected into `UIAutomationService`), `TransportOptions` (read by `WebTools`, which cannot sample the client over the stateless HTTP transport), `ControlIndicatorOptions` (S-11, injected into `ControlIndicator`) and `ToolFilterOptions` (S-1 / E-10, read by `SequenceTools`; `Served` is null when no filter option was given):
+All 42 services are registered as **singletons** in `Hosting/WindowsMcpHost.AddWindowsMcp(ServerOptions)`, which both transports call; the parsed options enter the container alongside them as five options records — `ScreenshotOptions` (read by the screen tools), `UiTreeOptions` (injected into `UIAutomationService`), `TransportOptions` (read by `WebTools`, which cannot sample the client over the stateless HTTP transport), `ControlIndicatorOptions` (S-11, injected into `ControlIndicator`) and `ToolFilterOptions` (S-1 / E-10, read by `SequenceTools`; `Served` is null when no filter option was given):
 
 ```csharp
 // --screenshot-scale, --flash, --profile-snapshot, --screenshot-backend
@@ -219,9 +226,10 @@ var served = options.IsToolFiltered ? options.ServedTools : null;
 services.AddSingleton(new ToolFilterOptions(served));
 if (served is not null)   // runs after the SDK filled ToolCollection from the assembly scan
     services.PostConfigure<McpServerOptions>(o => /* remove every tool not in served */);
+services.AddSingleton<IDesktopCoordinator, DesktopCoordinator>();   // P4-A: one desktop interaction at a time
 services.AddSingleton<IInputService, InputService>();
 services.AddSingleton<IScreenshotService, ScreenshotService>();   // takes IControlIndicator (optional ctor arg)
-// ... (41 registrations; the last is E-8's ISessionService)
+// ... (42 registrations; the last is E-8's ISessionService)
 ```
 
 Services contain all business logic and directly call Windows APIs through platform packages. They are constructed once at host startup and shared across all tool invocations.
@@ -262,8 +270,8 @@ public static IMcpServerBuilder AddWindowsMcp(this IHostApplicationBuilder build
     return builder.Services.AddMcpServer(...).WithRequestFilters(...).WithToolsFromAssembly(...);
 }
 
-// Program.cs — stdio
-var builder = Host.CreateApplicationBuilder(args);
+// Program.cs — stdio (WindowsMcpHost.BuildStdioHost)
+var builder = Host.CreateApplicationBuilder();   // no args: ServerOptions.Parse reads the command line
 builder.AddWindowsMcp(options).WithStdioServerTransport();
 await builder.Build().RunAsync();
 
@@ -278,8 +286,9 @@ app.MapMcp("/mcp");
 Each service interface covers exactly one domain. Tool classes declare only the interfaces they actually use:
 
 ```csharp
-// InputTools only needs input + clipboard + the element lookup — not screenshot, not filesystem
-public InputTools(IInputService input, IClipboardService clipboard, IUIAutomationService uia)
+// InputTools only needs input + clipboard + the element lookup (+ P4-A's desktop lease) — not screenshot, not filesystem
+public InputTools(IInputService input, IClipboardService clipboard, IUIAutomationService uia,
+                  IDesktopCoordinator? coordinator = null)
 ```
 
 ### 3. Source-Generated Tool Discovery
@@ -341,11 +350,17 @@ Windows-mcp.slnx
 │   │   │   │                           a helper, not a tool class)
 │   │   │   ├── Observation.cs         (E-5: observe/settle_ms behind the seven action tools;
 │   │   │   │                           a helper, not a tool class)
+│   │   │   ├── DesktopActionAttribute.cs  (P4-A: marks the acting tools that hold the
+│   │   │   │                           desktop lease; not a tool class)
 │   │   │   └── ISamplingClient.cs     (C-5: the sampling seam scrape's summarize uses)
-│   │   ├── Services/                      (41 service implementations + helpers)
+│   │   ├── Services/                      (42 service implementations + helpers)
 │   │   │   ├── InputService.cs            (+ TypePlanner, DragPath, IKeyboardSink and
 │   │   │   │                               SimulatorKeyboardSink — B-1's typing plan and
-│   │   │   │                               keystroke seam, B-2's drag path, B-7's KeyDown/KeyUp)
+│   │   │   │                               keystroke seam, B-2's drag path, B-7's KeyDown/KeyUp;
+│   │   │   │                               P4's IMouseSink and SimulatorMouseSink)
+│   │   │   ├── DesktopCoordinator.cs      (P4-A: the FIFO desktop lease, re-entrant via AsyncLocal)
+│   │   │   ├── ClipboardService.cs        (+ IClipboardNative and Win32ClipboardNative — P4's
+│   │   │   │                               two-session paste borrow/return seam)
 │   │   │   ├── BatchTargets.cs            (B-7: the pure parser behind multi_select/multi_edit)
 │   │   │   ├── UIAutomationService.cs
 │   │   │   ├── ScreenshotService.cs       (+ WgcCaptureBackend, Annotator, FlashOverlay, FlashGlow)
@@ -386,14 +401,18 @@ Windows-mcp.slnx
 │   │   │   │                               in-process WinRT toast seam)
 │   │   │   ├── WebService.cs              (+ DomPage, ScrapeSummary, TextCap — C-5's pure
 │   │   │   │                               page render, sampling prompt and text cut)
+│   │   │   ├── PowerShellService.cs       (+ OutputPump, OwnedProcess, ProcessJob — P1's
+│   │   │   │                               bounded drain, kill/exit state machine and
+│   │   │   │                               per-call Win32 job object, shared with JobService)
 │   │   │   └── ...
-│   │   └── Startup/                       (startup-report renderer + approval decoding)
+│   │   └── Startup/                       (startup-report renderer + approval decoding;
+│   │                                       P7's ComHandlerResolver and StartupFlags tiers)
 │   └── WindowsMcp.Abstractions/           ← Contracts assembly
 │       ├── WindowsMcp.Abstractions.csproj
 │       ├── IInputService.cs
 │       ├── IUIAutomationService.cs
-│       ├── ... (41 interfaces)
-│       └── Models/                        (26 DTO files)
+│       ├── ... (42 interfaces)
+│       └── Models/                        (28 DTO files)
 │           ├── InputDtos.cs
 │           └── ...
 ├── tests/WindowsMcp.Tests/                (xUnit + Moq + FluentAssertions)
@@ -417,6 +436,6 @@ The `Program.cs` static `Main` returns `Task<int>`. It parses `ServerOptions` fi
 ## Security Considerations
 
 1. **Transport exposure** — by default (stdio) no network port is opened; only the MCP client process can communicate. `--transport http` deliberately opens one, and every tool is reachable through it, so: the server refuses to start on a non-loopback bind without `--api-key`/`WINDOWSMCP_API_KEY` (constant-time bearer check applied to every path, 401 otherwise); `--cert-thumbprint` makes the port HTTPS-only; plain HTTP off-loopback is allowed but warned about at startup. Kestrel endpoints are configured explicitly, so `ASPNETCORE_URLS` cannot add an unauthenticated listener. `--tools` / `--exclude-tools` / `--toolset` shrink the reachable set on either transport, but by tool name, not by capability: excluding `powershell` leaves `start_process`, `launch`, `scheduled_task` and `service` able to run programs (README "Serve a subset of tools").
-2. **PowerShell execution guards** — there is no command blocklist. `PowerShellService` serializes foreground calls through a gate, kills the process tree at the earlier of the caller's `timeout_seconds` (C-6, 1–900 s) and the 15-minute execution backstop, bounds each captured stream at 1 000 000 characters, redirects and closes stdin, and passes scripts whole via `-EncodedCommand`. Destructive *tools* are gated by `confirm:true` (README "Safety rails"); `scrape`/`http_request` fetch http/https only and reject private address ranges — on the URL as given and again on every redirect hop before it is requested (`WebService` follows redirects itself, at most 10).
+2. **PowerShell execution guards** — there is no command blocklist. `PowerShellService` serializes foreground calls through a gate, terminates the call's processes at the earlier of the caller's `timeout_seconds` (C-6, 1–900 s) and the 15-minute execution backstop, bounds each captured stream at 1 000 000 characters, redirects and closes stdin, and passes scripts whole via `-EncodedCommand`. Every foreground call and background job runs in its own Win32 job object with `KILL_ON_JOB_CLOSE` (P1, WMCP-10), so a timeout, a cancel, shutdown or the server's own death — even a hard kill — reaches every process in the job, an orphaned grandchild included; the server owns only processes in the job (a descendant started before assignment escapes, and a call whose job object could not be created or assigned falls back to the old tree kill, reported as `ProcessOwnership:"treeKill"`). What a script leaves running after a normal exit is detached on purpose and reported as `ChildrenLeftRunning`, and output waits at most 2 s after the script exits (`OutputIncomplete`). Destructive *tools* are gated by `confirm:true` (README "Safety rails"); `scrape`/`http_request` fetch http/https only and reject private address ranges — on the URL as given and again on every redirect hop before it is requested (`WebService` follows redirects itself, at most 10).
 3. **DPI-aware coordinates** — `SetProcessDpiAwarenessContext` ensures coordinates are in physical pixels, preventing misclicks on HiDPI displays
-4. **Concurrency** — services are singletons shared across concurrent tool calls; the ones that hold state (`UIAutomationService` STA queue, `PowerShellService` gate, `JobService`/`WatchService` registries) synchronize internally
+4. **Concurrency** — services are singletons shared across concurrent tool calls; the ones that hold state (`UIAutomationService` STA queue, `PowerShellService` gate, `JobService`/`WatchService` registries) synchronize internally. Desktop actions are serialized as wholes (P4-A): every tool call that changes focus or the foreground, or injects input, holds the `DesktopCoordinator` lease for its whole call, in arrival order across callers on both transports; a queued call waits at most 30 s, then fails with a caller-facing `TimeoutException` and nothing performed. Nothing holds the desktop between two calls: dependent steps go in one `sequence`

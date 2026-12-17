@@ -119,3 +119,5 @@ docker-compose.override.yml
 
 # Local secrets
 .local-secrets/
+# P6 / H-4: local build copies; the release exe is bundle/WindowsMcp.exe
+scripts/dist/
