@@ -226,8 +226,8 @@ normalisation the service's containment guards rely on, and a model has no reaso
 | `FileWrite` | Write text to a file (`confirm:true`). C-1: `append:true` adds to the end (the reply says `appended`) instead of replacing; a missing parent directory is created unless `create_parents:false` refuses it by name |
 | `FileManage` | `copy` / `move` / `delete` (`confirm:true`) / `list`. C-1: `copy`/`move` refuse an existing `dst` unless `overwrite:true`, which **replaces** it through the aside/commit/restore path below (a directory `src` is copied as a tree, junctions and symlinks neither descended into nor recreated; a cross-volume move is a copy then a delete; a missing `dst` parent is created); `delete` refuses a non-empty directory unless `recursive:true`, replies `removed link '<path>' (its target is untouched)` for a reparse point and `nothing at '<path>' to delete` when there was nothing there; `list` returns `FileListing` — `pattern` is a case-insensitive name glob (a path separator in it is refused naming the parameter), `recursive` descends but never into a reparse point, hidden and system entries are skipped unless `include_hidden:true`, and the walk stops at `max_entries` (default 1000, range 1–100000 — the tool refuses `0`, which is not "all" here) with `Truncated:true` |
 | `FileInfo` | Get file or directory metadata |
-| `FileSearch` | Search for files by glob `pattern`, `min_size` and `modified_since` (unchanged: `SearchAsync`). E-9: with `content` (a .NET regex, validated in the tool before anything is enumerated) it calls `SearchContentAsync` and returns `{matches:[{path, line, text, before?, after?}], filesSearched, filesSkipped, truncated, maxMatches}` (`before`/`after` omitted without context); `max_matches` 1–1000 (default 100) and `context_lines` 0–5 are range-checked on every call; `content` with `find_duplicates` is refused |
-| `FileEdit` | E-9 (`confirm:true`; destructive, not idempotent): `EditTextAsync(path, old_string, new_string, replace_all, encoding)` — refused in the tool before the file is opened: no confirm, a relative path, an empty `old_string`, a null `new_string`, `old_string == new_string`, an encoding outside `auto`/`utf-8`/`utf-16`/`ascii`/`latin1`. Returns `{path, replacements, firstLine, encoding, bom, lineEndings, bytesBefore, bytesAfter}` |
+| `FileSearch` | Search for files by glob `pattern`, `min_size` and `modified_since` (`SearchAsync`). P2 (0.8.0): the name mode returns `{hits:[{Path, Size, Modified}], truncated, maxResults, skipped:{inaccessible, links, cloudOnly}, incomplete?}` (it was a bare array), `max_results` 1–10,000 (default 1,000) range-checked on every call; `modified_since` is parsed by `ParseCutoffUtc(s, TimeZoneInfo.Local)` — ISO 8601 / RFC 3339 only (`yyyy-MM-dd[(T|t| )HH:mm[:ss[(.|,)f]]][Z|z|±HH|±HHmm|±HH:mm]`, matched by the generated `IsoCutoff` regex and rewritten in one canonical spelling before parsing; US-style and other non-ISO forms refused), `T24:00` is 00:00 the next day, an offset or `Z` decides (a date alone with one is midnight at that offset), no offset is host local time (a date alone or `T24:00` is the start of that day — where midnight is skipped, as in Chile and Cuba, the end of the gap), an explicit spring-forward-gap time is an `ArgumentException`, a fall-back-hour time takes the earlier instant — and reaches the service as a `DateTimeKind.Utc` cutoff, compared inclusively. E-9: with `content` (a .NET regex, validated in the tool before anything is enumerated) it calls `SearchContentAsync` and returns `{matches:[{path, line, text, before?, after?}], filesSearched, filesSkipped, truncated, maxMatches}` (`before`/`after` omitted without context); `max_matches` 1–1000 (default 100) and `context_lines` 0–5 are range-checked on every call; `content` with `find_duplicates` is refused |
+| `FileEdit` | E-9 (`confirm:true`; destructive, not idempotent): `EditTextAsync(path, old_string, new_string, replace_all, encoding)` — refused in the tool before the file is opened: no confirm, a relative path, an empty `old_string`, a null `new_string`, `old_string == new_string`, an encoding outside `auto`/`utf-8`/`utf-16`/`ascii`/`latin1`. Returns `{path, replacements, firstLine, encoding, bom, lineEndings, bytesBefore, bytesAfter}`, plus `retainedBackup` and a `note` (both omitted otherwise) when P2's backup settle kept the displaced file because another program still had it open |
 | `FileHash` | Compute a file's SHA256/SHA1/MD5 hex digest |
 | `FileStreams` | NTFS alternate data streams + reparse (symlink/junction) target |
 | `FileDialog` | Interact with a native open/save dialog |
@@ -361,7 +361,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `DiskInspect` | Disk usage analysis: usage (top dirs), reclaimable, file_types, stale |
+| `DiskInspect` | Disk usage analysis: usage (top dirs), reclaimable, file_types, stale (P2: the 1,000 oldest files older than 365 days, oldest first). usage, file_types and stale stream `IFileSystemService.EnumerateAsync` — no search cap, cloud-only files, links and unlistable folders left out of the totals, a root that cannot be opened refused. `stale` keeps a bounded max-heap ordered by write time then path (`DiskService.StaleOrder`), so ties at the 1,000 cut resolve the same way every run |
 
 ---
 
@@ -448,7 +448,7 @@ Located in `src/WindowsMcp.Abstractions/`. Each interface is a separate file.
 | `ISessionService` | `GetAsync()` → `SessionState` (E-8: never throws except for cancellation; each fact read independently, a failed read is that field's unknown value; reports only — never elevates, unlocks or switches desktop) |
 | `IJobService` | `StartAsync(command)`, `GetStatus(id)`, `GetOutput(id, tailChars)`, `Cancel(id)`, `List()` |
 | `IUIAutomationService` | `GetStateAsync`, `FindElementAsync(text, kind, scope, windowTitle, includeOffscreen)` and the E-4 overload `FindElementAsync(FindElementRequest)` → `FindElementResult` (the positional one delegates to it), `GetElementAsync`, `GetTextAsync`, `AssertElementAsync` → `AssertResult`, `InteractAsync` → `InteractResult`, `GetTableAsync`, `WaitForAsync(text, timeoutMs, intervalMs, kind, scope, windowTitle, includeOffscreen)` → `ElementInfo?` and the B-6 overload `WaitForAsync(WaitRequest)` → `WaitForResult`, `FocusAsync`, `SnapshotAsync(SnapshotRequest)` → `SnapshotResult`, `GetElementWindowAsync(elementId)` → `long` (E-5: the native handle of the top-level window the element belongs to, for `observe:window`) |
-| `IFileSystemService` | `ReadTextAsync`, `ReadLinesAsync(path, maxBytes, encoding, offsetLines, limitLines)` → `TextWindow` (C-1), `ReadBytesAsync`, `WriteTextAsync(path, content, encoding, append, createParents)`, `CopyAsync(src, dst, overwrite)`, `MoveAsync(src, dst, overwrite)`, `DeleteAsync(path, recursive)`, `ListAsync(path, pattern, recursive, includeHidden, maxEntries)` → `FileListing` (round 4: bounded and cancellable; `startup_report`'s startup-folder scan passes `int.MaxValue` so its reach is unchanged), `SearchAsync`, `GetInfoAsync`, `HashFileAsync`, `ZipAsync`, `UnzipAsync`, and E-9's `EditTextAsync(path, oldString, newString, replaceAll, encoding)` → `FileEditResult` and `SearchContentAsync(ContentSearchRequest)` → `ContentSearchResult` — C-1's flags are **required** parameters, not defaulted: `FileTools` is the only caller and a required flag cannot be forgotten |
+| `IFileSystemService` | `ReadTextAsync`, `ReadLinesAsync(path, maxBytes, encoding, offsetLines, limitLines)` → `TextWindow` (C-1), `ReadBytesAsync`, `WriteTextAsync(path, content, encoding, append, createParents)`, `CopyAsync(src, dst, overwrite)`, `MoveAsync(src, dst, overwrite)`, `DeleteAsync(path, recursive)`, `ListAsync(path, pattern, recursive, includeHidden, maxEntries)` → `FileListing` (round 4: bounded and cancellable; `startup_report`'s startup-folder scan passes `int.MaxValue` so its reach is unchanged), `SearchAsync(root, pattern, minSize, modifiedSince, findDuplicates, maxResults)` → `FileSearchResult` (P2; `modifiedSince` must be `DateTimeKind.Utc`), `EnumerateAsync(root, pattern)` → `IAsyncEnumerable<FileSearchHit>` (P2: the same walk, streamed, uncapped, for `DiskService`), `GetInfoAsync`, `HashFileAsync`, `ZipAsync`, `UnzipAsync`, and E-9's `EditTextAsync(path, oldString, newString, replaceAll, encoding)` → `FileEditResult` and `SearchContentAsync(ContentSearchRequest)` → `ContentSearchResult` — C-1's flags are **required** parameters, not defaulted: `FileTools` is the only caller and a required flag cannot be forgotten |
 | `IFileStreamService` | `GetStreamsAsync(path)` → `FileStreamsDto` (alternate data streams + reparse target) |
 | `IRegistryService` | `GetAsync`, `SetAsync`, `EnumerateValuesAsync`, `EnumerateSubKeysAsync`, `ListAsync(hive, path)` → `RegistryKeyDto` (C-2: values + immediate sub-keys; an absent key is a `KeyNotFoundException`, unlike the enumerators' empty arrays), `DeleteValueAsync` → `bool` (whether it existed), `DeleteKeyAsync(hive, path, recursive)` → `RegistryKeyDeleteResult` |
 | `IServiceControlService` | `ListAsync`, `GetStatusAsync`, `StartAsync`, `StopAsync`, `RestartAsync` |
@@ -496,7 +496,7 @@ Located in `src/WindowsMcp.Abstractions/Models/` (one DTOs file per domain, 24 f
 | `PowerShellDtos.cs` | `PSResult` (success, stdout, stderr, exit code, parsed errors, plus the trailing C-6 `TimedOut` and `StdoutTrimmedChars`/`StderrTrimmedChars`, then P1's `OutputIncomplete` — omitted when false — `ChildrenLeftRunning` — omitted when 0 — `CallId` — `ps-<n>`, always written — and `ProcessOwnership` — `"treeKill"` or omitted; all defaulted) |
 | `JobDtos.cs` | `JobInfo`, `JobOutput` (both with P1's trailing `OutputIncomplete`, `ChildrenLeftRunning` and `ProcessOwnership`, omitted from JSON at their defaults) |
 | `SessionDtos.cs` | `SessionState` (E-8: `Elevated`, `IntegrityLevel`, `UserName`, `SessionId`, `Interactive`, `ConnectState`, `Locked` — `bool?` — `InputDesktop` — `string?`, null when not read — `InputDesktopAccess` — `Opened` / `Denied` / `Unknown` — `InputDesktopError` — `int?`, the Win32 error when the open failed — `InputAvailable`, `Note`) |
-| `FileSystemDtos.cs` | E-9's `FileEditResult` (`Path`, `Replacements`, `FirstLine`, `Encoding` — utf-8/utf-16/utf-16-be/utf-32/ascii/latin1 — `Bom`, `LineEndings` — crlf/lf/mixed/none, as found — `BytesBefore`, `BytesAfter`), `ContentSearchRequest` (`Root`, `Content`, `Pattern`, `MinSize`, `ModifiedSince`, `MaxMatches` = 100, `ContextLines` = 0), `ContentMatch` (`Path`, 1-based `Line`, `Text`, `Before?`/`After?`, null without context), `ContentSearchResult` (`Matches`, `FilesSearched`, `FilesSkipped`, `Truncated`, `MaxMatches`); `FileInfoDto`, `FileSearchHit`, `FileEntry` (C-1: `Path`, `Name`, `IsDirectory`, `Size` — 0 for a directory, `Modified` UTC, `Hidden`, plus trailing `IsLink` — round 4b's junction/symlink marker, defaulted so the field is additive), `FileListing` (round 4: `Entries`, `Truncated`, `MaxEntries`), `TextWindow` (C-1: `TotalLines`, `Offset` 1-based, `Returned`, `Truncated`, `Content` joined with `\n`), `AlternateStreamInfo`, `FileStreamsDto`, `RegistryValueDto`, `RegistryKeyDto` (C-2: `Path`, `Values`, `SubKeys`), `RegistryKeyDeleteResult` (`Existed`, `SubKeysRemoved`), `ServiceDto`, `ScheduledTaskDto`, `ScheduledTaskDetailDto`, `EventLogEntryDto` |
+| `FileSystemDtos.cs` | E-9's `FileEditResult` (`Path`, `Replacements`, `FirstLine`, `Encoding` — utf-8/utf-16/utf-16-be/utf-32/ascii/latin1 — `Bom`, `LineEndings` — crlf/lf/mixed/none, as found — `BytesBefore`, `BytesAfter`, then P2's trailing `RetainedBackup?`), P2's `FileSearchResult` (`Hits`, `Truncated`, `MaxResults`, `Skipped`, `Incomplete?`), `SearchSkips` (`Inaccessible`, `Links`, `CloudOnly`) and `SearchCoverage` (`Reason` — `maxResults`/`candidateBudget`/`hashBudget` — `CandidatesExamined`, `BytesHashed`), `ContentSearchRequest` (`Root`, `Content`, `Pattern`, `MinSize`, `ModifiedSince`, `MaxMatches` = 100, `ContextLines` = 0), `ContentMatch` (`Path`, 1-based `Line`, `Text`, `Before?`/`After?`, null without context), `ContentSearchResult` (`Matches`, `FilesSearched`, `FilesSkipped`, `Truncated`, `MaxMatches`); `FileInfoDto`, `FileSearchHit`, `FileEntry` (C-1: `Path`, `Name`, `IsDirectory`, `Size` — 0 for a directory, `Modified` UTC, `Hidden`, plus trailing `IsLink` — round 4b's junction/symlink marker, defaulted so the field is additive), `FileListing` (round 4: `Entries`, `Truncated`, `MaxEntries`), `TextWindow` (C-1: `TotalLines`, `Offset` 1-based, `Returned`, `Truncated`, `Content` joined with `\n`), `AlternateStreamInfo`, `FileStreamsDto`, `RegistryValueDto`, `RegistryKeyDto` (C-2: `Path`, `Values`, `SubKeys`), `RegistryKeyDeleteResult` (`Existed`, `SubKeysRemoved`), `ServiceDto`, `ScheduledTaskDto`, `ScheduledTaskDetailDto`, `EventLogEntryDto` |
 | `NotificationDtos.cs` | `NotificationResult` (C-4: `Shown`, `AppId`, `Registered`, `Note`) |
 | `SystemDtos.cs` | `WmiResultDto` |
 | `NetworkDtos.cs` | `NetworkAdapterDto`, `PortInfoDto`, `WifiInfoDto`, `PingResult` |
@@ -772,6 +772,54 @@ form so an ancestor beyond 260 characters still resolves, and the `\\?\` / `\\?\
 stripped off the answer). `null` means Windows cannot say, and the caller falls back to the path
 as written. `FileSystemService`'s public constructor uses `Win32FinalPathNative.Instance`; an
 `internal` one takes a fake, which is how `PathCanonical` is unit-tested without a second volume.
+
+P2 (WMCP-09, WMCP-02) — the search walk and the edit's change check:
+- **One walk** (`Walk`, a `FileSystemEnumerator<WalkEntry>`) behind the name search, the duplicate
+  search, the content search and `EnumerateAsync`. `IgnoreInaccessible` is **off** so every folder
+  that cannot be listed reaches `ContinueOnError`, which counts it under `inaccessible` and goes on;
+  an error opening the start folder is thrown instead (the runtime's `UnauthorizedAccessException`
+  or `DirectoryNotFoundException` naming it). A junction or directory symlink is not entered
+  (`links`); a reparse folder that is not a link (OneDrive) is. `ClassifyFile` marks a file that is
+  not on disk `CloudOnly` and a file symlink `Link`; the name search counts both and returns
+  neither, the content search counts them as `filesSkipped`, and `EnumerateAsync` drops them.
+  Cancellation is checked on every entry
+- **The pattern** (`SplitPattern`): a folder in a name-mode pattern (`sub\*.txt`) joins the root and
+  the rest is the glob; `.` or an empty glob means every file; a rooted pattern or one with a `:` is
+  an `ArgumentException`. The content search still refuses a folder in `pattern`, and now `:` too
+- **Duplicates** (`SearchDuplicates`): candidates up to `MaxDuplicateCandidates` (250,000; the walk
+  stops past it), then size groups of two or more hashed with SHA-256 (`HashCandidate`, 64 KiB at a
+  time, the token and the byte budget checked per buffer) up to `MaxDuplicateHashBytes` (4 GiB; a
+  size group cut short contributes nothing), then whole hash groups up to `maxResults` — a group
+  that does not fit is skipped and later ones are still returned. Each candidate's attributes are
+  re-read just before it is opened, so one that became a link or cloud-only since the walk is
+  counted, not followed or downloaded. `incomplete.reason` names the first bound hit
+- **Edits of one file are serialized** by a reference-counted `SemaphoreSlim` per key
+  (`EditLockKey`: the full path with its folder resolved through `IFinalPathNative.FinalPathOf`,
+  compared case-insensitively), held from the read until the backup is settled
+- **The change check** (`CheckUnchangedAsync` → `ThrowIfChanged`), before the first replace and
+  every retry: size and write time, then the file ID (`FILE_ID_INFO`, else the 64-bit index) and a
+  SHA-256 of the content against those recorded through the read handle. A sharing or byte-range
+  lock violation during the check is retried after 50 ms and 100 ms, then reported as "in use …
+  nothing was written". The replace targets the name as the folder stores it (`OnDiskSpelling`), so
+  an edit through another case does not rename the file
+- **The backup settle** (`SettleBackup`), after the replace, never through `RecoverFromFailedEdit`:
+  a displaced file whose hash matches the read is deleted only through one `CreateFileW(GENERIC_READ
+  | DELETE, FILE_SHARE_READ)` handle (extended-length path, so a backup path over 260 characters
+  works) that re-hashes it and sets `FileDispositionInfo` — if that open fails because a program
+  still has it open, the backup is kept and returned as `RetainedBackup`. A displaced file that
+  cannot be read at all (no read sharing, an ACL denying read, a byte-range lock) is judged through
+  an attributes-only open (`Compare`): file ID (only where `GetVolumeInformationByHandleW` reports
+  `FILE_SUPPORTS_OPEN_BY_FILE_ID` — NTFS, ReFS; on FAT/exFAT the rename to the backup name can
+  change it), size and last-write time all as read → kept and returned; any of them different → a
+  conflict. A failed attributes-only open is "gone" (nothing reported) only for Win32 error 2/3, or
+  error 5 with `RtlGetLastNtStatus()` = `STATUS_DELETE_PENDING` (`SaysGone`); any other failure
+  (`STATUS_ACCESS_DENIED`, a dropped share, a device not ready) keeps the backup and names it. The
+  opening existence check (`IsGone`, formerly `File.Exists`) and the exclusive open's error 5 use
+  the same rule. One whose
+  hash differs is another writer's change: ours moves aside to `~wmcp-<16 hex>.edit`, theirs is moved back
+  with `File.Move(backup, target, overwrite:false)`, and an `IOException` names both; if the target
+  reappeared meanwhile nothing is overwritten and all three paths are named. Nothing is deleted on
+  the conflict path
 
 ### `WebService` — the fetch, the title, the depth bound
 

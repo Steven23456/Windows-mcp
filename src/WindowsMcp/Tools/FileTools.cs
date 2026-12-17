@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Text.Json;
 using ModelContextProtocol.Server;
 using WindowsMcp.Abstractions;
@@ -7,7 +8,7 @@ using WindowsMcp.Abstractions.Models;
 namespace WindowsMcp.Tools;
 
 [McpServerToolType]
-public sealed class FileTools
+public sealed partial class FileTools
 {
     private readonly IFileSystemService _fs;
     private readonly IInputService _input;
@@ -20,7 +21,12 @@ public sealed class FileTools
         _streams = streams;
     }
 
-    [McpServerTool(Title = "Search files", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Search for files. root: starting directory. pattern: glob (e.g. '*.txt'). min_size: bytes. modified_since: ISO 8601 datetime. find_duplicates: group identical files. Returns [{Path, Size, Modified}]. " +
+    [McpServerTool(Title = "Search files", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Search for files. root: starting directory. pattern: glob (e.g. '*.txt'). min_size: bytes. " +
+                 "modified_since: ISO 8601 / RFC 3339 (yyyy-MM-dd, optional time HH:mm[:ss[.fff]], optional Z or offset), inclusive; with an offset or Z it is that instant, and without an offset (2026-12-01T10:00, or a date alone, which means the start of that day) it is this host's local time - an explicit local time that does not exist (the spring-forward gap) is refused (a date alone whose midnight is skipped starts at the end of the gap), and one that occurs twice (the fall-back hour) means the earlier instant. " +
+                 "find_duplicates: group identical files (whole groups only). " +
+                 "Without content it returns {hits:[{Path, Size, Modified}], truncated, maxResults, skipped:{inaccessible, links, cloudOnly}, incomplete?}: max_results (1-10000, default 1,000) caps the hits and sets truncated:true (narrow root or pattern). " +
+                 "skipped counts what the walk passed over: folders it could not list and files that could not be read (inaccessible), junctions, symlinked folders and file symlinks it did not follow (links), and cloud-only files, which are never downloaded or hashed (cloudOnly). " +
+                 "incomplete is present only when a bound stopped the pass: {reason (maxResults | candidateBudget: more than 250,000 files to compare | hashBudget: more than 4 GiB to hash), candidatesExamined, bytesHashed}. " +
                  "With content (a .NET regex matched against each line; (?i) at its start ignores case) it searches INSIDE the files that pattern, min_size and modified_since choose, and returns " +
                  "{matches:[{path, line (1-based), text, before?, after?}], filesSearched, filesSkipped, truncated, maxMatches}: max_matches (1-1000, default 100) stops the search and sets truncated:true " +
                  "(there may be more: narrow root or pattern), context_lines (0-5) adds the lines around each match, and each line is clipped at 400 characters. The search also stops, truncated:true, once the lines returned total about 60,000 characters. " +
@@ -32,32 +38,45 @@ public sealed class FileTools
         [Description("Root directory to search from")] string root,
         [Description("Glob pattern, e.g. '*.txt'")] string? pattern = null,
         [Description("Minimum file size in bytes")] long? min_size = null,
-        [Description("Only files modified since this datetime (ISO 8601)")] string? modified_since = null,
+        [Description("Only files modified at or after this time: ISO 8601 / RFC 3339, yyyy-MM-dd with optional time and optional Z or offset. Without an offset it is local time on this host; an ambiguous local time means the earlier instant")] string? modified_since = null,
         [Description("Group results by content hash to find duplicates")] bool find_duplicates = false,
         [Description("Search inside files: a .NET regular expression matched against each line ((?i) for case-insensitive). Blank = search by name, size and date only")] string? content = null,
         [Description("With content: stop after this many matching lines, 1-1000 (default 100); the result then says truncated:true")] int max_matches = 100,
         [Description("With content: lines of context to return before and after each match, 0-5 (default 0)")] int context_lines = 0,
+        [Description("Without content: stop after this many hits, 1-10000 (default 1000); the result then says truncated:true. Duplicate groups are returned whole")] int max_results = 1000,
         CancellationToken ct = default)
     {
         RequireAbsolute(root, "root");
-        DateTime? since = null;
-        if (!string.IsNullOrWhiteSpace(modified_since))
-        {
-            if (!DateTime.TryParse(modified_since, null, System.Globalization.DateTimeStyles.RoundtripKind, out var parsed))
-                throw new ArgumentException($"'modified_since' must be a valid ISO 8601 datetime, got: '{modified_since}'");
-            since = parsed;
-        }
+        DateTime? since = string.IsNullOrWhiteSpace(modified_since)
+            ? null
+            : ParseCutoffUtc(modified_since, TimeZoneInfo.Local);
 
         // E-9: range-checked always, so a bad value is not silently accepted by the name search.
         if (max_matches is < 1 or > 1000)
             throw new ArgumentException($"'max_matches' must be between 1 and 1000, got {max_matches}", nameof(max_matches));
         if (context_lines is < 0 or > 5)
             throw new ArgumentException($"'context_lines' must be between 0 and 5, got {context_lines}", nameof(context_lines));
+        if (max_results is < 1 or > 10_000)
+            throw new ArgumentException($"'max_results' must be between 1 and 10000, got {max_results}", nameof(max_results));
 
         if (string.IsNullOrWhiteSpace(content))
         {
-            var hits = await _fs.SearchAsync(root, pattern, min_size, since, find_duplicates, ct);
-            return JsonSerializer.Serialize(hits);
+            var found = await _fs.SearchAsync(root, pattern, min_size, since, find_duplicates, max_results, ct);
+            return JsonSerializer.Serialize(new
+            {
+                hits = found.Hits,
+                truncated = found.Truncated,
+                maxResults = found.MaxResults,
+                skipped = new
+                {
+                    inaccessible = found.Skipped.Inaccessible,
+                    links = found.Skipped.Links,
+                    cloudOnly = found.Skipped.CloudOnly,
+                },
+                incomplete = found.Incomplete is { } i
+                    ? new { reason = i.Reason, candidatesExamined = i.CandidatesExamined, bytesHashed = i.BytesHashed }
+                    : null,
+            }, OmitNulls);
         }
 
         if (find_duplicates)
@@ -76,17 +95,95 @@ public sealed class FileTools
             throw new ArgumentException($"'content' is not a valid regular expression: {ex.Message}", nameof(content));
         }
 
-        var found = await _fs.SearchContentAsync(
+        var matched = await _fs.SearchContentAsync(
             new ContentSearchRequest(root, content, pattern, min_size, since, max_matches, context_lines), ct);
         return JsonSerializer.Serialize(new
         {
-            matches = found.Matches.Select(m => new { path = m.Path, line = m.Line, text = m.Text, before = m.Before, after = m.After }).ToArray(),
-            filesSearched = found.FilesSearched,
-            filesSkipped = found.FilesSkipped,
-            truncated = found.Truncated,
-            maxMatches = found.MaxMatches,
+            matches = matched.Matches.Select(m => new { path = m.Path, line = m.Line, text = m.Text, before = m.Before, after = m.After }).ToArray(),
+            filesSearched = matched.FilesSearched,
+            filesSkipped = matched.FilesSkipped,
+            truncated = matched.Truncated,
+            maxMatches = matched.MaxMatches,
         }, OmitNulls);
     }
+
+    /// <summary>
+    /// P2 step 2 (WMCP-05): <c>modified_since</c> as a UTC instant. An explicit offset or <c>Z</c>
+    /// decides; with none the value is local time in <paramref name="zone"/>: a time inside the
+    /// spring-forward gap is refused, and an ambiguous one takes the earlier instant (the one with
+    /// the daylight offset; <c>ConvertTimeToUtc</c> alone would pick the standard one).
+    /// </summary>
+    internal static DateTime ParseCutoffUtc(string s, TimeZoneInfo zone)
+    {
+        const string Invalid = "'modified_since' must be an ISO 8601 date or datetime, optionally with an offset or Z (2026-12-01T10:00:00-05:00), got: '{0}'";
+        var invalid = new ArgumentException(string.Format(CultureInfo.InvariantCulture, Invalid, s), "modified_since");
+        // The shape first: DateTime.TryParse alone also takes "12/01/2026", "Dec 1" and "10:00",
+        // whose meaning depends on culture and the current date. What passes is rewritten in one
+        // canonical spelling (T, '.', Z - RFC 3339 allows t and z, ISO 8601 prefers ',').
+        var m = IsoCutoff().Match(s.Trim());
+        if (!m.Success) throw invalid;
+        string hour = m.Groups["h"].Value, frac = m.Groups["f"].Value;
+        // 24:00 is the end of the day (ISO 8601): only exactly 24:00[:00[.000]], read as 00:00 the next day.
+        bool endOfDay = hour == "24";
+        if (endOfDay && (m.Groups["mi"].Value != "00" || m.Groups["s"].Value is not ("" or "00") || frac.Trim('0').Length > 0))
+            throw invalid;
+        var text = m.Groups["d"].Value
+            + (hour.Length == 0 ? "" : "T" + (endOfDay ? "00" : hour) + ":" + m.Groups["mi"].Value
+                + (m.Groups["s"].Value.Length == 0 ? "" : ":" + m.Groups["s"].Value)
+                + (frac.Length == 0 ? "" : "." + frac))
+            + m.Groups["z"].Value.ToUpperInvariant();
+        if (!DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+            throw invalid;   // not a real date (2026-02-30), or out of range
+
+        // RoundtripKind: Z gives Utc; an explicit offset gives Local (already converted from that
+        // offset); no offset gives Unspecified, a wall-clock time with no zone attached.
+        if (parsed.Kind != DateTimeKind.Unspecified)
+        {
+            if (!DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto))
+                throw invalid;
+            if (endOfDay)
+            {
+                // The instant moves a day, not the clock time: at a positive offset the clock can be
+                // on the last representable day while the instant is not.
+                if (dto.UtcDateTime > DateTime.MaxValue.AddDays(-1)) throw invalid;
+                return DateTime.SpecifyKind(dto.UtcDateTime.AddDays(1), DateTimeKind.Utc);
+            }
+            return dto.UtcDateTime;
+        }
+        if (endOfDay)
+        {
+            if (parsed > DateTime.MaxValue.AddDays(-1)) throw invalid;
+            parsed = parsed.AddDays(1);
+        }
+
+        // A date alone (or 24:00) means the start of that day. Where the clocks skip midnight
+        // (Chile, Cuba), the day starts at the end of the gap - the day exists, its 00:00 does not.
+        if ((hour.Length == 0 || endOfDay) && zone.IsInvalidTime(parsed))
+        {
+            var start = parsed;
+            for (int minutes = 0; minutes < 24 * 60 && zone.IsInvalidTime(start); minutes++)
+                start = start.AddMinutes(1);
+            parsed = start;
+        }
+
+        if (zone.IsInvalidTime(parsed))
+            throw new ArgumentException(
+                $"'modified_since' '{s}' is a local time that does not exist in {zone.Id} (the clocks skip it at the spring-forward gap); " +
+                "pass a time outside the gap, or give an explicit offset.", "modified_since");
+
+        if (zone.IsAmbiguousTime(parsed))
+        {
+            // The earlier instant is the one with the larger offset (daylight time).
+            var offset = zone.GetAmbiguousTimeOffsets(parsed).Max();
+            return DateTime.SpecifyKind(parsed - offset, DateTimeKind.Utc);
+        }
+
+        return TimeZoneInfo.ConvertTimeToUtc(parsed, zone);
+    }
+
+    /// <summary>yyyy-MM-dd[(T|t| )HH:mm[:ss[(.|,)f{1,7}]]][Z|z|±HH|±HHmm|±HH:mm] - the only shape modified_since takes.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2})(?:[Tt ](?<h>[0-9]{2}):(?<mi>[0-9]{2})(?::(?<s>[0-9]{2})(?:[.,](?<f>[0-9]{1,7}))?)?)?(?<z>[Zz]|[+-][0-9]{2}(?::?[0-9]{2})?)?$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex IsoCutoff();
 
     /// <summary>before / after are absent, not null, when no context was asked for.</summary>
     private static readonly JsonSerializerOptions OmitNulls = new()
@@ -241,7 +338,9 @@ public sealed class FileTools
                  "Refused with nothing written: a file that does not exist (use file_write), a directory, a symlink or junction (edit its target), a file with more than one hard link, a read-only file, a file over 16 MiB or an edit that would make it larger than 16 MiB, " +
                  "bytes that are not valid in the encoding (with no byte-order mark, auto also refuses text containing NUL characters: pass encoding:utf-16 if the file is UTF-16, or encoding:utf-8 if it really is UTF-8), " +
                  "a new_string the encoding cannot represent, and a file that changed while it was being edited. If the swap itself fails the original is left in place or put back; a file that was removed meanwhile is not recreated. " +
-                 "Returns {path, replacements, firstLine, encoding, bom, lineEndings (crlf|lf|mixed|none), bytesBefore, bytesAfter}.")]
+                 "Edits of one file are serialized, and another program's change is never overwritten: if another writer changes the file during the swap, its content is put back, your edit is saved beside it as ~wmcp-<hex>.edit, and the error names both files (re-read and re-apply). " +
+                 "Returns {path, replacements, firstLine, encoding, bom, lineEndings (crlf|lf|mixed|none), bytesBefore, bytesAfter}, plus retainedBackup and note when another program still had the previous version open: " +
+                 "that backup is kept, because anything that program writes now goes to it.")]
     public async Task<string> FileEdit(
         [Description("File to edit (absolute path; it must exist)")] string path,
         [Description("The exact text to replace, copied from the file (file_read); must occur once unless replace_all")] string old_string,
@@ -275,7 +374,12 @@ public sealed class FileTools
             lineEndings = result.LineEndings,
             bytesBefore = result.BytesBefore,
             bytesAfter = result.BytesAfter,
-        });
+            // P2-A: present only when a writer still held the previous version open.
+            retainedBackup = result.RetainedBackup,
+            note = result.RetainedBackup is { } kept
+                ? $"Another program still had the previous version open, so it was kept; anything that program writes to it now goes to '{kept}'."
+                : null,
+        }, OmitNulls);
     }
 
     /// <summary>
