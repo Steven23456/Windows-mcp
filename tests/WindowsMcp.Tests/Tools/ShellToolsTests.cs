@@ -310,4 +310,102 @@ public class ShellToolsTests
         json.Should().Contain("\"StdoutTrimmedChars\":0", "both counts are on every result");
         json.Should().Contain("\"StderrTrimmedChars\":0");
     }
+
+    // ---- P1: the process-lifecycle signals on the wire (additive JSON) --------------------------
+
+    /// <summary>
+    /// P1 compatibility: the new fields are additive and quiet. OutputIncomplete is written only
+    /// when true, ChildrenLeftRunning only when non-zero, ProcessOwnership only when set; CallId is
+    /// on every result so a client can match a call to its WindowsMcp.Timing record.
+    /// </summary>
+    [Fact]
+    public async Task Powershell_result_json_omits_the_P1_signals_at_their_defaults_and_always_writes_CallId()
+    {
+        var tools = MakeTools(ps: Service(SampleResult with { CallId = "ps-1" }).Object);
+
+        var json = await tools.Powershell("'hi'", new RecordingProgress());
+
+        json.Should().Contain("\"CallId\":\"ps-1\"", "the call id is always present");
+        json.Should().NotContain("OutputIncomplete", "false is omitted");
+        json.Should().NotContain("ChildrenLeftRunning", "0 is omitted");
+        json.Should().NotContain("ProcessOwnership", "null is omitted - the job object owns the call");
+    }
+
+    [Fact]
+    public async Task Powershell_result_json_reports_the_P1_signals_when_set()
+    {
+        var tools = MakeTools(ps: Service(SampleResult with
+        {
+            OutputIncomplete = true,
+            ChildrenLeftRunning = 2,
+            CallId = "ps-7",
+            ProcessOwnership = "treeKill",
+        }).Object);
+
+        var json = await tools.Powershell("'hi'", new RecordingProgress());
+
+        json.Should().Contain("\"OutputIncomplete\":true");
+        json.Should().Contain("\"ChildrenLeftRunning\":2");
+        json.Should().Contain("\"CallId\":\"ps-7\"");
+        json.Should().Contain("\"ProcessOwnership\":\"treeKill\"");
+    }
+
+    [Fact]
+    public async Task Powershell_background_json_carries_the_job_signals_only_when_set()
+    {
+        var quiet = new Mock<IJobService>();
+        quiet.Setup(j => j.StartAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(SampleJob);
+        var loud = new Mock<IJobService>();
+        loud.Setup(j => j.StartAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SampleJob with { ProcessOwnership = "treeKill" });
+
+        var quietJson = await MakeTools(jobs: quiet.Object).Powershell("Start-Sleep 30", new RecordingProgress(), background: true);
+        var loudJson = await MakeTools(jobs: loud.Object).Powershell("Start-Sleep 30", new RecordingProgress(), background: true);
+
+        quietJson.Should().NotContain("OutputIncomplete").And.NotContain("ChildrenLeftRunning").And.NotContain("ProcessOwnership");
+        loudJson.Should().Contain("\"ProcessOwnership\":\"treeKill\"");
+    }
+
+    /// <summary>
+    /// P1 step 1: the description says what the signals mean - "a process the command started still
+    /// held the output open; it was left running (see process list)" - so the model does not read
+    /// OutputIncomplete as a failure, or a left-running child as a leak.
+    /// </summary>
+    [Fact]
+    public void Powershell_description_explains_the_output_and_children_signals()
+    {
+        var description = typeof(ShellTools).GetMethod(nameof(ShellTools.Powershell))!
+            .GetCustomAttribute<System.ComponentModel.DescriptionAttribute>()!.Description;
+
+        description.Should().ContainEquivalentOf("OutputIncomplete");
+        description.Should().ContainEquivalentOf("ChildrenLeftRunning");
+        description.Should().ContainEquivalentOf("left running");
+    }
+
+    /// <summary>
+    /// P1-R2 N4: in tree-kill mode the server owns no job, so it cannot count what the script left
+    /// running and reports <c>ChildrenLeftRunning</c> 0 - which must not be read as "none were left".
+    /// The description says so in one sentence that names ChildrenLeftRunning, "not counted" and
+    /// treeKill (e.g. "ChildrenLeftRunning is not counted when ProcessOwnership is treeKill").
+    /// </summary>
+    [Fact]
+    public void Powershell_description_says_ChildrenLeftRunning_is_not_counted_in_treeKill_mode()
+    {
+        var description = typeof(ShellTools).GetMethod(nameof(ShellTools.Powershell))!
+            .GetCustomAttribute<System.ComponentModel.DescriptionAttribute>()!.Description;
+
+        ShouldSayChildrenAreNotCountedInTreeKillMode(description);
+    }
+
+    internal static void ShouldSayChildrenAreNotCountedInTreeKillMode(string description)
+    {
+        description.Should().ContainEquivalentOf("not counted",
+            "N4: in treeKill mode ChildrenLeftRunning is 0 because nothing is counted, not because nothing was left running");
+        var sentences = System.Text.RegularExpressions.Regex.Split(description, @"(?<=\.)\s+");
+        sentences.Should().Contain(
+            s => s.Contains("not counted", StringComparison.OrdinalIgnoreCase)
+                 && s.Contains("treeKill", StringComparison.Ordinal)
+                 && s.Contains("ChildrenLeftRunning", StringComparison.Ordinal),
+            "the caveat must sit in one sentence that ties 'not counted' to ChildrenLeftRunning and treeKill; description:\n{0}", description);
+    }
 }

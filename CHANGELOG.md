@@ -1090,6 +1090,65 @@
   digest) is pending credential provisioning. Design survived two adversarial review rounds
   (Claude-opus + cross-model Gemini/OpenAI), which caught and fixed a workflow script-injection and
   a rename bypass before merge.
+- **Reproducible restores: every package pinned, a committed lock file per project** (WMCP-11,
+  plan P6; version 0.7.4). The floating ranges are gone: `H.InputSimulator` 1.5.0,
+  `Microsoft.Windows.CsWin32` 0.3.371, `System.Drawing.Common` / `System.Management` /
+  `System.ServiceProcess.ServiceController` 10.0.16, `TextCopy` 6.2.1 and, in the test project,
+  `Moq` 4.21.0. `Directory.Build.props` sets `RestorePackagesWithLockFile`, so each project has a
+  committed `packages.lock.json`, and gives the two `src` projects `RuntimeIdentifiers=win-x64`
+  plus `EnableSingleFileAnalyzer`, so a plain build and the release publish restore the same graph
+  (the test project, never published, keeps the plain shape). `scripts/build-release.ps1` adds
+  `-p:RestoreLockedMode=true`; `dotnet restore Windows-mcp.slnx --locked-mode` is the check. A
+  package update is now a deliberate change that moves the pin and the lock file together.
+- **`WindowsMcpHost.BuildStdioHost` — a testable seam for the stdio host** (H-3, plan P6). It
+  builds (never runs) what `Program.RunStdioAsync` used to build inline, mirroring
+  `BuildHttpApp`; `RunStdioAsync` now only sets the console encoding and runs it.
+  `Hosting/StdioHostTests` covers the parsed options reaching the services, the tool filter
+  matching the HTTP host, the stdio transport registered but not started, stderr-only logging,
+  and the test-bin (and, when current, `bundle/`) exe honouring `--toolset` over real stdio.
+- **README "From a clone"** (H-2, plan P6, decision 10: document only). A clone has no binaries,
+  so the plugin's `Windows-mcp` entry stays disconnected until `.\scripts\build-release.ps1` (or
+  `.\build.ps1`) has created `bundle/WindowsMcp.exe`; the section says so. No release assets.
+- **Every `powershell` call and background job runs in its own Win32 job object** (WMCP-10,
+  plan P1; version 0.7.5; no new tool, parameter or service). `Services/ProcessJob.cs` wraps one
+  job object per call or job, created with `KILL_ON_JOB_CLOSE` — the server holds the only
+  handle, so a server that dies, even killed hard, takes every attached child with it — and
+  `BREAKAWAY_OK`, so a script's explicit `CREATE_BREAKAWAY_FROM_JOB` still leaves the job (plain
+  `Start-Process` children stay in it). `Services/OwnedProcess.cs`, shared by both services,
+  launches the process, assigns it, and is the single termination path for the timeout, the
+  backstop, the caller's cancel, `job cancel` and shutdown: `TerminateJobObject`, which also
+  reaches a grandchild whose parent has already exited (the tree kill misses it, experiment
+  P1-X2). It is a state machine that decides **once** between the script exiting on its own and
+  any kill source, so a kill that arrives after a normal exit does nothing. When the job object
+  cannot be created, or a still-running process cannot be assigned, the call is not failed: one
+  stderr warning names the Win32 error (never the command) and the call runs in **tree-kill
+  mode** (`Kill(entireProcessTree:true)`, as before), reported as `ProcessOwnership:"treeKill"`.
+  The ownership boundary: the server owns every process in the job; a descendant started between
+  `Process.Start` and the assignment, and every process of a tree-kill-mode call, are not owned.
+  The job-object family (`CreateJobObject`, `SetInformationJobObject`,
+  `AssignProcessToJobObject`, `TerminateJobObject`, `QueryInformationJobObject` and the
+  `JOBOBJECT_*` structs) joins `NativeMethods.txt`.
+- **`PSResult`, `JobInfo` and `JobOutput` report what a script left behind** (plan P1; additive,
+  PascalCase like the rest of the JSON). `OutputIncomplete` (omitted when false): a process the
+  script started still held stdout or stderr open when the 2 s drain ran out. `ChildrenLeftRunning`
+  (omitted when 0): the script exited on its own and left N live processes in its job, console
+  hosts (`conhost.exe`) not counted; they were detached, not killed (decision 1). The two are
+  independent: a child can hold the pipe, stay alive, or both. `ProcessOwnership` (omitted when
+  null): `"treeKill"` when the job object was unavailable, and then `ChildrenLeftRunning` is not
+  counted, so its absence means nothing. `CallId` (`PSResult` only, always written): `ps-<n>`,
+  unique per server process. The `powershell` and `job` descriptions say what each means.
+- **One timing record per `powershell` call and per job** (P8-D, plan P1). At `Information` under
+  the logger category `WindowsMcp.Timing` (stderr, both transports): `Timing <CallId> queueMs=…
+  execMs=… drainMs=… cleanupMs=… outcome=… outputIncomplete=… childrenLeftRunning=…`, from one
+  monotonic clock. `outcome` is `completed`, `timedOut`, `cancelled` or `failed` (a call
+  terminated by shutdown records `cancelled`); a job's record is keyed by its job id and its
+  outcome is the job's final state. A record never contains the command, the script path,
+  arguments, environment or output. `queueMs` includes the previous call's drain and cleanup,
+  because the gate is released only after both. Tests for this entry and the two below:
+  `OutputPumpTests`, `OwnedProcessTests`, `ProcessJobTests`, `HostLifetimeTests` (a server killed
+  hard over stdio, with and without a detached child), and the `DrainRaces`, `Lifecycle` and
+  `Round2` parts of `PowerShellServiceTests` and `JobServiceTests`, with the pipe-holding fixture
+  `tests/WindowsMcp.Tests/Assets/pipe-holding-fixture.ps1`.
 
 ### Changed
 
@@ -1523,17 +1582,85 @@
   rather than kept alongside: two solution files in the root make a bare `dotnet build` fail with
   `MSB1011`. CI (`ci.yml`) and `ServerInfoTests.RepoRoot()` (which located the repo by the `.sln`)
   now look for the `.slnx`.
+- **The stdio host no longer reads the command line** (H-3, plan P6). `Program.RunStdioAsync`
+  passed `args` to `Host.CreateApplicationBuilder(args)`, so a stray `--Logging:...` or other
+  configuration-style argument could reconfigure the host behind `ServerOptions`. The builder is
+  now created with no arguments (in `WindowsMcpHost.BuildStdioHost`), as the HTTP host already
+  was: `ServerOptions.Parse` is the only command-line reader on both transports.
+- **Version 0.7.4** (`Directory.Build.props` and `.claude-plugin/plugin.json`).
+- `todo.md` now points at `docs/plans/README.md` (P1 to P8) for the open review findings and the
+  remaining items; the plugin-delivery, `ruff`-hook and stdio-seam entries closed with P6, and the
+  two `startup_report` items moved to P7.
+- **A normal exit returns at most 2 s after the script exits** (plan P1, behaviour change). A
+  `powershell` call or job whose script started a process that still holds the output pipe used
+  to wait for that process; it now returns (or reaches its final state) after the 2 s drain with
+  `OutputIncomplete:true` and the output read so far, and the process keeps running.
+- **The job limit counts starting jobs** (WMCP-01, plan P1, behaviour change). A start whose
+  process is still launching holds one of the 8 slots, and the count in `Job limit reached (N
+  running, max 8)` includes it.
+- **Children still attached to a call die with the server** (WMCP-10, plan P1, behaviour change).
+  Before, a server that exited or was killed left them orphaned. Processes reported in
+  `ChildrenLeftRunning` were detached and are not touched; neither are the processes of a
+  tree-kill-mode call. A script's explicit `CREATE_BREAKAWAY_FROM_JOB` still works, as before.
+- **Shutdown refuses new work and terminates what is in flight** (WMCP-10, plan P1, behaviour
+  change). A `powershell` call that reaches the launch after shutdown began is refused with `The
+  server is shutting down; the call was not started.`, and one that shutdown terminated returns
+  with `The server is shutting down; the call was terminated.` last in `Errors`. A job start that
+  loses to shutdown gets `The server is shutting down; the job was not started.`; one that
+  launched but registered only after shutdown's 5 s wait gets `The server is shutting down; the
+  job was started and then terminated.`
+- **`job cancel` returns `false` once the script has exited on its own** (plan P1, behaviour
+  change, decision 1), even while the job is still `running` through its drain: what the script
+  left running is not the job's to kill. Likewise a caller's cancel that arrives during the drain
+  after a normal exit returns the completed result instead of killing anything.
+- **Version 0.7.5** (plan P1; `Directory.Build.props` and `.claude-plugin/plugin.json`).
 
 ### Removed
 
+- **The Python-era `ruff` PostToolUse hook** (H-1, plan P6, decision 11). `.claude/settings.json`
+  ran `ruff format` / `ruff check` on every Edit and Write — a process spawned per edit that did
+  nothing to a `.cs` file. The PreToolUse sensitive-file guard drops its `pypi_key` pattern and
+  keeps `token` and `.env`.
+- **The binaries tracked under `scripts/dist/`** (H-4, plan P6, decision 9: `WindowsMcp.exe`,
+  `aspnetcorev2_inprocess.dll`, `libSkiaSharp.dll`) are untracked and the folder is in
+  `.gitignore`. History is not rewritten. The release exe is `bundle/WindowsMcp.exe`, also
+  gitignored.
 - **The Node dev utilities under `tools/`** (`create-dependency-graph`, `chunking-for-files`,
   `compress-for-context`). They predate the C# rewrite, nothing in the build, tests, scripts or
   docs used them, and their output was already removed on 2026-09-04; their three npm lockfiles
   were the only JavaScript dependencies left in the repo. The code stays in git history
   (last at `09c7b39`).
+- **`PowerShellService.Pump`, `HarvestAsync` and `HarvestGrace`, and
+  `PowerShellServiceHarvestTests`** (internal, plan P1). C-6's timeout-only harvest is replaced by
+  the shared `OutputPump` and its bounded drain on every exit path (see *Fixed*); its tests moved
+  to `OutputPumpTests` and the `DrainRaces` parts of `PowerShellServiceTests` and
+  `JobServiceTests`.
 
 ### Fixed
 
+- **A process left holding the output pipe no longer holds the call, the gate or the job slot**
+  (WMCP-03, plan P1). Both services read stdout and stderr to end of stream after the script
+  exited, and only the foreground timeout path was bounded, so a child that inherited the pipe
+  (`start /b`, MSBuild node reuse, a dev server) kept a `powershell` call — and the serialization
+  gate every PowerShell-backed tool shares — waiting until it exited, and kept a job `running`
+  with its slot taken. The new `Services/OutputPump.cs`, used by both services, drains every exit
+  path (normal exit, timeout, backstop, shutdown) for at most 2 s (`OutputPump.DefaultGrace`)
+  after the script exits; the caller's own cancel does not wait at all. When the drain gives up,
+  the pump switches to discard: it keeps reading to end of stream without appending, so a child
+  left running never blocks on a full pipe, and closes our end at end of stream. A normal exit
+  detaches what the script left running from the job **before** the drain, so neither a late
+  kill source nor a server death during the drain can reach it.
+- **Concurrent job starts can no longer exceed the 8-job limit** (WMCP-01, plan P1). The limit
+  counted only registered jobs, so a burst of starts could all pass the check before any of them
+  registered. `JobService.StartAsync` now admits and reserves in one critical section, and a
+  start that fails or is cancelled releases its reservation exactly once, with its process
+  terminated and its temp script deleted.
+- **Shutdown no longer misses a starting job or an in-flight call** (WMCP-10, plan P1). A launch
+  gate under each service's lock decides between launching and shutdown, so nothing launches
+  after `Dispose` begins. `PowerShellService.Dispose` and `JobService.Dispose` terminate every
+  in-flight call and running job through its `OwnedProcess` and wait up to 5 s, outside the lock
+  the calls need to finish; a job start still launching after that wait terminates itself. The
+  messages are under *Changed*.
 - **`service list` no longer fails outright when one service's start type cannot be read, and
   `startup_report` no longer loses its services section with it.** The SCM start-type query needs
   `SERVICE_QUERY_CONFIG`, which some services' DACLs deny (McmSvc) and which fails for a service

@@ -22,8 +22,12 @@ dotnet publish src/WindowsMcp -c Release -o bundle -r win-x64 --self-contained `
     -p:PublishSingleFile=true `
     -p:EnableCompressionInSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=none
+    -p:DebugType=none `
+    -p:RestoreLockedMode=true
 ```
+
+`RestoreLockedMode` makes the publish fail rather than resolve a package version other than
+the one in the committed `packages.lock.json` (every package is pinned; WMCP-11).
 
 `IncludeNativeLibrariesForSelfExtract` is what makes it genuinely one file — without it
 `libSkiaSharp.dll` and `aspnetcorev2_inprocess.dll` are left loose next to the exe. One
@@ -66,6 +70,20 @@ The `.mcp.json` at the repo root is the **plugin** manifest: its
 as a Claude Code plugin **and** a locally built `bundle/WindowsMcp.exe` is present (`bundle/`
 is gitignored, so a fresh clone has none). Opening this repo as a plain project shows that
 server as disconnected. Register the exe explicitly as above instead.
+
+### From a clone
+
+No binaries are published, so a clone has to build the exe before the plugin or a registration can
+start it:
+
+1. Install the .NET 10 SDK.
+2. From the repo root, run `.\scripts\build-release.ps1` (or `.\build.ps1`). It creates
+   `bundle/WindowsMcp.exe`, which takes about 3 minutes on a cold machine.
+3. Then install the repo as a Claude Code plugin, or register `bundle\WindowsMcp.exe` directly as
+   above.
+
+Until step 2 has run, the plugin's `Windows-mcp` entry shows as disconnected. That is expected, not
+a fault.
 
 ## Run over HTTP/HTTPS (remote)
 
@@ -541,6 +559,19 @@ parameter cannot be combined with `background: true` — a job runs until it fin
 `job(cancel)` stops it. Each foreground stream is capped at 1 000 000 characters with the most
 recent tail kept, as a job's output already was; `StdoutTrimmedChars`/`StderrTrimmedChars` say how
 much was dropped.
+
+Every `powershell` call and background job runs in its own Win32 job object, so a timeout,
+`job(cancel)`, server shutdown or the server's own death — even a hard kill — ends every process
+the script started that is still attached, including one whose parent has already exited. A
+script's explicit `CREATE_BREAKAWAY_FROM_JOB` still leaves the job. A normal exit never kills
+anything: processes the script left running (an MSBuild node, a dev server) are detached and
+counted in `ChildrenLeftRunning`, and output waits at most 2 s after the script exits —
+`OutputIncomplete: true` means one of them still held stdout or stderr open. When the job object
+is unavailable the call falls back to the old tree kill and says `ProcessOwnership: "treeKill"`
+(the count is then not taken). Each result carries a `CallId` (`ps-<n>`) that matches one
+`WindowsMcp.Timing` record on stderr (`queueMs`, `execMs`, `drainMs`, `cleanupMs`, `outcome`;
+never the command). At most 8 jobs run at once, counting jobs still starting; a call or job start
+during shutdown is refused with `The server is shutting down; …`.
 
 `scrape(url?, query?, source?, summarize?, max_chars?, window?)` returns
 `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source: "http"`

@@ -76,11 +76,11 @@ internal static class Program
 
         return options.IsHttp
             ? await RunHttpAsync(options)
-            : await RunStdioAsync(args, options);
+            : await RunStdioAsync(options);
     }
 
     /// <summary>The default: JSON-RPC over stdin/stdout, as launched by the plugin's <c>.mcp.json</c>.</summary>
-    private static async Task<int> RunStdioAsync(string[] args, ServerOptions options)
+    private static async Task<int> RunStdioAsync(ServerOptions options)
     {
         // CRITICAL: MCP stdio servers must log to stderr only. stdout is JSON-RPC.
         // CRITICAL: On Windows, Console.Out defaults to the system codepage (cp1252).
@@ -97,13 +97,9 @@ internal static class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         Console.InputEncoding = System.Text.Encoding.UTF8;
 
-        var builder = Host.CreateApplicationBuilder(args);
-        WindowsMcpHost.ConfigureStderrLogging(builder.Logging, http: false);
-
-        builder.AddWindowsMcp(options)
-            .WithStdioServerTransport();
-
-        await builder.Build().RunAsync();
+        // H-3: the host is built by the same seam StdioHostTests exercises.
+        // RunAsync disposes the host when it returns.
+        await WindowsMcpHost.BuildStdioHost(options).RunAsync();
         return 0;
     }
 
