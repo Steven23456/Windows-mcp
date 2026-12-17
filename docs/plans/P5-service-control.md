@@ -180,3 +180,106 @@ follows:
 2. **headless**, once.
 3. **live:** acceptance 2 to 3. Item 4 only with opt-in. Rows SERVICE-xx and STARTUP_REPORT-xx.
 4. `review-agent` → `docs-agent` → PR.
+
+## As built (0.10.0)
+
+Where the code differs from the steps above, the code is what shipped. The version is **0.10.0**
+(`Directory.Build.props` and `.claude-plugin/plugin.json`), for the `service` behaviour changes
+and the `startup_report` `Drivers` section. `IStartupReportService.cs` did not change: `Drivers`
+rides on `StartupReportDto`.
+
+**Step 1 (SVC-1).**
+
+- **The request is bounded too**, not only the wait: `Start()`/`Stop()` run in `Task.Run` under
+  `WaitAsync(15 s, ct)`, because `StartService` can block until the service process connects. An
+  unanswered request is a caller-facing `System.TimeoutException` saying it may still complete,
+  with the state now. So start and stop can take up to 15 s for the request plus 15 s for the
+  state.
+- **The wait** polls `sc.Refresh()` then `Status` every 250 ms (`DefaultPollInterval`) for up to
+  15 s (`DefaultWaitDeadline`) on a `Stopwatch`, the last sleep clamped to what is left. On the
+  deadline: `Service 'X' did not reach Running within 15 s; it is now StartPending.`, or `its state
+  could not be read (<reason>).`
+- **A failed status read is retried** until the deadline. A read denied with Win32 error 5 is
+  answered from the service enumeration, then the driver enumeration.
+- **A start that has read `StartPending` and then `Stopped` fails at once**: `Service 'X' stopped
+  while starting; it is now Stopped.` A `Stopped` read before any pending state keeps waiting.
+- **A refusal** reads `Could not <verb> service 'X': <Windows reason>. It is now <state>.`, the
+  reason unwrapped from the inner `Win32Exception` (through a nested `InvalidOperationException`).
+- **Stop is `Stop(stopDependentServices: false)`** (not in the plan).
+  `ServiceController.Stop()` first stops every running dependant itself, each with its own 30 s
+  `WaitForStatus`, outside the deadline and the token, and a restart would then leave them
+  stopped. Now the SCM refuses (1051) and nothing is stopped.
+- **Cancelling a start or stop returns at once** and leaves a request already sent in flight.
+- **Seams:** the internal constructor gained `control`, `readStatus`, `waitDeadline`,
+  `pollInterval`, `enumerateDrivers` and `enumerateRegistryDrivers`, all optional;
+  `ServiceAction` is an internal enum.
+
+**Step 2 (SVC-2).**
+
+- **A Disabled service is refused before anything is sent** (not in the plan): `Service
+  'X' is Disabled, so it could not be started again after a stop; nothing was changed. Change its
+  start type first, then restart it.` The start type is the SCM's, else the registry's; `Unknown`
+  still restarts.
+- **Cancellation.** The token is checked once on entry. After the Disabled check, the stop
+  request, the stop wait, the start request and the start wait all run on
+  `CancellationToken.None` with their own bounds, so the extra time after a cancel is bounded at
+  about **60 s** (four 15 s bounds), not the 30 s step 2 estimated. A pending cancel is honoured
+  only after them. Nothing is written to stderr for a client that has gone.
+- **Every failure ends with a fresh state read** (`It is now X.` or `Its current state could not
+  be read (…).`), including a start that stops again while starting.
+
+**Step 3 (SVC-3).** As planned. A service-enumeration that fails as well rethrows the denial.
+
+**Step 4 (SVC-4).**
+
+- **`ListDriversAsync` takes the start type from the registry's `Start` value first** (review F1),
+  then the SCM fallback chain: the kernel boots from the registry, while the SCM can report a boot
+  driver it has demoted as Manual. Every `Services` subkey of `Type` 1 or 2 that `GetDevices()`
+  did not return is added with `Status:"NotLoaded"` (a driver written since boot).
+- **`ImagePath` normalisation** goes beyond the plan's forms: a fully quoted path unquoted;
+  `\??\UNC\` to `\\`; `\??\`, `\DosDevices\` and `\GLOBAL??\` stripped; `\SystemRoot` and a
+  root-less `System32\` under the Windows directory; `\Device\HarddiskVolumeN\…` mapped to its
+  drive letter (`QueryDosDeviceW`, a private `DllImport`, not `NativeMethods.txt`). In
+  `BuildDriversAsync`, any other root-less relative path goes under `%windir%`, no value means
+  `System32\drivers\<name>.sys`, and a denied key gives `ImagePath` null.
+- **Only a fully qualified path is probed** (`D:x.sys` and `\dir\x.sys` would otherwise resolve
+  against the server's current drive or directory). `File.GetAttributes` access denied is
+  `ImageUnreadable:true` rather than missing. Only an existing, readable image is
+  signature-checked.
+- **The summary** flags `[UNREADABLE]` (no path, or an unreadable image), then `[MISSING]`, then
+  `[UNTRUSTED]`. CR and LF in driver fields are flattened in the text and the summary, so a
+  registry value cannot forge a line.
+- **The services section** (not in the plan) now shares the normaliser: a fully quoted
+  `ImagePath` stays quoted for `CommandTarget.ResolveFullPath`, so a path with a space is checked
+  whole, and a `\SystemRoot\` path is checked at its resolved location.
+
+**Known limits.**
+
+- **A real start or stop that succeeds is covered live only** (SERVICE-07, operator opt-in). The
+  unit rows script the SCM through the seams; the integration rows cover only refusals of a
+  missing service.
+- **`Stop(false)` is verified by reading the code only.** No test drives a real service with
+  running dependants.
+- **`service status <driver>` still reports the SCM's start type**, while `startup_report` uses
+  the registry's, so the two can disagree for a demoted boot driver.
+- **`service status` falls back only to the service list** when a status query is denied; the
+  start/stop wait falls back to the services and then the drivers. A driver that denies status
+  queries still fails `service status` with the denial.
+
+**Tests.** The plan's rows are spread over these classes:
+
+- `ServiceControlServiceWaitTests` (new; steps 1 and 2, and the review rows);
+- `ServiceControlServiceStartTypeTests` (step 3 and the `ListDriversAsync` unit rows);
+- `ServiceControlServiceTests` (Integration: `List_drivers_contains_tcpip`,
+  `GetStatus_succeeds_for_every_listed_service` and the missing-service refusals);
+- `StartupReportServiceTests` and `StartupReportServiceIntegrationTests` (new; holds
+  `Real_report_has_drivers_and_trusts_inbox_drivers`, not `StartupReportServiceTests`);
+- `StartupHelpersTests` (the normaliser and the renderer rows, `Untrusted_driver_is_flagged`
+  among them; there is no `StartupReportRendererTests`);
+- `ProcessToolsTests` and `StartupToolsTests` (the tool surface and the `[Description]`s);
+- `P5Seams.cs` is a reflection helper for the seam constructor, not a test class.
+
+**Live acceptance.** Not yet recorded. The rows are SERVICE-10 (refusal text), SERVICE-11 (the
+Disabled refusal), SERVICE-12 (criterion 2), STARTUP_REPORT-06 to STARTUP_REPORT-08 (criterion 3)
+and SERVICE-07 (criterion 4, operator opt-in, never automated) in
+`docs/testing/e2e-test-plan.md`; SERVICE-06 and SERVICE-08 have their P5 expectations.

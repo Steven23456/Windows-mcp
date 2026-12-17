@@ -1183,6 +1183,29 @@
   *Fixed*: `WebServiceBodyTests` (new), `WebServiceRequestTests`, `WebServiceScrapeTests`,
   `WebToolsTests`, `WatchServiceTests`, `EventRingBufferTests`, `WatchToolsTests` (new), with new
   endpoints in `Fixtures/LocalHttpServerFixture.cs`.
+- **`startup_report` lists kernel and file-system drivers: `Drivers`** (SVC-4, plan P5 decision 7;
+  additive, no new tool or service). `ServiceController.GetServices()` returns Win32 services
+  only, so drivers, a classic persistence point, never reached the report. The JSON gains
+  `Drivers`, an init-only member of `StartupReportDto` that defaults to empty, so every existing
+  key is unchanged; each `StartupDriverEntry` carries `Name`, `DisplayName`, `Status`,
+  `StartType`, `ImagePath`, `TargetExists`, `Trusted`, `Signer` and `ImageUnreadable`. Kept: Boot,
+  System, Automatic and Unknown start types. The new `IServiceControlService.ListDriversAsync`
+  reads `ServiceController.GetDevices()` with the start type from the registry's `Start` value
+  first, then the SCM (the SCM can report a boot driver as Manual), and adds every `Services` key
+  of `Type` 1 or 2 that is not loaded, with `Status:"NotLoaded"`: a driver written to the
+  registry since boot. `ImagePath` is normalised as the kernel reads it: `\SystemRoot`,
+  `System32\`, `\??\`, `\??\UNC\`, `\DosDevices\`, `\GLOBAL??\`, `\Device\HarddiskVolumeN` to
+  its drive letter, and a root-less path under `%windir%`; no value means
+  `System32\drivers\<name>.sys`. A path that is not fully qualified is never probed (it would
+  resolve against the server's own directory), and only an existing, readable image gets the
+  catalog-aware signature check. The text format gets a `Drivers` section after the services and
+  `drivers=N` in the counts line; the summary adds a `[driver] <name> -> <path>` line only for
+  `[UNREADABLE]`, `[MISSING]` or `[UNTRUSTED]`, so a clean box adds nothing but the count. CR and
+  LF in a driver's name, display name or path are flattened, so a registry value cannot forge a
+  report line (`Services/StartupReportService.cs`, `Startup/StartupReportRenderer.cs`,
+  `Models/StartupReportDtos.cs`). Tests: `ServiceControlServiceStartTypeTests`,
+  `ServiceControlServiceTests`, `StartupReportServiceTests`,
+  `StartupReportServiceIntegrationTests` (new), `StartupHelpersTests`, `StartupToolsTests`.
 
 ### Changed
 
@@ -1719,6 +1742,30 @@
   its `error` entry (`Services/WatchService.cs`).
 - **Version 0.9.0** (plan P3; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
   `watch poll` behaviour change and the new body budgets.
+- **`service start`/`stop` refusals now carry the Windows reason and the state the service is in
+  now** (SVC-1, plan P5; **behaviour change** in the error text). The SCM's `Cannot start service
+  X on computer '.'` hid the reason; a refusal is now the `InvalidOperationException` `Could not
+  <verb> service 'X': <Windows reason>. It is now <state>.` The control request is bounded at
+  15 s and by the caller's token, then the status is polled every 250 ms for up to 15 s on a
+  monotonic clock; a failed status read is retried until the deadline, and one denied
+  (Win32 error 5) is answered from the service list, then the driver list. A start that goes
+  `StartPending` and then `Stopped` fails at once instead of after 15 s. Cancelling a start or
+  stop returns at once and leaves a request already sent in flight.
+- **`service stop` no longer stops dependent services** (plan P5; **behaviour change**). It used
+  `ServiceController.Stop()`, which first stops every running dependant itself, each with its
+  own 30 s wait outside the deadline and the token. It is now `Stop(stopDependentServices:
+  false)`: a service with running dependants is refused by the SCM (error 1051), the refusal says
+  so, and nothing is stopped.
+- **`service restart` refuses a Disabled service, and every failure says what state it left**
+  (SVC-2, plan P5; **behaviour change**). A Disabled service (SCM start type, else the registry's)
+  is refused before anything is sent, since its start would fail after the stop. Every other
+  failure ends with a fresh read of the service's state (or that it could not be read), so a
+  service left stopped is reported as stopped. Once the restart is past that check, the stop, the
+  stop wait, one start attempt and its wait run to completion on their own 15 s bounds even if the
+  caller cancels; the cancellation is honoured after them as an `OperationCanceledException`. The
+  `service` `[Description]` says all of this.
+- **Version 0.10.0** (plan P5; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `service` behaviour changes and the `startup_report` `Drivers` section.
 
 ### Removed
 
@@ -1820,6 +1867,23 @@
   handler, so a buffer overflow or a deleted watched directory just stopped the events, and the
   next `poll` answered `[]`. See *Added* for the entries and fields, *Changed* for the behaviour.
   `EventRingBuffer.Dropped` is now read under the ring's lock.
+- **A `service` start or stop that times out is no longer masked** (SVC-1, plan P5).
+  `ServiceController.WaitForStatus` throws `System.ServiceProcess.TimeoutException`, which
+  `ToolErrors` does not treat as caller-facing, so a 15 s timeout reached the client as `An error
+  occurred invoking 'service'`, and the token passed to `Task.Run` was never seen inside the wait.
+  The polled wait now throws a caller-facing `System.TimeoutException` naming the service, the
+  target state, the 15 s limit and the state it is in now (e2e SERVICE-08)
+  (`Services/ServiceControlService.cs`; tests `ServiceControlServiceWaitTests` (new),
+  `ProcessToolsTests`).
+- **`service status` agrees with `service list` for a service that denies status queries**
+  (SVC-3, plan P5). Opening the service needs `SERVICE_QUERY_STATUS`, so such a service was listed
+  but `status` failed with `Cannot open X service`. A describe denied with Win32 error 5 now
+  answers from the enumerated row (by service name, then display name); a name that is not
+  enumerated still rethrows the denial, never "not found" (`ServiceControlServiceStartTypeTests`).
+- **`startup_report`'s services section checks the right file for two `ImagePath` forms** (plan
+  P5). A fully quoted `ImagePath` with a space in it was cut at the space before the signature
+  check; it is now kept whole. A `\SystemRoot\…` path was checked as written, which resolves
+  nowhere; it is now checked at the path under the Windows directory (`StartupReportServiceTests`).
 - **`service list` no longer fails outright when one service's start type cannot be read, and
   `startup_report` no longer loses its services section with it.** The SCM start-type query needs
   `SERVICE_QUERY_CONFIG`, which some services' DACLs deny (McmSvc) and which fails for a service

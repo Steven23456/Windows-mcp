@@ -68,6 +68,7 @@ public sealed class StartupReportService : IStartupReportService
         var folders = await Safe(() => BuildStartupFoldersAsync(ct), "startup_folders", errors, Array.Empty<StartupFolderEntry>());
         var tasks = await Safe(() => BuildTasksAsync(ct), "scheduled_tasks", errors, Array.Empty<StartupTaskEntry>());
         var services = await Safe(() => BuildServicesAsync(ct), "services", errors, Array.Empty<StartupServiceEntry>());
+        var drivers = await Safe(() => BuildDriversAsync(ct), "drivers", errors, Array.Empty<StartupDriverEntry>());
         var hosts = await Safe(() => BuildHostsAsync(ct), "hosts", errors, Array.Empty<HostsEntry>());
         var dns = await Safe(() => Task.FromResult(BuildDns()), "dns", errors, Array.Empty<DnsEntry>());
         var lsp = await Safe(() => Task.FromResult(BuildLsp()), "lsp", errors, Array.Empty<LspProviderEntry>());
@@ -83,7 +84,10 @@ public sealed class StartupReportService : IStartupReportService
 
         return new StartupReportDto(
             await BuildHeaderAsync(ct), processes, run, folders, tasks, services, hosts, dns, lsp, shell,
-            cpl, ats, ifeo, winlogon, appinit, activeSetup, proxy, zone, errors.ToArray());
+            cpl, ats, ifeo, winlogon, appinit, activeSetup, proxy, zone, errors.ToArray())
+        {
+            Drivers = drivers,
+        };
     }
 
     // ---- header -------------------------------------------------------------------------
@@ -235,8 +239,70 @@ public sealed class StartupReportService : IStartupReportService
             }
             catch { /* missing ImagePath */ }
 
-            var (t, sig) = Sig(CommandTarget.ResolveFullPath(NormalizeImagePath(bin)));
+            // A fully quoted ImagePath stays quoted for ResolveFullPath, which then keeps it whole
+            // (unquoted, a path with a space and no ".exe" would be cut at the space).
+            var normalized = NormalizeImagePath(bin);
+            if (normalized is not null && IsFullyQuoted(bin!.Trim())) normalized = "\"" + normalized + "\"";
+            var (t, sig) = Sig(CommandTarget.ResolveFullPath(normalized));
             list.Add(new StartupServiceEntry(s.Name, s.DisplayName, s.Status, s.StartType, bin, t, sig));
+        }
+        return list.ToArray();
+    }
+
+    // ---- drivers (P5 SVC-4) -------------------------------------------------------------
+
+    /// <summary>
+    /// Kernel and file-system drivers that load without anyone asking (Boot, System, Automatic,
+    /// and Unknown, which a security report keeps rather than drops), each with its image path and
+    /// a catalog-aware signature check. A driver with no ImagePath value is loaded by the kernel from
+    /// System32\drivers\&lt;name&gt;.sys, so that is the path checked; only a key that cannot be read
+    /// leaves the path unknown.
+    /// </summary>
+    private async Task<StartupDriverEntry[]> BuildDriversAsync(CancellationToken ct)
+    {
+        var drivers = await _services.ListDriversAsync(ct);
+        var list = new List<StartupDriverEntry>();
+        foreach (var d in drivers.Where(d => d.StartType is "Boot" or "System" or "Automatic" or "Unknown"))
+        {
+            ct.ThrowIfCancellationRequested();
+            string? raw = null;
+            bool unreadable = false;
+            try
+            {
+                var v = await _registry.GetAsync("HKLM", $"SYSTEM\\CurrentControlSet\\Services\\{d.Name}", "ImagePath", ct);
+                // A string value as Windows stores it; anything else (binary, multi-string) is not a
+                // path the kernel would load, so the default applies rather than "System.Byte[]".
+                raw = v.Data as string ?? (v.Data as string[])?.FirstOrDefault();
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                unreadable = true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // no ImagePath value (or no key): the kernel's default applies
+            }
+
+            if (unreadable)
+            {
+                list.Add(new StartupDriverEntry(d.Name, d.DisplayName, d.Status, d.StartType, null, false, false, null));
+                continue;
+            }
+
+            string path = string.IsNullOrWhiteSpace(raw)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers", d.Name + ".sys")
+                : NormalizeImagePath(raw)!;
+            // The kernel loads a relative driver path (no drive, no volume) from under %SystemRoot%,
+            // so Temp\evil.sys is C:\Windows\Temp\evil.sys - never the server's working directory. A
+            // drive-relative C:x.sys or an unmapped \Device\ path is left as it is: unresolvable, so
+            // it is reported missing at its own path rather than at an invented one.
+            if (!Path.IsPathFullyQualified(path) && !path.Contains(':') && !path.StartsWith('\\'))
+                path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), path);
+            // Only a fully qualified path is probed: "D:x.sys" or "\dir\x.sys" would otherwise be
+            // resolved against this process's current directory or drive.
+            var (exists, imageUnreadable) = Path.IsPathFullyQualified(path) ? ProbeImage(path) : (false, false);
+            var (trusted, signer) = exists && !imageUnreadable ? Sig(path) : (false, null);
+            list.Add(new StartupDriverEntry(d.Name, d.DisplayName, d.Status, d.StartType, path, exists, trusted, signer, imageUnreadable));
         }
         return list.ToArray();
     }
@@ -575,8 +641,78 @@ public sealed class StartupReportService : IStartupReportService
         _ => 0,
     };
 
-    private static string? NormalizeImagePath(string? p) =>
-        string.IsNullOrEmpty(p) ? p : (p.StartsWith("\\??\\") ? p[4..] : p);
+    /// <summary>
+    /// A service or driver ImagePath as a path Windows would load: <c>\??\</c> stripped, a fully
+    /// quoted path unquoted, <c>\SystemRoot\</c> and a root-less <c>System32\</c> (the kernel's
+    /// forms for drivers) put under the Windows directory. A service command line with arguments
+    /// is left for <see cref="CommandTarget.ResolveFullPath"/>. Internal for StartupHelpersTests.
+    /// </summary>
+    internal static string? NormalizeImagePath(string? p)
+    {
+        if (string.IsNullOrEmpty(p)) return p;
+        var s = p.Trim();
+        if (IsFullyQuoted(s)) s = s[1..^1];
+        // NT object-namespace forms the kernel accepts: \??\UNC\ and \??\, \DosDevices\, \GLOBAL??\.
+        if (s.StartsWith(@"\??\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + s[8..];
+        foreach (var prefix in new[] { @"\??\", @"\DosDevices\", @"\GLOBAL??\" })
+            if (s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { s = s[prefix.Length..]; break; }
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (s.Equals(@"\SystemRoot", StringComparison.OrdinalIgnoreCase)) return windows;
+        if (s.StartsWith(@"\SystemRoot\", StringComparison.OrdinalIgnoreCase)) return windows + s[@"\SystemRoot".Length..];
+        if (s.StartsWith(@"System32\", StringComparison.OrdinalIgnoreCase)) return Path.Combine(windows, s);
+        if (s.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase) && DeviceToDrive(s) is { } mapped) return mapped;
+        return s;
+    }
+
+    private static bool IsFullyQuoted(string s) =>
+        s.Length >= 2 && s[0] == '"' && s[^1] == '"' && s.IndexOf('"', 1) == s.Length - 1;
+
+    /// <summary>
+    /// \Device\HarddiskVolumeN\rest as the drive letter whose DOS device is that volume, or null
+    /// when no drive letter maps to it.
+    /// </summary>
+    private static string? DeviceToDrive(string ntPath)
+    {
+        var buffer = new char[1024];
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            var letter = drive.Name.TrimEnd('\\');   // "C:"
+            uint n = QueryDosDeviceW(letter, buffer, (uint)buffer.Length);
+            if (n == 0) continue;
+            var device = new string(buffer, 0, Array.IndexOf(buffer, '\0') is var z and >= 0 ? z : (int)n);
+            if (ntPath.Length > device.Length && ntPath.StartsWith(device, StringComparison.OrdinalIgnoreCase) && ntPath[device.Length] == '\\')
+                return letter + ntPath[device.Length..];
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Whether the image exists, and whether Windows refused to let this process look (File.Exists
+    /// says false for both, which would report a locked-away image as missing).
+    /// </summary>
+    private static (bool Exists, bool Unreadable) ProbeImage(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            return ((attributes & FileAttributes.Directory) == 0, false);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return (false, false);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return (true, true);
+        }
+        catch (IOException)
+        {
+            return (false, false);
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint QueryDosDeviceW(string deviceName, char[] targetPath, uint max);
 
     private static bool LooksLikeGuid(string? s) =>
         s is not null && s.StartsWith('{') && s.EndsWith('}') && Guid.TryParse(s, out _);

@@ -177,7 +177,7 @@ the result, never an error.
 | `Process` | List/inspect/kill processes: plain list with a `CpuPercent` column, `sort_by` and `limit` (C-3), recycle-aware lineage + orphan detection (`orphans`), root-grouping, name/cmdline filtering, and recycle-safe kill by PID/name or whole tree — `graceful:true` asks the pid's windows to close and waits `grace_ms` before forcing |
 | `ProcessInspect` | Deep per-process detail: parent PID, command line, start time, loaded modules |
 | `StartProcess` | Start a detached process from a command line, or an executable plus an `args_json` array passed verbatim, with an optional `cwd` and `use_shell_execute`; returns `{pid, executable, args, cwd}` |
-| `Service` | List/status/start/stop/restart Windows services |
+| `Service` | List/status/start/stop/restart Windows services. Start/stop wait up to 15 s for the request and 15 s for the state; a timeout or refusal names the Windows reason and the state the service is in now; `stop` never stops dependants and `restart` refuses a Disabled service (P5) |
 | `ScheduledTask` | List/get/run/create/delete scheduled tasks |
 | `EventLog` | Query the Windows Event Log |
 
@@ -223,7 +223,7 @@ the result, never an error.
 ### Startup Tools (`StartupTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives incl. per-user SIDs, with enabled state), Startup folders, scheduled tasks, auto-start services (plus any whose start type is unreadable), hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone sites. Every file-backed entry has a catalog-aware code-signing trust flag. `format=summary` (default — counts + only flagged entries, inline) \| `json` \| `text` \| `both`; `includeProcesses` opt-in |
+| `StartupReport` | HiJackThis-style boot/persistence report. Sections: Run/RunOnce (all hives incl. per-user SIDs, with enabled state), Startup folders, scheduled tasks, auto-start services (plus any whose start type is unreadable), kernel and file-system drivers that load at boot, system start or automatically (P5 `Drivers`, chosen by the registry `Start` value, registry-only ones included), hosts, DNS, Winsock LSP, shell extensions, Control Panel applets (registry + `System32`/`SysWOW64` `*.cpl`), accessibility ATs, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, browser proxy, trusted-zone sites. Every file-backed entry has a catalog-aware code-signing trust flag. `format=summary` (default — counts + only flagged entries, inline) \| `json` \| `text` \| `both`; `includeProcesses` opt-in |
 
 ### Integrity Tool (`IntegrityTools` — 1 tool)
 | Tool | Purpose |
