@@ -1189,6 +1189,9 @@ restore the captured values with `audio set` and an even number of toggles at th
 | STARTUP_REPORT-06 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{}` (summary) | The counts line reads `… services=N drivers=M hosts=…` with M > 0; no `[driver] … [UNTRUSTED]` line for a Microsoft driver (the catalog check works); any `[driver]` line is `[UNTRUSTED]`, `[MISSING]` or `[UNREADABLE]` — record each. | — |
 | STARTUP_REPORT-07 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{"format":"json"}` | Every key STARTUP_REPORT-01 checks is still there, plus `Drivers`: every entry's `StartType` is `Boot`, `System`, `Automatic` or `Unknown`; `Tcpip` is present with `StartType:"Boot"`, an `ImagePath` ending `\System32\drivers\tcpip.sys` (absolute), `TargetExists:true`, `Trusted:true`, `ImageUnreadable:false`. Any `Status:"NotLoaded"` entry is a driver written to the registry but not loaded — record it. | — |
 | STARTUP_REPORT-08 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{"format":"text"}` | A `== Drivers (M) ==` section after `== Auto-start services (` and before `== Hosts file (`; each line `  <name> (<display>) [<status>/<start>] -> <path>  target=Y\|N trusted=…`, or `[image unreadable]` in place of the two flags. | — |
+| STARTUP_REPORT-09 | T0 | L | P7 (SR-2), fresh bundle 0.11.0: `{}` (summary) | `== Flagged (H high, M medium, L low) ==` followed by `-- High (H) --`, `-- Medium (M) --` and `-- Low (L) --` in that order, every heading present even at 0, each block's line count matching its heading; no `[task]` line for a Microsoft-signed COM handler under `-- High`; every `[UNVERIFIED: <reason>]` line under `-- Low`; no flagged line spans two lines. Record H/M/L and each High line. | — |
+| STARTUP_REPORT-10 | T0 | L | P7 (SR-1), fresh bundle 0.11.0: `{"format":"json"}` | `ScheduledTasks` has COM-handler entries (`ComClassId` set, `ActionArguments` `(COM handler {…})`), NGEN-style ones with a resolved absolute `ActionPath` and a `ComResolution.Source`; every entry with `ComResolution.Certain:false` has `"Trusted": null` and `"Signer": null`; exec tasks still have a boolean `Trusted`. `Flagged` is present and every element has `Kind`, `Line`, `Tag`, `Path` and a `Severity` of `High`, `Medium` or `Low`, the counts agreeing with STARTUP_REPORT-09. Record each distinct `Reason` and any `CheckedProfiles`. | — |
+| STARTUP_REPORT-11 | T0 | L | P7 (SR-1), fresh bundle 0.11.0: `{"format":"text"}` | Each COM-handler task in `== Scheduled tasks (` with `Trusted:null` in STARTUP_REPORT-10 shows `[unverified: <reason>]` in place of `target=… trusted=…`; every other task line keeps the two flags. Record first-call elapsed against STARTUP_REPORT-01's. | — |
 | VERIFY_SIGNATURE-01 | T0 | L | `C:\Windows\System32\notepad.exe`; `C:\Windows\System32\drivers\tcpip.sys`; `C:\Windows\System32\drivers\etc\hosts` | `{Trusted:true, Signer:"CN=Microsoft Windows, …"}`; `{Trusted:true, Signer:null}` (catalog); `{Trusted:false, Signer:null}`. | — |
 | VERIFY_SIGNATURE-02 | T0 | L | `C:\no-such-file-<runid>.exe`; `""`; `C:\Windows` (a directory); `notepad.exe` (relative) | **All** `{Trusted:false, Signer:null}` with no error — file S3 (a missing file is indistinguishable from an unsigned one; the tool should raise `FileNotFoundException` naming the path, and apply the absolute-path rule). | — |
 | VERIFY_SIGNATURE-03 | T0 | L | A `Services` entry from `startup_report` JSON with `Trusted:true` re-verified here | Agrees. | — |
@@ -1488,7 +1491,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 
 <!-- INDEX-START -->
 
-627 test ids, 74 features (generated; do not edit by hand).
+630 test ids, 74 features (generated; do not edit by hand).
 
 | Feature | Tests | Ids |
 |---|---|---|
@@ -1554,7 +1557,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | SHORTCUT | 8 | SHORTCUT-01, SHORTCUT-02, SHORTCUT-03, SHORTCUT-04, SHORTCUT-05, SHORTCUT-06, SHORTCUT-07, SHORTCUT-08 |
 | SNAPSHOT | 10 | SNAPSHOT-01, SNAPSHOT-02, SNAPSHOT-03, SNAPSHOT-04, SNAPSHOT-05, SNAPSHOT-06, SNAPSHOT-07, SNAPSHOT-08, SNAPSHOT-09, SNAPSHOT-10 |
 | START_PROCESS | 9 | START_PROCESS-01, START_PROCESS-02, START_PROCESS-03, START_PROCESS-04, START_PROCESS-05, START_PROCESS-06, START_PROCESS-07, START_PROCESS-08, START_PROCESS-09 |
-| STARTUP_REPORT | 8 | STARTUP_REPORT-01, STARTUP_REPORT-02, STARTUP_REPORT-03, STARTUP_REPORT-04, STARTUP_REPORT-05, STARTUP_REPORT-06, STARTUP_REPORT-07, STARTUP_REPORT-08 |
+| STARTUP_REPORT | 11 | STARTUP_REPORT-01, STARTUP_REPORT-02, STARTUP_REPORT-03, STARTUP_REPORT-04, STARTUP_REPORT-05, STARTUP_REPORT-06, STARTUP_REPORT-07, STARTUP_REPORT-08, STARTUP_REPORT-09, STARTUP_REPORT-10, STARTUP_REPORT-11 |
 | STORAGE_HEALTH | 4 | STORAGE_HEALTH-01, STORAGE_HEALTH-02, STORAGE_HEALTH-03, STORAGE_HEALTH-04 |
 | SWITCH_TO_WINDOW | 5 | SWITCH_TO_WINDOW-01, SWITCH_TO_WINDOW-02, SWITCH_TO_WINDOW-03, SWITCH_TO_WINDOW-04, SWITCH_TO_WINDOW-05 |
 | SYSTEM_INFO | 3 | SYSTEM_INFO-01, SYSTEM_INFO-02, SYSTEM_INFO-03 |

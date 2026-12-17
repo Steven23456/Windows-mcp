@@ -51,6 +51,10 @@ public record ScheduledTaskDto(string Name, string Path, string State, DateTime?
 /// <summary>
 /// Richer scheduled-task projection used by persistence reporting: includes the primary
 /// exec action (path + arguments) and the distinct trigger types, across all task folders.
+/// P7 SR-1 (additive, trailing, defaulted): <c>ActionKind</c> is "exec", "comHandler", "other" or
+/// null (no action); a COM-handler task carries its braced <c>ComClassId</c> and <c>ComData</c>; the
+/// principal is <c>PrincipalSid</c> (null when it does not translate), <c>PrincipalIsGroup</c>
+/// (GroupId set or a Group logon) and <c>RunsElevated</c> (RunLevel Highest).
 /// </summary>
 public record ScheduledTaskDetailDto(
     string Name,
@@ -58,7 +62,13 @@ public record ScheduledTaskDetailDto(
     string State,
     string? ActionPath,
     string? ActionArguments,
-    string[] Triggers);
+    string[] Triggers,
+    string? ActionKind = null,
+    string? ComClassId = null,
+    string? ComData = null,
+    string? PrincipalSid = null,
+    bool PrincipalIsGroup = false,
+    bool RunsElevated = false);
 
 /// <summary>
 /// One registry key as <c>registry_get</c> returns it without a value name: the key's own values

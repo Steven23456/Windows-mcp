@@ -37,6 +37,7 @@ public sealed class StartupReportService : IStartupReportService
     private readonly ILspEnumerator _lsp;
     private readonly IAuthenticodeInspector _auth;
     private readonly IShortcutResolver _shortcuts;
+    private readonly ComHandlerResolver _com;
 
     public StartupReportService(
         IProcessService process,
@@ -47,6 +48,22 @@ public sealed class StartupReportService : IStartupReportService
         ILspEnumerator lsp,
         IAuthenticodeInspector auth,
         IShortcutResolver shortcuts)
+        : this(process, registry, services, tasks, fs, lsp, auth, shortcuts, comResolver: null)
+    {
+    }
+
+    // P7 SR-1 seam: the COM-handler resolver. Null builds one over the real registry (HKLM and
+    // HKEY_USERS only) and this service's catalog-aware signature check.
+    internal StartupReportService(
+        IProcessService process,
+        IRegistryService registry,
+        IServiceControlService services,
+        ITaskSchedulerService tasks,
+        IFileSystemService fs,
+        ILspEnumerator lsp,
+        IAuthenticodeInspector auth,
+        IShortcutResolver shortcuts,
+        ComHandlerResolver? comResolver)
     {
         _process = process;
         _registry = registry;
@@ -56,6 +73,14 @@ public sealed class StartupReportService : IStartupReportService
         _lsp = lsp;
         _auth = auth;
         _shortcuts = shortcuts;
+        _com = comResolver ?? new ComHandlerResolver(new RegistryComReader(), InspectComCandidate);
+    }
+
+    private ComInspection InspectComCandidate(string path)
+    {
+        if (!File.Exists(path)) return new ComInspection(false, false, null);
+        var (trusted, signer) = Sig(path);
+        return new ComInspection(true, trusted, signer);
     }
 
     public async Task<StartupReportDto> BuildAsync(bool includeProcesses = false, CancellationToken ct = default)
@@ -82,12 +107,14 @@ public sealed class StartupReportService : IStartupReportService
         var proxy = await Safe(() => BuildProxyAsync(ct), "browser_proxy", errors, Array.Empty<BrowserProxyEntry>());
         var zone = await Safe(() => BuildTrustedZoneAsync(ct), "trusted_zone", errors, Array.Empty<TrustedZoneEntry>());
 
-        return new StartupReportDto(
+        var report = new StartupReportDto(
             await BuildHeaderAsync(ct), processes, run, folders, tasks, services, hosts, dns, lsp, shell,
             cpl, ats, ifeo, winlogon, appinit, activeSetup, proxy, zone, errors.ToArray())
         {
             Drivers = drivers,
         };
+        // P7 SR-2: the ranked flagged entries, as the summary shows them, with a severity each.
+        return report with { Flagged = StartupFlags.Collect(report, KnownFolders.Current) };
     }
 
     // ---- header -------------------------------------------------------------------------
@@ -206,9 +233,31 @@ public sealed class StartupReportService : IStartupReportService
         var list = new List<StartupTaskEntry>();
         foreach (var t in tasks)
         {
+            ct.ThrowIfCancellationRequested();
             bool startupTriggered = t.Triggers.Any(x =>
                 x.Equals("Logon", StringComparison.OrdinalIgnoreCase) ||
                 x.Equals("Boot", StringComparison.OrdinalIgnoreCase));
+            if (t.ActionKind == "comHandler" && !string.IsNullOrEmpty(t.ComClassId))
+            {
+                // P7 SR-1: resolved in the task's own context; no trust verdict when uncertain.
+                var res = _com.Resolve(t.ComClassId, t.PrincipalSid, t.PrincipalIsGroup, t.RunsElevated);
+                // Kept on the same terms as an exec task with a missing target: a handler that could not
+                // be resolved, or any located candidate that is missing, is listed whatever the trigger.
+                bool comMissing = res.Resolution.Source == "unresolved"
+                    || res.Effective is { Exists: false }
+                    || res.Resolution.Candidates.Any(c => c.Exists == false);
+                if (!startupTriggered && !comMissing) continue;
+                bool certain = res.Resolution.Certain && res.Effective is not null;
+                list.Add(new StartupTaskEntry(t.Path, t.State, res.ActionPath, $"(COM handler {t.ComClassId})", t.Triggers,
+                    res.Effective?.Exists ?? false,
+                    certain ? res.Effective!.Trusted : res.Resolution.Certain ? false : null,
+                    certain ? res.Effective!.Signer : null)
+                {
+                    ComClassId = t.ComClassId,
+                    ComResolution = res.Resolution,
+                });
+                continue;
+            }
             bool hasAction = !string.IsNullOrWhiteSpace(t.ActionPath);
             // No exec action (COM-handler task) => nothing to locate, so not "missing".
             bool targetExists = !hasAction || CommandTarget.Exists(t.ActionPath!);

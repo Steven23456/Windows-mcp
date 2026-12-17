@@ -121,8 +121,10 @@ stdio without touching the registered server — spawn the exe, `initialize` →
 - [x] **OVERVIEW.md tool-catalog reconciliation** — done 2026-09-04: all four `docs/architecture/`
   docs re-aligned to the 64-tool / 36-interface surface (Integrity, USN, Watch, Job sections added;
   Window/Web/Network rows corrected; interface and DTO tables regenerated from the code).
-- [ ] **`startup_report` COM-handler resolution and summary severity tiers:** planned in
-  [P7](docs/plans/P7-startup-report.md).
+- [x] **`startup_report` COM-handler resolution and summary severity tiers:** implemented in
+  [P7](docs/plans/P7-startup-report.md) (0.11.0, PR pending; live rows STARTUP_REPORT-09 to -11
+  not yet run; P7-X1 not run, so elevated per-user and 32-bit-only `LocalServer32` handlers are
+  reported uncertain).
 
 ## ⚪ Deliberately out of scope (decisions, not todos)
 

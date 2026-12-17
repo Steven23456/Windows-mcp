@@ -89,7 +89,7 @@ public class CommandTargetTests
 }
 
 [Trait("Category", "Unit")]
-public class StartupReportRendererTests
+public partial class StartupReportRendererTests
 {
     [Fact]
     public void Render_includes_header_section_titles_and_entries()
@@ -124,7 +124,7 @@ public class StartupReportRendererTests
 
         text.Should().Contain("SUMMARY");
         text.Should().Contain("== Section counts ==").And.Contain("run=2");
-        text.Should().Contain("== Flagged: untrusted or missing target (1) ==");
+        text.Should().Contain("== Flagged (1 high, 0 medium, 0 low) ==");
         text.Should().Contain("Sketchy").And.Contain("UNTRUSTED");
         text.Should().NotContain("Trusted = good.exe");   // trusted entries are omitted from the summary
     }
@@ -132,8 +132,10 @@ public class StartupReportRendererTests
     [Fact]
     public void RenderSummary_does_not_flag_tasks_without_an_exec_action()
     {
-        // COM-handler tasks (null ActionPath) have no executable to verify — they must not
-        // pollute the flagged list even though they carry no signer.
+        // A task with no action at all (null ActionPath and no ComClassId) has nothing to verify:
+        // it must not pollute the flagged list even though it carries no signer. P7: a COM-handler
+        // task now carries a ComClassId and is flagged when unresolved (StartupReportRendererTests,
+        // Unresolvable_com_handler_is_unreadable); only a task with no action stays unflagged.
         var dto = ReportFixtures.Empty(tasks: new[]
         {
             new StartupTaskEntry("\\MS\\ComHandlerTask", "Ready", null, null, new[] { "Logon" }, true, false, null),
@@ -141,7 +143,7 @@ public class StartupReportRendererTests
 
         var text = StartupReportRenderer.RenderSummary(dto);
 
-        text.Should().Contain("== Flagged: untrusted or missing target (0) ==");
+        text.Should().Contain("== Flagged (0 high, 0 medium, 0 low) ==");
         text.Should().NotContain("ComHandlerTask");
     }
 
@@ -170,7 +172,7 @@ public class StartupReportRendererTests
 
         var lines = Lines(StartupReportRenderer.RenderSummary(dto));
 
-        lines.Should().Contain("== Flagged: untrusted or missing target (1) ==");
+        lines.Should().Contain("== Flagged (0 high, 0 medium, 1 low) ==");
         lines.Should().Contain("  [service] Locked -> (ImagePath unreadable)  [UNREADABLE]");
         lines.Where(l => l.Contains("Locked")).Should().NotContain(l => l.Contains("UNTRUSTED"));
     }
@@ -186,7 +188,7 @@ public class StartupReportRendererTests
 
         var lines = Lines(StartupReportRenderer.RenderSummary(dto));
 
-        lines.Should().Contain("== Flagged: untrusted or missing target (2) ==");
+        lines.Should().Contain("== Flagged (2 high, 0 medium, 0 low) ==");
         lines.Should().Contain(@"  [service] Sketchy -> C:\wmcp\bad.exe  [UNTRUSTED]");
         lines.Should().Contain(@"  [service] UnknownUnsigned -> C:\wmcp\meh.exe  [UNTRUSTED]");
         lines.Should().NotContain(l => l.Contains("[service] Good ") || l.Contains("[service] UnknownSigned "));
@@ -202,7 +204,7 @@ public class StartupReportRendererTests
 
         var lines = Lines(StartupReportRenderer.RenderSummary(dto));
 
-        lines.Should().Contain("== Flagged: untrusted or missing target (2) ==");
+        lines.Should().Contain("== Flagged (1 high, 0 medium, 1 low) ==");
         lines.Should().Contain("  [service] Locked -> (ImagePath unreadable)  [UNREADABLE]");
         lines.Should().Contain(@"  [service] Sketchy -> C:\wmcp\bad.exe  [UNTRUSTED]");
     }
@@ -236,7 +238,7 @@ public class StartupReportRendererTests
 
         var lines = Lines(StartupReportRenderer.RenderSummary(dto));
 
-        lines.Should().Contain("== Flagged: untrusted or missing target (1) ==");
+        lines.Should().Contain("== Flagged (1 high, 0 medium, 0 low) ==");
         lines.Should().Contain(@"  [driver] Evil -> C:\wmcp\evil.sys  [UNTRUSTED]");
         lines.Should().NotContain(l => l.Contains("[driver] Good"), "a trusted driver is not flagged");
     }
@@ -249,7 +251,7 @@ public class StartupReportRendererTests
 
         var lines = Lines(StartupReportRenderer.RenderSummary(dto));
 
-        lines.Should().Contain("== Flagged: untrusted or missing target (1) ==");
+        lines.Should().Contain("== Flagged (0 high, 0 medium, 1 low) ==");
         lines.Should().Contain(@"  [driver] Gone -> C:\Windows\System32\drivers\gone.sys  [MISSING]");
     }
 
@@ -274,7 +276,7 @@ public class StartupReportRendererTests
         var lines = Lines(StartupReportRenderer.RenderSummary(withDrivers));
 
         lines.Should().Contain(l => l.Contains("drivers=2"), "the summary carries a drivers count (acceptance 3)");
-        lines.Should().Contain("== Flagged: untrusted or missing target (0) ==");
+        lines.Should().Contain("== Flagged (0 high, 0 medium, 0 low) ==");
         lines.Should().NotContain(l => l.Contains("[driver]"));
     }
 
@@ -435,7 +437,7 @@ public class StartupReportRendererTests
         var lines = Lines(StartupReportRenderer.RenderSummary(dto));
 
         lines.Should().Contain(@"  [driver] Evil   [driver] Fake -> C:\wmcp\evil.sys  [UNTRUSTED]");
-        lines.Should().Contain("== Flagged: untrusted or missing target (1) ==");
+        lines.Should().Contain("== Flagged (1 high, 0 medium, 0 low) ==");
     }
 }
 

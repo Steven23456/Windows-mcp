@@ -3,6 +3,8 @@ using Moq;
 using WindowsMcp.Abstractions;
 using WindowsMcp.Abstractions.Models;
 using WindowsMcp.Services;
+using WindowsMcp.Startup;
+using WindowsMcp.Tests.Startup;
 using Xunit;
 
 namespace WindowsMcp.Tests.Services;
@@ -50,6 +52,11 @@ public class StartupReportServiceTests
         public StartupReportService Build() => new(
             Process.Object, Registry.Object, Services.Object, Tasks.Object,
             Fs.Object, Lsp.Object, Auth.Object, Shortcuts.Object);
+
+        /// <summary>P7: through the internal seam that takes the COM-handler resolver.</summary>
+        internal StartupReportService Build(ComHandlerResolver resolver) => new(
+            Process.Object, Registry.Object, Services.Object, Tasks.Object,
+            Fs.Object, Lsp.Object, Auth.Object, Shortcuts.Object, resolver);
     }
 
     [Fact]
@@ -782,5 +789,322 @@ public class StartupReportServiceTests
         var report = await f.Build().BuildAsync();
 
         report.Drivers.Should().ContainSingle().Which.Status.Should().Be("NotLoaded");
+    }
+
+    // ---- P7 SR-1: COM-handler tasks ----------------------------------------------------------
+    // The resolver comes in through the internal seam over a fake registry (ComFakes.cs); its own
+    // rules are ComHandlerResolverTests. These rows pin what the service does with the result.
+
+    private static ComHandlerResolver Resolver(FakeComRegistry reg, FakeComInspector? ins = null) =>
+        new(reg, (ins ?? new FakeComInspector()).Inspect);
+
+    private static FakeComRegistry MachineOnly(string value = P7Com.MachineDllRaw) =>
+        new FakeComRegistry()
+            .Root(FakeComRegistry.UserRoot(P7Com.UserSid))
+            .Set(FakeComRegistry.Machine, FakeComRegistry.Inproc(P7Com.Id), value);
+
+    private static void Tasks(Fakes f, params ScheduledTaskDetailDto[] tasks) =>
+        f.Tasks.Setup(x => x.ListDetailedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(tasks);
+
+    [Fact]
+    public async Task Com_handler_class_id_reaches_the_entry()
+    {
+        var f = new Fakes();
+        Tasks(f, P7Com.ComTaskDto());
+
+        var report = await f.Build(Resolver(MachineOnly())).BuildAsync();
+
+        var entry = report.ScheduledTasks.Should().ContainSingle().Subject;
+        entry.ComClassId.Should().Be(P7Com.Id);
+        entry.ActionArguments.Should().Be($"(COM handler {P7Com.Id})");
+        entry.ComResolution.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Com_handler_task_resolves_to_its_dll()
+    {
+        // The DLL does not exist on disk: TargetExists, Trusted and Signer come from the resolver's
+        // effective inspection, not from a File.Exists or the report's own signature check.
+        var f = new Fakes();
+        Tasks(f, P7Com.ComTaskDto());
+        var reg = MachineOnly(@"%SystemRoot%\System32\x.dll");
+
+        var report = await f.Build(Resolver(reg)).BuildAsync();
+
+        var entry = report.ScheduledTasks.Should().ContainSingle().Subject;
+        entry.ActionPath.Should().Be(Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\x.dll"));
+        entry.ComResolution!.Source.Should().Be("machine");
+        entry.ComResolution.Certain.Should().BeTrue();
+        entry.TargetExists.Should().BeTrue();
+        entry.Trusted.Should().BeTrue();
+        entry.Signer.Should().Be("Microsoft Windows");
+    }
+
+    [Theory]
+    [InlineData("elevated", "elevated task; whether a per-user registration applies is not established")]
+    [InlineData("group", "per-user override in a loaded profile")]
+    [InlineData("unknown-principal", "principal could not be resolved to a SID")]
+    public async Task Com_handler_principal_and_elevation_reach_the_resolver(string scenario, string reason)
+    {
+        var f = new Fakes();
+        var reg = MachineOnly();
+        ScheduledTaskDetailDto task;
+        switch (scenario)
+        {
+            case "elevated":
+                reg.Set(FakeComRegistry.UserRoot(P7Com.UserSid), FakeComRegistry.Inproc(P7Com.Id), P7Com.EvilDll);
+                task = P7Com.ComTaskDto(elevated: true);
+                break;
+            case "group":
+                reg.LoadedUser(P7Com.SidA).Set(FakeComRegistry.UserRoot(P7Com.SidA), FakeComRegistry.Inproc(P7Com.Id), P7Com.EvilDll);
+                task = P7Com.ComTaskDto(principalSid: P7Com.UsersGroup, isGroup: true);
+                break;
+            default:
+                task = P7Com.ComTaskDto(principalSid: null);
+                break;
+        }
+        Tasks(f, task);
+
+        var report = await f.Build(Resolver(reg)).BuildAsync();
+
+        var entry = report.ScheduledTasks.Should().ContainSingle().Subject;
+        entry.ComResolution!.Certain.Should().BeFalse();
+        entry.ComResolution.Reason.Should().Be(reason);
+        entry.Trusted.Should().BeNull();
+        entry.Signer.Should().BeNull();
+        entry.TargetExists.Should().BeFalse("an uncertain entry has no effective inspection");
+    }
+
+    [Fact]
+    public async Task Unresolved_com_handler_entry_has_no_path_and_no_target()
+    {
+        var f = new Fakes();
+        Tasks(f, P7Com.ComTaskDto());
+        var reg = new FakeComRegistry().Root(FakeComRegistry.UserRoot(P7Com.UserSid));
+
+        var report = await f.Build(Resolver(reg)).BuildAsync();
+
+        var entry = report.ScheduledTasks.Should().ContainSingle().Subject;
+        entry.ActionPath.Should().BeNull();
+        entry.ComClassId.Should().Be(P7Com.Id);
+        entry.ActionArguments.Should().Be($"(COM handler {P7Com.Id})");
+        entry.TargetExists.Should().BeFalse();
+        entry.ComResolution!.Source.Should().Be("unresolved");
+        report.Flagged.Should().ContainSingle(e => e.Kind == "task").Which.Tag.Should().Be("UNREADABLE");
+    }
+
+    [Fact]
+    public async Task Uncertain_com_handler_serializes_null_trust()
+    {
+        var f = new Fakes();
+        string exe = Path.Combine(Environment.SystemDirectory, "kernel32.dll");
+        var reg = MachineOnly();   // UserSid's hive is loaded; OtherSid's is not
+        Tasks(f,
+            P7Com.ComTaskDto(principalSid: P7Com.OtherSid, path: @"\P7\Uncertain"),
+            P7Com.ComTaskDto(path: @"\P7\Certain"),
+            new ScheduledTaskDetailDto("Exec", @"\P7\Exec", "Ready", exe, null, new[] { "Logon" }, ActionKind: "exec"));
+
+        var report = await f.Build(Resolver(reg)).BuildAsync();
+
+        // The entry's own Trusted / Signer, not the nested candidate verdicts: an uncertain entry's
+        // ComResolution.MachineCandidate and Candidates[] legitimately carry "Trusted":true|false.
+        System.Text.Json.JsonElement Top(string path, string property)
+        {
+            string json = System.Text.Json.JsonSerializer.Serialize(report.ScheduledTasks.Single(t => t.Path == path));
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            return doc.RootElement.GetProperty(property).Clone();
+        }
+        Top(@"\P7\Uncertain", "Trusted").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null, "written as null, not omitted and not a boolean");
+        Top(@"\P7\Uncertain", "Signer").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        Top(@"\P7\Uncertain", "ComResolution").GetProperty("MachineCandidate").GetProperty("Trusted").ValueKind
+            .Should().Be(System.Text.Json.JsonValueKind.True, "the internal verdict lives only under machineCandidate");
+        Top(@"\P7\Certain", "Trusted").ValueKind.Should().Be(System.Text.Json.JsonValueKind.True);
+        Top(@"\P7\Exec", "Trusted").ValueKind.Should().Be(System.Text.Json.JsonValueKind.False, "an exec task still serializes a boolean");
+        Top(@"\P7\Exec", "ComResolution").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        System.Text.Json.JsonSerializer.Serialize(report).Should().Contain("\"ComResolution\":{");
+    }
+
+    [Fact]
+    public async Task Exec_task_is_not_sent_to_the_com_resolver()
+    {
+        var f = new Fakes();
+        string exe = Path.Combine(Environment.SystemDirectory, "kernel32.dll");
+        var reg = MachineOnly();
+        Tasks(f,
+            new ScheduledTaskDetailDto("Exec", @"\P7\Exec", "Ready", exe, "/x", new[] { "Logon" }, ActionKind: "exec", PrincipalSid: P7Com.UserSid),
+            new ScheduledTaskDetailDto("None", @"\P7\None", "Ready", null, null, new[] { "Logon" }, ActionKind: "other"));
+
+        var report = await f.Build(Resolver(reg)).BuildAsync();
+
+        reg.Reads.Should().BeEmpty("only a comHandler task with a class id is resolved");
+        var exec = report.ScheduledTasks.Single(t => t.Path == @"\P7\Exec");
+        exec.ActionPath.Should().Be(exe);
+        exec.ActionArguments.Should().Be("/x");
+        exec.ComClassId.Should().BeNull();
+        exec.ComResolution.Should().BeNull();
+        exec.Trusted.Should().NotBeNull();
+        var none = report.ScheduledTasks.Single(t => t.Path == @"\P7\None");
+        none.TargetExists.Should().BeTrue("a task with no action at all is still not 'missing'");
+        report.Flagged.Should().NotContain(e => e.Line.Contains(@"\P7\None"));
+    }
+
+    // ---- P7 SR-2: the report carries its ranked findings -------------------------------------
+
+    [Fact]
+    public async Task Json_has_severity_on_flagged_entries()
+    {
+        var f = new Fakes();
+        f.Registry.Setup(x => x.EnumerateValuesAsync("HKCU", RunHkcu, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new RegistryValueDto(RunHkcu, "Evil", @"C:\Users\x\wmcp-p7-evil.exe", "String") });
+
+        var report = await f.Build().BuildAsync();
+
+        // (The unit fakes leave the real System32 *.cpl scan in place, so cpl lines are flagged too.)
+        var flag = report.Flagged.Should().ContainSingle(e => e.Kind == "run").Subject;
+        flag.Tag.Should().Be("MISSING", "the file does not exist, so the line says [MISSING UNTRUSTED] and the tag is MISSING");
+        flag.Line.Should().Be(@"[run] HKCU Evil = C:\Users\x\wmcp-p7-evil.exe  [MISSING UNTRUSTED]");
+        flag.Severity.Should().Be("Medium");
+        string json = System.Text.Json.JsonSerializer.Serialize(report);
+        json.Should().Contain("\"Flagged\":[{");
+        json.Should().Contain("\"Severity\":\"Medium\"");
+        report.Flagged.Should().OnlyContain(e => e.Severity == "High" || e.Severity == "Medium" || e.Severity == "Low");
+        System.Text.RegularExpressions.Regex.Matches(json, "\"Severity\"").Count.Should().Be(report.Flagged.Length,
+            "severity is on flagged entries only, once each");
+    }
+
+    [Fact]
+    public async Task BuildAsync_fills_Flagged_with_what_Collect_ranks()
+    {
+        var f = new Fakes();
+        f.Registry.Setup(x => x.EnumerateValuesAsync("HKCU", RunHkcu, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new RegistryValueDto(RunHkcu, "A", @"C:\Users\x\wmcp-p7-a.exe", "String") });
+        f.Services.Setup(x => x.ListAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new ServiceDto("Locked", "Locked", "Running", "Unknown") });
+
+        var report = await f.Build().BuildAsync();
+
+        var expected = StartupFlags.Collect(report with { Flagged = [] }, KnownFolders.Current);
+        report.Flagged.Should().Equal(expected);
+        report.Flagged.Should().Contain(e => e.Kind == "run").And.Contain(e => e.Kind == "service" && e.Tag == "UNREADABLE");
+    }
+
+    // ---- P7 GREEN: which COM tasks are listed, and the unresolved verdicts ------------------
+
+    [Theory]
+    [InlineData(true, true)]     // handler missing: listed even without a logon/boot trigger
+    [InlineData(false, false)]   // handler present, daily only: not startup-relevant
+    public async Task Com_task_without_a_startup_trigger_is_listed_only_when_its_handler_is_missing(bool missing, bool listed)
+    {
+        var f = new Fakes();
+        var dto = P7Com.ComTaskDto() with { Triggers = new[] { "Daily" } };
+        Tasks(f, dto);
+        var ins = new FakeComInspector().With(P7Com.MachineDll, missing ? FakeComInspector.Missing : FakeComInspector.TrustedMs);
+
+        var report = await f.Build(Resolver(MachineOnly(), ins)).BuildAsync();
+
+        report.ScheduledTasks.Any(t => t.Path == dto.Path).Should().Be(listed);
+        if (listed)
+            report.Flagged.Should().ContainSingle(e => e.Kind == "task").Which.Tag.Should().Be("MISSING");
+    }
+
+    [Fact]
+    public async Task Trusted_is_null_exactly_when_the_resolution_is_uncertain()
+    {
+        // Unresolved but certain (no registration anywhere): a definite "nothing to trust" (false).
+        // Unresolved and uncertain (profile not loaded, no machine registration): no verdict (null).
+        var f = new Fakes();
+        Tasks(f,
+            P7Com.ComTaskDto(path: @"\P7\CertainUnresolved"),
+            P7Com.ComTaskDto(principalSid: P7Com.OtherSid, path: @"\P7\UncertainUnresolved"));
+        var reg = new FakeComRegistry().Root(FakeComRegistry.UserRoot(P7Com.UserSid));
+
+        var report = await f.Build(Resolver(reg)).BuildAsync();
+
+        var certain = report.ScheduledTasks.Single(t => t.Path == @"\P7\CertainUnresolved");
+        certain.ComResolution!.Certain.Should().BeTrue();
+        certain.Trusted.Should().BeFalse();
+        var uncertain = report.ScheduledTasks.Single(t => t.Path == @"\P7\UncertainUnresolved");
+        uncertain.ComResolution!.Certain.Should().BeFalse();
+        uncertain.Trusted.Should().BeNull();
+        uncertain.ActionPath.Should().BeNull();
+        report.Flagged.Where(e => e.Kind == "task").Should().HaveCount(2).And.OnlyContain(e => e.Tag == "UNREADABLE" && e.Severity == "Low");
+        report.Flagged.Single(e => e.Line.Contains("UncertainUnresolved")).Line.Should().Contain("profile not loaded");
+    }
+
+    // ---- P7 review F11 / F12 -------------------------------------------------------------------
+
+    /// <summary>
+    /// F11: a COM task with no Logon/Boot trigger is listed when its handler is unresolved (any
+    /// reason), when the effective handler is missing, or when it is uncertain and an inspected
+    /// candidate is missing; a resolved, present one, or an uncertain one whose candidates are all
+    /// present, is not.
+    /// </summary>
+    [Theory]
+    [InlineData("unresolved-not-registered", true)]
+    [InlineData("unresolved-appid", true)]
+    [InlineData("unresolved-profile-not-loaded", true)]
+    [InlineData("uncertain-candidate-missing", true)]
+    [InlineData("uncertain-candidates-present", false)]
+    [InlineData("resolved-present", false)]
+    public async Task F11_non_startup_com_task_inclusion(string scenario, bool listed)
+    {
+        var f = new Fakes();
+        var reg = new FakeComRegistry().Root(FakeComRegistry.UserRoot(P7Com.UserSid));
+        var ins = new FakeComInspector();
+        string sid = P7Com.UserSid;
+        switch (scenario)
+        {
+            case "unresolved-not-registered":
+                break;
+            case "unresolved-appid":
+                reg.Named(FakeComRegistry.Machine, FakeComRegistry.Clsid(P7Com.Id), "AppID", "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");
+                break;
+            case "unresolved-profile-not-loaded":
+                sid = P7Com.OtherSid;
+                break;
+            case "uncertain-candidate-missing":
+                sid = P7Com.OtherSid;
+                reg.Set(FakeComRegistry.Machine, FakeComRegistry.Inproc(P7Com.Id), P7Com.MachineDllRaw);
+                ins.With(P7Com.MachineDll, FakeComInspector.Missing);
+                break;
+            case "uncertain-candidates-present":
+                sid = P7Com.OtherSid;
+                reg.Set(FakeComRegistry.Machine, FakeComRegistry.Inproc(P7Com.Id), P7Com.MachineDllRaw);
+                break;
+            default:
+                reg.Set(FakeComRegistry.Machine, FakeComRegistry.Inproc(P7Com.Id), P7Com.MachineDllRaw);
+                break;
+        }
+        var dto = P7Com.ComTaskDto(principalSid: sid) with { Triggers = new[] { "Daily" } };
+        Tasks(f, dto);
+
+        var report = await f.Build(Resolver(reg, ins)).BuildAsync();
+
+        report.ScheduledTasks.Any(t => t.Path == dto.Path).Should().Be(listed);
+    }
+
+    /// <summary>F12: BuildTasksAsync stops between tasks once the token is cancelled; Safe records it.</summary>
+    [Fact]
+    public async Task F12_cancelling_stops_resolving_further_tasks()
+    {
+        using var cts = new CancellationTokenSource();
+        var f = new Fakes();
+        Tasks(f,
+            P7Com.ComTaskDto(path: @"\P7\One"),
+            P7Com.ComTaskDto(path: @"\P7\Two"),
+            P7Com.ComTaskDto(path: @"\P7\Three"));
+        int inspections = 0;
+        var resolver = new ComHandlerResolver(MachineOnly(), path =>
+        {
+            inspections++;
+            cts.Cancel();   // cancelled while the first task is being resolved
+            return FakeComInspector.TrustedMs;
+        });
+
+        var report = await f.Build(resolver).BuildAsync(ct: cts.Token);
+
+        inspections.Should().Be(1, "no further task is resolved after the token is cancelled");
+        report.Errors.Should().Contain(e => e.StartsWith("scheduled_tasks: OperationCanceledException"));
+        report.ScheduledTasks.Should().BeEmpty("the section's fallback is empty");
     }
 }
