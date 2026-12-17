@@ -28,7 +28,7 @@
     <!-- MCP client (HttpClientTransport / McpClient) for the in-process HTTP transport tests.
          Flows transitively from WindowsMcp, but explicit keeps the intent visible. -->
     <PackageReference Include="ModelContextProtocol" Version="2.4.1" />
-    <PackageReference Include="Moq" Version="4.*" />
+    <PackageReference Include="Moq" Version="4.21.0" />
     <PackageReference Include="SkiaSharp" Version="4.159.0" />
     <PackageReference Include="xunit.v3" Version="4.0.4" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
@@ -39,6 +39,11 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- P1: the pipe-holding fixture (P1-X1, P8-C), run by the process-lifecycle tests. -->
+  <ItemGroup>
+    <None Include="Assets\pipe-holding-fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- WebApplication / IServer / IServerAddressesFeature for HttpTransportTests. -->

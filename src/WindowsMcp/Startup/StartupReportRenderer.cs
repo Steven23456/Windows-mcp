@@ -37,6 +37,10 @@ public static class StartupReportRenderer
         foreach (var s in r.Services)
             sb.AppendLine($"  {s.Name} ({s.DisplayName}) [{s.Status}/{s.StartType}] -> {s.BinaryPath ?? "(path n/a)"}  {Sig(s.Trusted, s.Signer)}");
 
+        Section(sb, "Drivers", r.Drivers.Length);
+        foreach (var d in r.Drivers)
+            sb.AppendLine($"  {OneLine(d.Name)} ({OneLine(d.DisplayName)}) [{d.Status}/{d.StartType}] -> {OneLine(d.ImagePath) ?? "(path n/a)"}  {(d.ImageUnreadable ? "[image unreadable]" : $"{Flag("target", d.TargetExists)} {Sig(d.Trusted, d.Signer)}")}");
+
         Section(sb, "Hosts file", r.Hosts.Length);
         foreach (var e in r.Hosts) sb.AppendLine($"  {e.Ip}  {e.Host}");
 
@@ -108,7 +112,7 @@ public static class StartupReportRenderer
         sb.AppendLine();
         sb.AppendLine("== Section counts ==");
         sb.AppendLine($"  processes={r.Processes.Length} run={r.RunEntries.Length} startupFolders={r.StartupFolders.Length} " +
-                      $"tasks={r.ScheduledTasks.Length} services={r.Services.Length} hosts={r.Hosts.Length} dns={r.Dns.Length}");
+                      $"tasks={r.ScheduledTasks.Length} services={r.Services.Length} drivers={r.Drivers.Length} hosts={r.Hosts.Length} dns={r.Dns.Length}");
         sb.AppendLine($"  lsp={r.Lsp.Length} shellExt={r.ShellExtensions.Length} controlPanel={r.ControlPanelApplets.Length} " +
                       $"accessibility={r.AccessibilityTools.Length} ifeo={r.ImageFileExecutionOptions.Length} winlogon={r.WinlogonHooks.Length}");
         sb.AppendLine($"  appInitDlls={r.AppInitDlls.Length} activeSetup={r.ActiveSetup.Length} proxy={r.BrowserProxy.Length} " +
@@ -136,6 +140,20 @@ public static class StartupReportRenderer
                 flagged.Add($"[service] {e.Name} -> (ImagePath unreadable)  [UNREADABLE]");
             else
                 Consider(e.Trusted, true, $"[service] {e.Name} -> {e.BinaryPath}");
+        }
+        // Drivers (P5 SVC-4): a missing image had no signature to check, so it is MISSING alone;
+        // an unreadable key had no path at all.
+        // Names and paths come from the registry: a CR or LF in one must not forge a line.
+        foreach (var d in r.Drivers)
+        {
+            if (d.ImagePath is null)
+                flagged.Add($"[driver] {OneLine(d.Name)} -> (ImagePath unreadable)  [UNREADABLE]");
+            else if (d.ImageUnreadable)
+                flagged.Add($"[driver] {OneLine(d.Name)} -> {OneLine(d.ImagePath)}  [UNREADABLE]");
+            else if (!d.TargetExists)
+                flagged.Add($"[driver] {OneLine(d.Name)} -> {OneLine(d.ImagePath)}  [MISSING]");
+            else if (!d.Trusted)
+                flagged.Add($"[driver] {OneLine(d.Name)} -> {OneLine(d.ImagePath)}  [UNTRUSTED]");
         }
         foreach (var e in r.Lsp) Consider(e.Trusted, true, $"[lsp] #{e.CatalogEntryId} {e.ProtocolName} -> {e.ProviderPath}");
         foreach (var e in r.ShellExtensions) Consider(e.Trusted, true, $"[shellExt] {e.Category} {e.Clsid} -> {e.Dll}");
@@ -180,4 +198,7 @@ public static class StartupReportRenderer
 
     private static string Sig(bool trusted, string? signer) =>
         trusted ? $"trusted={(signer is null ? "Y" : signer)}" : "trusted=N";
+
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(s))]
+    private static string? OneLine(string? s) => s?.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
 }

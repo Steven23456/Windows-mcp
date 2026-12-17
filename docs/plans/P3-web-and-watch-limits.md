@@ -169,3 +169,98 @@ start (missing directory, as today) adds nothing and takes no slot.
 2. **headless**, once.
 3. **live:** acceptance 2 to 4. Add rows HTTP_REQUEST-xx, SCRAPE-xx and WATCH-xx to the e2e plan.
 4. `review-agent` → `docs-agent` → PR.
+
+## As built (0.9.0)
+
+Where the code differs from the steps above, the code is what shipped. The version is **0.9.0**
+(`Directory.Build.props` and `.claude-plugin/plugin.json`), for decision 5's `poll` behaviour
+change and the new body budgets.
+
+**Step 0 (P3-X1), measured on this host.**
+
+- An overflow (`InternalBufferOverflowException`) keeps the watcher running.
+- Deleting the watched directory, or its parent, raises `Win32Exception` "Access is denied" and
+  stops the watcher.
+- Renaming the watched directory raises **nothing**, and any later events would not carry the
+  directory's real path. Hence the handle check in step 3.
+- Renaming the parent is refused by Windows while the directory is watched.
+
+**Step 1 (WMCP-07).**
+
+- **The reader** is `WebService.ReadBodyAsync(r, maxBytes, ct, stats?)`. It reads into **one
+  private buffer**, not a pooled one (review F1/F2): a read abandoned by `WaitAsync` can then only
+  write into memory nobody else is handed. The buffer starts at the declared `Content-Length` + 1,
+  or one 64 KiB chunk when none is declared, doubles as needed, and never grows past the budget
+  plus one byte (nor past `Array.MaxLength`). Peak allocation for the body is about **3× the
+  budget** with a declared length and about **5×** without one
+  (`WebServiceBodyTests.Allocation_*`). `BodyReadStats.PeakBufferedBytes` is the test seam the
+  plan named.
+- **Every read goes through `WaitAsync(ct)`**, the stream open included, so a content whose stream
+  ignores the token (one `HttpContent`'s base class buffers) still ends with the fetch budget.
+- **Decoding.** `Decode` takes the `Content-Type` charset when this runtime knows it, with
+  `CodePagesEncodingProvider` registered, so `windows-1252` and other code pages work: before
+  P3, `ReadAsStringAsync` failed `scrape` on them. An unknown or unusable charset (`utf-7` is
+  disabled) falls back to the byte-order mark, then UTF-8, instead of failing the read. A mark
+  matching the chosen encoding is skipped. The character count is taken first and the string
+  built at exactly that size.
+- **An early end.** `ReadBodyOrEndedEarlyAsync` turns an `IOException`, or an
+  `HttpRequestException` wrapping one, during the body read into a caller-facing `IOException`:
+  `The response from <url> ended early, before its whole body arrived: …`. Other body failures
+  keep the existing fetch-failure path.
+- **`maxBytes`** is range-checked twice: the tool refuses outside 1 KiB–64 MiB as an
+  `ArgumentException` naming the range before anything is sent, and the service refuses a
+  non-positive value. `IWebService.RequestAsync` takes it before the token, defaulting to
+  `DefaultRequestBudgetBytes` (4 MiB). `scrape`'s budget is `ScrapeBudgetBytes` (8 MiB).
+- A redirect returned unfollowed still has its body skipped: `BytesRead` 0, `BodyTruncated`
+  false.
+
+**Step 2 (WMCP-12).**
+
+- The refusal reads `N watch sessions are open (the limit is 32): <ids> (failed: <ids>). Stop one
+  with `watch stop`.` **Failed sessions count** against the cap until they are stopped, and are
+  named separately.
+- The cap is `WatchService.DefaultMaxSessions`; the internal constructor also takes the watcher's
+  `bufferSize`, the `ringCapacity` and an `onEvent` hook (a slow handler makes a real burst
+  overflow), and `DeliverError` drives the `Error` handler directly.
+- A `watch stop` that lands between admission and `EnableRaisingEvents` removes the session and
+  the start fails with an `InvalidOperationException` saying it was stopped while starting; any
+  other failure there disposes the watcher and frees the slot.
+
+**Step 3 (WMCP-06).**
+
+- **Classification** follows P3-X1: an overflow is `degraded` (only from `ok`, so a failed session
+  stays failed) and its `overflow` entry carries the exception's `Message`; anything else is
+  `failed`, sets `LastError`, adds an `error` entry and disposes the watcher. A second error after
+  a failure is ignored.
+- **A moved or renamed directory (review F3, not in the plan).** `Start` opens the service's own
+  handle on the directory (`CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS` and every share mode,
+  a private `DllImport`) and records its `GetFinalPathNameByHandleW` path. `Poll` and `List`
+  compare the current final path with it, ignoring case (so a junction or `subst` spelling is not a
+  move), and fail the session with a message naming where the directory is now. When the handle
+  cannot be opened the check is skipped and the watch still runs. `Stop`, `Dispose` and the
+  failure itself release the handle, so a failed session does not keep the parent from being
+  renamed.
+- **A failed session never answers quietly (review F4, not in the plan).** Every `poll` of a
+  failed session ends with an `error` entry, appended when the drained batch holds none, so a
+  poll can return `max` + 2 entries (the leading `dropped` plus the trailing `error`).
+- **`dropped`** comes from `EventRingBuffer.DrainReportingDrops(max, root)`, which drains and
+  reports under the ring's one lock, so every event is either drained or counted exactly once
+  under concurrency (`EventRingBufferTests.Every_event_is_drained_or_reported_once_under_concurrency`).
+  It is reported even when nothing else is buffered. `Dropped` (the lifetime total `list` shows)
+  is read under the lock.
+- `poll` of an unknown or stopped id lists the open ids, or says `No sessions are open.`. `stop`
+  of an unknown id still returns `{stopped:false}`.
+
+**Tests.** The plan's rows are spread over these classes:
+
+- `WebServiceBodyTests` (new; the reader's budget, buffer, cancellation and decoding rows);
+- `WatchToolsTests` (new);
+- `WebServiceRequestTests`, `WebServiceScrapeTests`, `WebToolsTests`, `WatchServiceTests` and
+  `EventRingBufferTests`, extended; `LocalHttpServerFixture` gains the endpoints they use;
+- `WatchServiceTests.Poll_unknown_id_returns_empty` is replaced by `Poll_of_unknown_id_throws`
+  and `Poll_of_a_stopped_id_throws`.
+
+**Live acceptance.** Not yet recorded. The rows are HTTP_REQUEST-09 and HTTP_REQUEST-10
+(criterion 2 and the `max_bytes` range), WATCH-10 (criterion 3), WATCH-11 (criterion 4), WATCH-12
+(the rename) and SCRAPE-13 in `docs/testing/e2e-test-plan.md`; HTTP_REQUEST-06, WATCH-01,
+WATCH-04, WATCH-08 and WATCH-09 have their P3 expectations.

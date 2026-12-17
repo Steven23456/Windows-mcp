@@ -15,10 +15,14 @@ public sealed class WatchTools
     [McpServerTool(Title = "Watch directory", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description(
         "Live directory watching (FileSystemWatcher) with server-side event buffering. " +
         "mode: start (watch a directory; returns a session id), poll (drain buffered created/changed/deleted/renamed events for a session), " +
-        "stop (end a session), list (active sessions with buffered/dropped counts). " +
+        "stop (end a session), list (open sessions, failed ones included, with buffered/dropped counts). " +
         "path: directory to watch (start). filter: glob like *.exe (start; default *). subdirs: recurse (start). " +
-        "id: session id (poll/stop). max: cap poll batch (default 500). " +
-        "Events buffer in a bounded ring between polls (oldest dropped when full).")]
+        "id: session id (poll/stop). max: cap poll batch (default 500; a leading dropped entry is extra, giving max+1, and a failed session's trailing error entry is extra too, giving up to max+2). " +
+        "Events buffer in a bounded ring between polls (oldest dropped when full). At most 32 sessions are open at once, failed ones included until stopped; start past that is refused naming the open and failed ids. " +
+        "poll of an unknown or stopped id is an error listing the open ids. A renamed event carries OldPath. " +
+        "Besides file events, poll can return: overflow (the watcher's buffer overflowed and events were missed: rescan the directory; the session keeps running), " +
+        "dropped (Count events were dropped from the ring since the last poll: rescan the directory), and error (the watcher failed and the session stopped delivering events, for example because the directory was deleted, renamed or moved; Message says why, every later poll repeats it; stop the session). " +
+        "list shows each session's Status (ok, degraded after an overflow, failed after an error), Buffered, Dropped, Overflows and LastError.")]
     public string Watch(
         [Description("Mode: start, poll, stop, list")] string mode,
         [Description("Directory to watch (start mode)")] string? path = null,

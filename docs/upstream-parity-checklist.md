@@ -19,11 +19,11 @@ D-10/D-11 review, D-19…D-22, logged 2026-11-12 during E-1, D-23…D-27, logged
 during E-2, D-28…D-32, logged 2026-11-12 by the E-3 review, D-33…D-38, logged 2026-11-12
 during E-4, D-39…D-48, logged 2026-11-12 during E-5 and its review, D-49…D-53, logged
 2026-11-13 by the E-6 review, D-54…D-65, logged 2026-11-13 during E-7 and its review, D-66…D-73, logged 2026-11-13 during E-8 and its review, and D-74…D-85, logged 2026-11-13/14 during E-9 and its review, all still open except D-31, which E-3's
-review round fixed, D-20, which E-4 fixed, and D-67, which E-8's review fixed; section A's phase 1 — A-7, A-9, A-8, A-11 and A-13 — is done, phase 2 shipped A-1,
+review round fixed, D-20, which E-4 fixed, D-67, which E-8's review fixed, and D-74, D-78 and D-83, which plan P2 fixed; section A's phase 1 — A-7, A-9, A-8, A-11 and A-13 — is done, phase 2 shipped A-1,
 phase 3 shipped A-2 with A-3 and A-4 inside it, phase 4 shipped A-6, and phase 5 shipped A-14,
 A-12 phase 1, A-10 and A-5 phase 1 — so every section-A row is ticked, with only A-5's Firefox
 phase left open and A-12's phase 2 deliberately not planned; section B is ticked too, and
-C-5/C-6 close section C — section S and D-12…D-85 (less D-20, D-31 and D-67) are the work that is left, and
+C-5/C-6 close section C — section S and D-12…D-85 (less D-20, D-31, D-67, D-74, D-78 and D-83) are the work that is left, and
 section E is resolved (E-1…E-10 shipped; E-11 closed, not built, 2026-12-15); section E
 is not upstream parity but an agent-efficiency backlog from a review of this server's own tools).
 Each item carries enough context to write a design note and an implementation plan without re-reading
@@ -186,16 +186,16 @@ function names are the stable anchor.
 | D-71 | The session probe runs synchronously on every snapshot and every `wait_for` text/focus poll, with no cache and no timeout | P3 | S | E-8 | ☐ |
 | D-72 | Secure-desktop detection rests on `OpenInputDesktop` failing with `ERROR_ACCESS_DENIED`, not verified on a live UAC prompt or lock screen (the raw error is now reported as `InputDesktopError`) | P3 | S | E-8 | ☐ |
 | D-73 | Every caller that interprets a snapshot needs its own policy for an `Unavailable` one; a caller without one reads "empty" | P3 | S | E-8 | ☐ |
-| D-74 | `file_search`'s two modes walk and match differently: without `content` it aborts on the first folder it cannot list, descends into junctions and takes a folder in `pattern` | P3 | S | E-9 | ☐ |
+| D-74 | `file_search`'s two modes walk and match differently: without `content` it aborts on the first folder it cannot list, descends into junctions and takes a folder in `pattern` | P3 | S | E-9 | ☑ |
 | D-75 | A content search has no time or file-count budget, only cancellation and the match cap | P3 | S | E-9 | ☐ |
 | D-76 | `file_write` replaces a file by move, dropping its ACL, attributes, creation time and streams, exposing it through the folder's ACL meanwhile, and splitting hard links (`file_edit` avoids all of these) | P3 | S | E-9 | ☐ |
 | D-77 | `file_edit` has no regex replace and content search no multi-line match | P3 | S | E-9 | ☐ |
-| D-78 | `modified_since` with an offset is compared off by the server's UTC offset, in both `file_search` modes | P3 | S | — | ☐ |
+| D-78 | `modified_since` with an offset is compared off by the server's UTC offset, in both `file_search` modes | P3 | S | — | ☑ |
 | D-79 | `RequireAbsolute` accepts alternate-data-stream paths and legacy device names for every file tool | P3 | S | C-1 | ☐ |
 | D-80 | `file_edit` silently falls back to a temp file with the folder's inherited ACL when the target's cannot be read or applied | P3 | S | E-9 | ☐ |
 | D-81 | UTF-32 BE and BOM-less UTF-16 files are skipped as binary by content search; UTF-32 BE is not editable | P3 | S | E-9 | ☐ |
 | D-82 | An edited file's owner, and possibly its integrity label, can change: the temp is the server's and metadata errors are ignored | P3 | S | E-9, D-80 | ☐ |
-| D-83 | A backup (the original content) whose delete fails after a successful edit is left beside the file, unreported | P3 | S | E-9 | ☐ |
+| D-83 | A backup (the original content) whose delete fails after a successful edit is left beside the file, unreported | P3 | S | E-9 | ☑ |
 | D-84 | A content search's attribute re-check before opening a file is two steps: an entry swapped for a link in between is still followed | P3 | S | E-9 | ☐ |
 | D-85 | `file_write` and `archive` cannot write a file whose name is near the 255-character limit (`<path>.tmp.<guid>`) | P3 | S | E-9 | ☐ |
 | E-1 | Server instructions in the MCP handshake | P1 | S | — | ☑ |
@@ -215,7 +215,7 @@ D-10/D-11 review, D-19 … D-22, logged 2026-11-12 during E-1, D-23 … D-27, lo
 during E-2, D-28 … D-32, logged 2026-11-12 by the E-3 review, D-33 … D-38, logged 2026-11-12
 during E-4, D-39 … D-48, logged 2026-11-12 during E-5 and its review, and D-49 … D-53, logged
 2026-11-13 by the E-6 review, D-54 … D-65, logged 2026-11-13 during E-7 and its review, D-66 … D-73, logged 2026-11-13 during E-8 and its review, and D-74 … D-85, logged 2026-11-13/14 during E-9 and its review, are open — except D-31, fixed in E-3's
-review round, D-20, fixed by E-4, and D-67, fixed in E-8's review round), and
+review round, D-20, fixed by E-4, D-67, fixed in E-8's review round, and D-74, D-78 and D-83, fixed by plan P2), and
 **so are sections
 A, B and C** (A-5's Firefox phase and
 D-2's `interact_element(type) clear` are the open sub-items; A-12's phase 2 is not planned). What
@@ -2133,7 +2133,11 @@ empty result.
 **Done when.** No code path can read an `Unavailable` snapshot's empty lists as a real answer.
 
 ### D-74 — `file_search` without `content` aborts on the first unlistable folder and follows links  `P3 · S`
-- [ ] Not started
+- [x] Done 2026-12-16 — fixed by [plan P2](plans/P2-file-search-and-edit.md) (WMCP-09); in
+  `CHANGELOG.md [Unreleased]` under *Changed*. Both modes share one walk: an unlistable folder is
+  skipped and counted (`skipped.inaccessible`), links are not entered, and the name search has
+  `max_results` with `truncated`. The name mode still takes a folder in `pattern`, on purpose (P2
+  "As built"); the content mode still refuses one.
 
 **Found during E-9 (2026-11-13), read from the source; recorded as not in scope in
 [E-9](design/E-9-file-edit-content-search.md).**
@@ -2231,7 +2235,10 @@ and the same unique-match rule) and a multi-line mode for content search.
 **Done when.** A patterned edit is one call.
 
 ### D-78 — `modified_since` with an offset is compared off by the server's UTC offset  `P3 · S`
-- [ ] Not started
+- [x] Done 2026-12-16 — fixed by [plan P2](plans/P2-file-search-and-edit.md) (WMCP-05); in
+  `CHANGELOG.md [Unreleased]` under *Changed*. An offset or `Z` is that instant in both modes; a
+  value without one is host **local** time (P2 decision 3, not the UTC this sketch proposed), and
+  only ISO 8601 shapes are accepted.
 
 **Found by the E-9 review (2026-11-13), read from the source.**
 
@@ -2344,7 +2351,9 @@ when the owner cannot be kept, unless the caller opts in).
 **Done when.** A caller can tell when an edit changed who owns the file.
 
 ### D-83 — A backup left behind after a successful edit is not reported  `P3 · S`
-- [ ] Not started
+- [x] Done 2026-12-16 — fixed by [plan P2](plans/P2-file-search-and-edit.md) (WMCP-02); in
+  `CHANGELOG.md [Unreleased]` under *Fixed*. The backup is deleted only through an exclusive
+  handle that re-checks it; one that is kept is returned as `retainedBackup` with a `note`.
 
 **Found by the E-9 second review pass (2026-11-13), read from the source.**
 

@@ -20,7 +20,15 @@ public record StartupReportDto(
     ActiveSetupEntry[] ActiveSetup,
     BrowserProxyEntry[] BrowserProxy,
     TrustedZoneEntry[] TrustedZone,
-    string[] Errors);
+    string[] Errors)
+{
+    /// <summary>
+    /// P5 SVC-4: Boot, System, Automatic and Unknown kernel / file-system drivers. Additive: an
+    /// init-only member with an empty default, so existing constructions and the JSON keys already
+    /// served are unchanged.
+    /// </summary>
+    public StartupDriverEntry[] Drivers { get; init; } = [];
+}
 
 public record StartupHeader(
     string Machine, string OsVersion, bool Elevated, DateTime TimestampUtc,
@@ -44,6 +52,17 @@ public record StartupTaskEntry(
 public record StartupServiceEntry(
     string Name, string DisplayName, string Status, string StartType,
     string? BinaryPath, bool Trusted, string? Signer);
+
+/// <summary>
+/// P5 SVC-4: a kernel or file-system driver that loads at boot / system start / automatically (or
+/// whose start type is unreadable). <see cref="ImagePath"/> is the normalized absolute image path
+/// (<c>\SystemRoot\</c>, root-less <c>System32\drivers\…</c>, <c>\??\</c> and quotes resolved), or
+/// null when the driver's Services key could not be read. ImageUnreadable: the image path resolved but Windows refused to
+/// let this process look at it (so neither its existence nor its signature is known).
+/// </summary>
+public record StartupDriverEntry(
+    string Name, string DisplayName, string Status, string StartType,
+    string? ImagePath, bool TargetExists, bool Trusted, string? Signer, bool ImageUnreadable = false);
 
 public record HostsEntry(string Ip, string Host);
 

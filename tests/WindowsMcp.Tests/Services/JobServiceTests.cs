@@ -8,7 +8,7 @@ namespace WindowsMcp.Tests.Services;
 // Defender scanning on a loaded box can be slow (see PowerShellServiceTests). Counts are kept
 // small on purpose, and completion is awaited deterministically via WhenCompleted (no poll-sleeps).
 [Trait("Category", "Integration")]
-public sealed class JobServiceTests : IDisposable
+public sealed partial class JobServiceTests : IDisposable
 {
     private readonly JobService _svc = new(NullLogger.Instance);
 
