@@ -12,22 +12,27 @@ public sealed class DiskService : IDiskService
     private readonly IFileSystemService _fs;
     private readonly IPowerShellService _ps;
 
+    /// <summary>The most files a stale report returns: the oldest ones. A seam for tests.</summary>
+    internal int MaxStaleEntries { get; set; } = 1000;
+
     public DiskService(IFileSystemService fs, IPowerShellService ps)
     {
         _fs = fs;
         _ps = ps;
     }
 
+    // P2: the file reports aggregate over EVERY file, so they stream through EnumerateAsync (the
+    // search's walk, with no cap and no hit list held) and never call the bounded SearchAsync.
     public async Task<DiskUsageEntry[]> GetUsageAsync(string root, CancellationToken ct = default)
     {
-        var hits = await _fs.SearchAsync(root, "*", null, null, false, ct);
-        return hits
-            .GroupBy(h => GetTopLevelDir(root, h.Path))
-            .Select(g =>
-            {
-                var sum = g.Sum(h => h.Size);
-                return new DiskUsageEntry(g.Key, sum, FormatBytes(sum));
-            })
+        var totals = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        await foreach (var hit in _fs.EnumerateAsync(root, "*", ct).WithCancellation(ct))
+        {
+            var key = GetTopLevelDir(root, hit.Path);
+            totals[key] = totals.GetValueOrDefault(key) + hit.Size;
+        }
+        return totals
+            .Select(t => new DiskUsageEntry(t.Key, t.Value, FormatBytes(t.Value)))
             .OrderByDescending(e => e.SizeBytes)
             .Take(TopN)
             .ToArray();
@@ -35,14 +40,15 @@ public sealed class DiskService : IDiskService
 
     public async Task<FileTypeEntry[]> GetFileTypesAsync(string root, CancellationToken ct = default)
     {
-        var hits = await _fs.SearchAsync(root, "*", null, null, false, ct);
-        return hits
-            .GroupBy(h => Path.GetExtension(h.Path).ToLowerInvariant())
-            .Select(g =>
-            {
-                var sum = g.Sum(h => h.Size);
-                return new FileTypeEntry(string.IsNullOrEmpty(g.Key) ? "(none)" : g.Key, g.Count(), sum, FormatBytes(sum));
-            })
+        var totals = new Dictionary<string, (int Count, long Bytes)>(StringComparer.Ordinal);
+        await foreach (var hit in _fs.EnumerateAsync(root, "*", ct).WithCancellation(ct))
+        {
+            var key = Path.GetExtension(hit.Path).ToLowerInvariant();
+            var (count, bytes) = totals.GetValueOrDefault(key);
+            totals[key] = (count + 1, bytes + hit.Size);
+        }
+        return totals
+            .Select(t => new FileTypeEntry(string.IsNullOrEmpty(t.Key) ? "(none)" : t.Key, t.Value.Count, t.Value.Bytes, FormatBytes(t.Value.Bytes)))
             .OrderByDescending(e => e.SizeBytes)
             .Take(TopN)
             .ToArray();
@@ -51,13 +57,34 @@ public sealed class DiskService : IDiskService
     public async Task<StaleFileEntry[]> GetStaleAsync(string root, int olderThanDays = 365, CancellationToken ct = default)
     {
         var threshold = DateTime.UtcNow.AddDays(-olderThanDays);
-        // SearchAsync returns files where Modified >= since; we want the inverse, so fetch all and filter.
-        var all = await _fs.SearchAsync(root, "*", null, null, false, ct);
-        return all
-            .Where(h => h.Modified < threshold)
-            .OrderBy(h => h.Modified)
+        int cap = MaxStaleEntries;
+        // The newest kept file on top: a max-heap of at most cap entries, so a walk of C:\ holds
+        // the oldest cap files, never every stale one (the response grew without bound before).
+        // Ties on the time break by path, so which files survive the cut - and their order - is
+        // the same on every run, whatever order the walk met them in.
+        var oldest = new PriorityQueue<FileSearchHit, FileSearchHit>(Comparer<FileSearchHit>.Create((a, b) => StaleOrder(b, a)));
+        await foreach (var hit in _fs.EnumerateAsync(root, "*", ct).WithCancellation(ct))
+        {
+            if (hit.Modified >= threshold) continue;
+            if (oldest.Count < cap) oldest.Enqueue(hit, hit);
+            else if (cap > 0 && oldest.TryPeek(out var newestKept, out _) && StaleOrder(hit, newestKept) < 0)
+                oldest.EnqueueDequeue(hit, hit);
+        }
+        return oldest.UnorderedItems
+            .Select(e => e.Element)
+            .Order(Comparer<FileSearchHit>.Create(StaleOrder))
             .Select(h => new StaleFileEntry(h.Path, h.Size, FormatBytes(h.Size), h.Modified))
             .ToArray();
+    }
+
+    /// <summary>Oldest first; equal times by path, case ignored (ordinal), then case: a total order.</summary>
+    private static int StaleOrder(FileSearchHit a, FileSearchHit b)
+    {
+        int byTime = a.Modified.CompareTo(b.Modified);
+        if (byTime != 0) return byTime;
+        int byPath = StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path);
+        // Names that differ only in case (a case-sensitive folder) still get one fixed order.
+        return byPath != 0 ? byPath : StringComparer.Ordinal.Compare(a.Path, b.Path);
     }
 
     public async Task<ReclaimableSpace> GetReclaimableAsync(CancellationToken ct = default)

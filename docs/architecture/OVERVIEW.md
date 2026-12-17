@@ -138,8 +138,8 @@ the result, never an error.
 | `FileWrite` | Write text to a file (`confirm:true`), `append` to it, and create the parent directory unless `create_parents:false` |
 | `FileManage` | Copy, move (`overwrite:true` replaces an existing destination — set aside first, removed only once the copy or move has landed, put back on any failure or cancel), delete (`confirm:true`, plus `recursive:true` for a non-empty directory; a junction is unlinked, a missing path says so), or list `{Entries:[{Path, Name, IsDirectory, Size, Modified, Hidden, IsLink}], Truncated, MaxEntries}` (`pattern`, `recursive`, `include_hidden`, `max_entries`). Volume roots, device paths and a destination inside its own source are refused before anything is touched |
 | `FileInfo` | Get file/directory metadata |
-| `FileSearch` | Search for files by pattern, size and date; with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
-| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9) |
+| `FileSearch` | Search for files by pattern, size and date — `{hits, truncated, maxResults, skipped, incomplete?}`, capped by `max_results`, unreadable folders, links and cloud-only files skipped and counted, duplicates by SHA-256 within a candidate and a hash budget (P2); with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
+| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9). Edits of one file are serialized, and a change another program makes during the edit is kept, never overwritten (P2) |
 | `FileHash` | Compute SHA256/SHA1/MD5 hex digest |
 | `FileStreams` | NTFS alternate data streams + reparse target |
 | `FileDialog` | Interact with open/save dialogs |
@@ -184,12 +184,12 @@ the result, never an error.
 ### Shell Tool (`ShellTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the child tree and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting |
+| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the call's processes and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting. Each call runs in its own Win32 job object (killed with the server); output waits at most 2 s after the script exits (`OutputIncomplete`), and processes the script left running are reported (`ChildrenLeftRunning`), not killed |
 
 ### Job Tool (`JobTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate, with bounded output capture and a per-job backstop |
+| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate (at most 8 running or starting), each in its own job object, with bounded output capture, a 2 s output drain after the exit and a per-job backstop |
 
 ### Registry Tools (`RegistryTools` — 3 tools)
 | Tool | Purpose |
@@ -213,7 +213,7 @@ the result, never an error.
 ### Disk Tool (`DiskTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `DiskInspect` | List drives with capacity, free space, file system |
+| `DiskInspect` | Disk usage analysis: `usage` (top folders by size), `reclaimable` (temp/cache/recycle bin), `file_types` (by extension), `stale` (the 1,000 oldest files older than 365 days); the walking modes stream every file, with no search cap |
 
 ### Storage Tool (`StorageTools` — 1 tool)
 | Tool | Purpose |

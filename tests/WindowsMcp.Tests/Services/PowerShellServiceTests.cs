@@ -6,7 +6,7 @@ using Xunit;
 namespace WindowsMcp.Tests.Services;
 
 [Trait("Category", "Integration")]
-public class PowerShellServiceTests
+public partial class PowerShellServiceTests
 {
     [Fact]
     public async Task RunAsync_executes_simple_echo_and_captures_stdout()
