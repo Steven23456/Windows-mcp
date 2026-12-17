@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.RegularExpressions;
 using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
@@ -115,6 +116,8 @@ public sealed partial class WebService : IWebService
 
         string html;
         string finalUrl;
+        long bytesRead;
+        bool downloadTruncated;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(_timeout);
         try
@@ -126,7 +129,8 @@ public sealed partial class WebService : IWebService
             using (response)
             {
                 response.EnsureSuccessStatusCode();
-                html = await response.Content.ReadAsStringAsync(budget.Token);
+                // P3 (WMCP-07): at most 8 MiB of HTML is held, however large the page says it is.
+                (html, bytesRead, downloadTruncated) = await ReadBodyOrEndedEarlyAsync(response, ScrapeBudgetBytes, Display(url, start), budget.Token);
             }
             // After redirects: the URL the content actually answered — without any credentials
             // the caller or a Location put in it (review F12), which the model would quote back.
@@ -151,7 +155,8 @@ public sealed partial class WebService : IWebService
 
         var markdown = new ReverseMarkdown.Converter().Convert(html);
         var content = TextCap.Cut(markdown, maxChars, out var truncated);
-        return new ScrapeResult("http", finalUrl, TitleOf(document), markdown.Length, truncated, content);
+        return new ScrapeResult("http", finalUrl, TitleOf(document), markdown.Length, truncated, content,
+            DownloadTruncated: downloadTruncated, BytesRead: bytesRead);
     }
 
     /// <summary>
@@ -207,9 +212,12 @@ public sealed partial class WebService : IWebService
         string method,
         IDictionary<string, string>? headers,
         string? body,
+        long maxBytes = DefaultRequestBudgetBytes,
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        if (maxBytes < 1)
+            throw new ArgumentException($"maxBytes must be positive, got {maxBytes}.", nameof(maxBytes));
         // Review F6: the method is an argument, decided before any lookup leaves the machine; an
         // invalid one threw FormatException, which the SDK masked.
         HttpMethod httpMethod;
@@ -238,7 +246,9 @@ public sealed partial class WebService : IWebService
             {
                 // PR #57 review: a redirect returned unfollowed is answered by its status and
                 // Location; its body is never read, so one that stalls cannot hide them.
-                var responseBody = unfollowed ? "" : await response.Content.ReadAsStringAsync(budget.Token);
+                var (responseBody, bytesRead, bodyTruncated) = unfollowed
+                    ? ("", 0L, false)
+                    : await ReadBodyOrEndedEarlyAsync(response, maxBytes, Display(url, start), budget.Token);
 
                 // Raw, as the server sent them: the typed collection rewrites a Location such as
                 // myapp://callback?code=X into myapp://callback/?code=X.
@@ -251,7 +261,9 @@ public sealed partial class WebService : IWebService
                 return new HttpResponseDto(
                     Status: (int)response.StatusCode,
                     Headers: responseHeaders,
-                    Body: responseBody);
+                    Body: responseBody,
+                    BodyTruncated: bodyTruncated,
+                    BytesRead: bytesRead);
             }
         }
         catch (HttpRequestException ex)
@@ -264,6 +276,141 @@ public sealed partial class WebService : IWebService
         {
             throw TimedOut(Display(url, start), ex);
         }
+    }
+
+    /// <summary>
+    /// P3 (WMCP-07): read the body of <paramref name="r"/> (already <c>ResponseHeadersRead</c>) to at most
+    /// <paramref name="maxBytes"/>, reading one byte past it to tell "exactly the limit" from "more", and
+    /// decode it as <c>ReadAsStringAsync</c> would, dropping a multi-byte sequence the limit cut.
+    /// <paramref name="stats"/>, when given, receives what the reader buffered (a test seam).
+    /// </summary>
+    internal static async Task<(string Text, long BytesRead, bool Truncated)> ReadBodyAsync(
+        HttpResponseMessage r, long maxBytes, CancellationToken ct, BodyReadStats? stats = null)
+    {
+        // WaitAsync: a content whose stream ignores the token (one buffered by HttpContent's base
+        // class) still ends when the budget does.
+        await using var stream = await r.Content.ReadAsStreamAsync(ct).WaitAsync(ct).ConfigureAwait(false);
+        // One byte past the budget tells "exactly the budget" from "more"; nothing past that is read.
+        if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes), maxBytes, "The body budget cannot be negative.");
+        long limit = maxBytes == long.MaxValue ? long.MaxValue : maxBytes + 1;
+        // One array can hold no more than Array.MaxLength; a larger budget is cut there.
+        int cap = (int)Math.Min(limit, Array.MaxLength);
+
+        // Review F1/F2 (P3): one private buffer, read into directly. It is never pooled, so a read
+        // abandoned by WaitAsync can only ever write into memory nobody else is handed; it grows by
+        // doubling but never past the cap, and starts at the declared length when that is smaller.
+        long? declared = r.Content.Headers.ContentLength;
+        int initial = (int)Math.Min(cap, declared is >= 0 ? Math.Max(declared.Value + 1, 1) : ReadChunkBytes);
+        var buffer = new byte[Math.Max(initial, 1)];
+        int held = 0;
+        if (stats is not null) stats.PeakBufferedBytes = buffer.Length;
+        while (held < cap)
+        {
+            if (held == buffer.Length)
+            {
+                Array.Resize(ref buffer, (int)Math.Min(cap, Math.Max((long)buffer.Length * 2, ReadChunkBytes)));
+                if (stats is not null) stats.PeakBufferedBytes = Math.Max(stats.PeakBufferedBytes, buffer.Length);
+            }
+            int want = Math.Min(ReadChunkBytes, buffer.Length - held);
+            int read = await stream.ReadAsync(buffer.AsMemory(held, want), ct).AsTask().WaitAsync(ct).ConfigureAwait(false);
+            if (read == 0) break;
+            held += read;
+        }
+
+        bool truncated = held > maxBytes || (held == cap && cap < limit);
+        var bytes = buffer.AsSpan(0, (int)Math.Min(held, maxBytes));
+        return (Decode(bytes, r.Content.Headers.ContentType?.CharSet, truncated), bytes.Length, truncated);
+    }
+    /// <summary>The body bytes read per stream read: the reader holds at most the budget plus this.</summary>
+    private const int ReadChunkBytes = 64 * 1024;
+
+    /// <summary>P3 decision 1: scrape reads at most 8 MiB of HTML.</summary>
+    internal const long ScrapeBudgetBytes = 8L * 1024 * 1024;
+
+    /// <summary>P3 decision 1: http_request reads at most 4 MiB unless max_bytes says otherwise.</summary>
+    internal const long DefaultRequestBudgetBytes = 4L * 1024 * 1024;
+
+    /// <summary>
+    /// <see cref="ReadBodyAsync"/>, with a body that stops short of its Content-Length (the server
+    /// closed or reset the connection) reported as what it is - an incomplete response - instead of
+    /// a fetch failure or, worse, a short body passed off as the whole one.
+    /// </summary>
+    private static async Task<(string Text, long BytesRead, bool Truncated)> ReadBodyOrEndedEarlyAsync(
+        HttpResponseMessage r, long maxBytes, string url, CancellationToken ct)
+    {
+        try
+        {
+            return await ReadBodyAsync(r, maxBytes, ct).ConfigureAwait(false);
+        }
+        catch (IOException ex)
+        {
+            throw new IOException($"The response from {url} ended early, before its whole body arrived: {ex.Message}", ex);
+        }
+        catch (HttpRequestException ex) when (ex.InnerException is IOException io)
+        {
+            throw new IOException($"The response from {url} ended early, before its whole body arrived: {io.Message}", ex);
+        }
+    }
+
+    static WebService() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+    /// <summary>
+    /// The body as text, as <c>ReadAsStringAsync</c> would read it: the Content-Type charset when it
+    /// names an encoding this runtime knows (code pages included, so windows-1252 works), else a
+    /// byte-order mark, else UTF-8; a mark matching the chosen encoding is skipped. A body the budget
+    /// cut is decoded without flushing, so a multi-byte sequence the cut split is dropped, never
+    /// turned into U+FFFD.
+    /// </summary>
+    private static string Decode(ReadOnlySpan<byte> bytes, string? charset, bool truncated)
+    {
+        Encoding? encoding = null;
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try
+            {
+                encoding = Encoding.GetEncoding(charset.Trim().Trim('"'));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+            {
+                // an unknown or unusable charset (utf-7 is disabled): fall through to the mark, then UTF-8
+            }
+        }
+        int skip = 0;
+        if (encoding is null)
+        {
+            (encoding, skip) = FromByteOrderMark(bytes);
+        }
+        else
+        {
+            var preamble = encoding.GetPreamble();
+            if (preamble.Length > 0 && bytes.StartsWith(preamble)) skip = preamble.Length;
+        }
+
+        // Exactly the string's own size (review F2): count first, then decode into the string.
+        var body = bytes[skip..];
+        int count = encoding.GetDecoder().GetCharCount(body, flush: !truncated);
+        unsafe
+        {
+            fixed (byte* start = body)
+            {
+                var state = (Address: (IntPtr)start, body.Length, Encoding: encoding, Flush: !truncated);
+                return string.Create(count, state, static (chars, s) =>
+                {
+                    var source = new ReadOnlySpan<byte>((byte*)s.Address, s.Length);
+                    s.Encoding.GetDecoder().GetChars(source, chars, s.Flush);
+                });
+            }
+        }
+    }
+
+    private static (Encoding Encoding, int Skip) FromByteOrderMark(ReadOnlySpan<byte> b)
+    {
+        if (b.Length >= 4 && b[0] == 0xFF && b[1] == 0xFE && b[2] == 0 && b[3] == 0) return (new UTF32Encoding(false, true), 4);
+        if (b.Length >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0xFE && b[3] == 0xFF) return (new UTF32Encoding(true, true), 4);
+        if (b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) return (new UTF8Encoding(false), 3);
+        if (b.Length >= 2 && b[0] == 0xFF && b[1] == 0xFE) return (new UnicodeEncoding(false, true), 2);
+        if (b.Length >= 2 && b[0] == 0xFE && b[1] == 0xFF) return (new UnicodeEncoding(true, true), 2);
+        return (new UTF8Encoding(false), 0);
     }
 
     private TimeoutException TimedOut(string url, Exception inner)
@@ -475,4 +622,14 @@ public sealed partial class WebService : IWebService
 
         return false;
     }
+}
+
+/// <summary>
+/// P3 (WMCP-07) test seam: what <see cref="WebService.ReadBodyAsync"/> held in memory while it read,
+/// so a test can prove the reader's own buffer stays bounded by the budget plus one read chunk.
+/// </summary>
+internal sealed class BodyReadStats
+{
+    /// <summary>The most body bytes the reader held at once.</summary>
+    public long PeakBufferedBytes { get; set; }
 }

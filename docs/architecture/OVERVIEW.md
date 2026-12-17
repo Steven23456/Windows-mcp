@@ -207,8 +207,8 @@ the result, never an error.
 ### Web Tools (`WebTools` — 2 tools)
 | Tool | Purpose |
 |------|---------|
-| `Scrape` | Read a page as text → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`: `source:"http"` fetches the URL and converts the HTML to Markdown, `source:"dom"` reads the page already open in a Chromium browser with a scroll hint, `max_chars` caps the text, and `summarize:true` asks the client's own model through MCP sampling (http/https only, private address ranges rejected on the URL and every redirect hop) |
-| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional headers and body (http/https only, private address ranges rejected on the URL and every redirect hop; at most 10 redirects, an https→http or other-scheme redirect returned unfollowed) |
+| `Scrape` | Read a page as text → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note, DownloadTruncated, BytesRead}`: `source:"http"` fetches the URL (at most 8 MiB of HTML; `DownloadTruncated` says it was cut there) and converts the HTML to Markdown, `source:"dom"` reads the page already open in a Chromium browser with a scroll hint, `max_chars` caps the text, and `summarize:true` asks the client's own model through MCP sampling (http/https only, private address ranges rejected on the URL and every redirect hop) |
+| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional headers and body (http/https only, private address ranges rejected on the URL and every redirect hop; at most 10 redirects, an https→http or other-scheme redirect returned unfollowed); the body is read up to `max_bytes` (default 4 MiB, 1 KiB–64 MiB), with `BodyTruncated` and `BytesRead` in the reply |
 
 ### Disk Tool (`DiskTools` — 1 tool)
 | Tool | Purpose |
@@ -238,7 +238,7 @@ the result, never an error.
 ### Watch Tool (`WatchTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Watch` | Live directory watching via `FileSystemWatcher`: `start` (returns a session id), `poll` (drain buffered events), `stop`, `list`; events buffer in a bounded ring between polls |
+| `Watch` | Live directory watching via `FileSystemWatcher`: `start` (returns a session id; at most 32 open sessions), `poll` (drain buffered events, plus `overflow`, `dropped` and `error` entries when events were missed or the watcher failed; an unknown id is an error), `stop`, `list` (each session's `Status`, `Overflows`, `LastError`); events buffer in a bounded ring between polls |
 
 ### Sequence Tool (`SequenceTools` — 1 tool)
 | Tool | Purpose |

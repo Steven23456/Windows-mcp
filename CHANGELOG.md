@@ -1162,6 +1162,27 @@
   Tests: `FileSystemServiceSearchTests`, `FileToolsTests`, `FileToolsTimeTests`,
   `FileToolsTimeIntegrationTests`, `FileSystemServiceEditTests`, `FileToolsEditTests`,
   `DiskServiceTests`, `DiskServiceUsageIntegrationTests`.
+- **`http_request` gains `max_bytes`, `BodyTruncated` and `BytesRead`; `scrape` gains
+  `DownloadTruncated` and `BytesRead`** (WMCP-07, plan P3 decision 4; additive). `max_bytes`
+  (1 KiB–64 MiB, default 4 MiB) is range-checked before anything is sent, as an
+  `ArgumentException` naming the range. `BodyTruncated` / `DownloadTruncated` say the body was
+  longer than the budget and was cut there; `BytesRead` is how many body bytes were read, at most
+  the budget. `DownloadTruncated` is distinct from `Truncated`, which still means the Markdown was
+  cut at `max_chars`. `IWebService.RequestAsync` takes `maxBytes` before its token;
+  `HttpResponseDto` and `ScrapeResult` gain the trailing fields (`Models/WebDtos.cs`).
+- **`watch` reports what it lost** (WMCP-06, plan P3; additive fields and entries). `poll` can
+  return three synthetic entries besides file events: `overflow` (the watcher's buffer
+  overflowed; `Message` set; the session keeps running), `dropped` (once, leading the batch, with
+  `Count` = events the ring dropped since the last poll) and `error` (the watcher failed;
+  `Message` says why). A `renamed` event carries `OldPath`. `list` shows each session's `Status`
+  (`ok`, `degraded` after an overflow, `failed` after an error), `Buffered`, `Dropped`,
+  `Overflows` and `LastError`. `WatchEvent` gains `OldPath`, `Message` and `Count`;
+  `WatchSession` gains `Status`, `Overflows` and `LastError` (`Models/WatchDtos.cs`). The `dropped`
+  entry is not counted against `max`, and a failed session's trailing `error` is not either, so a
+  poll can return `max`+2 entries. Tests for this entry and the P3 entries under *Changed* and
+  *Fixed*: `WebServiceBodyTests` (new), `WebServiceRequestTests`, `WebServiceScrapeTests`,
+  `WebToolsTests`, `WatchServiceTests`, `EventRingBufferTests`, `WatchToolsTests` (new), with new
+  endpoints in `Fixtures/LocalHttpServerFixture.cs`.
 
 ### Changed
 
@@ -1671,6 +1692,33 @@
   `StaleOrder`).
 - **Version 0.8.0** (plan P2; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
   `file_search` shape change.
+- **`watch poll` of an unknown or stopped id is an error, not `[]`** (WMCP-06, plan P3 decision 5,
+  **behaviour change**). It throws a caller-facing `KeyNotFoundException`: `No watch session '<id>'
+  (it was never started, or it was stopped).` followed by the open ids, or `No sessions are open.`
+  Before, it answered `[]`, exactly like an idle session, so a dead session looked healthy. A
+  client that polled after `stop` must stop doing so. `watch stop` of an unknown id still returns
+  `{stopped:false}`.
+- **At most 32 watch sessions are open at once** (WMCP-12, plan P3 decision 6, behaviour change; a
+  constant, not a flag). Failed sessions count until they are stopped. A start past the cap is
+  refused with an `InvalidOperationException` naming the open ids, the failed ones separately,
+  and `watch stop`. Admission is atomic: the check and the add are one lock, the watcher is built
+  outside it and disposed when the start is refused, and a start that fails takes no slot.
+- **`http_request` bodies over 4 MiB are cut by default, and `scrape` reads at most 8 MiB of
+  HTML** (WMCP-07, plan P3 decision 4, behaviour change). Both read the body as a stream into one
+  private buffer capped at the budget plus one byte (the extra byte tells "exactly the budget"
+  from "more"); a `Content-Length` past the budget is not refused up front, it is read to the
+  budget. Peak allocation for the body is about 3× the budget with a declared length and about 5×
+  without one. The 100 s fetch budget covers the body read (`WebService.ReadBodyAsync`).
+- **`watch` watchers use a 64 KiB buffer** (`InternalBufferSize`; was the 8 KiB default), and a
+  watcher error is classified by what Windows raised (experiment P3-X1): an overflow keeps the
+  watcher running (`degraded`); anything else (deleting the watched directory or its parent
+  raises `Win32Exception` "Access is denied") fails the session and disposes its watcher. Renaming
+  or moving the watched directory raises nothing, so `poll` and `list` compare the final path of
+  the server's own handle on it with the one read at the start, and a move fails the session the
+  same way. A failed session stays listed until stopped, and every later `poll` of it ends with
+  its `error` entry (`Services/WatchService.cs`).
+- **Version 0.9.0** (plan P3; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `watch poll` behaviour change and the new body budgets.
 
 ### Removed
 
@@ -1755,6 +1803,23 @@
   `File.Replace` gives the result the destination's spelling, so `file_edit` on `a.TXT` renamed
   `A.txt`, and a short (8.3) name replaced the long one. The replace now targets the name as the
   folder stores it.
+- **A web fetch no longer holds an unbounded body in memory** (WMCP-07, plan P3). `scrape` and
+  `http_request` used `ReadAsStringAsync`, which buffered the whole response, however large. See
+  *Changed* for the budgets.
+- **A body that ends before its `Content-Length` is an error, not a short success** (WMCP-07,
+  plan P3). It is a caller-facing `IOException`: `The response from <url> ended early, before its
+  whole body arrived: …`.
+- **`scrape` of a page in `windows-1252` or another code page no longer fails** (plan P3). Bodies
+  are decoded by the `Content-Type` charset, then a byte-order mark, then UTF-8, with the code-page
+  encodings registered. An unknown or unusable charset (`utf-7` included) falls back to the mark,
+  then UTF-8, instead of failing the read. A multi-byte character split by the budget's cut is
+  dropped, never turned into U+FFFD.
+- **`http_request` is cancellable** (WMCP-07, plan P3). `WebTools.HttpRequest` now takes the
+  request's `CancellationToken` and passes it to `RequestAsync`; before, it passed none.
+- **A watcher that dies is no longer silent** (WMCP-06, plan P3). `FileSystemWatcher.Error` had no
+  handler, so a buffer overflow or a deleted watched directory just stopped the events, and the
+  next `poll` answered `[]`. See *Added* for the entries and fields, *Changed* for the behaviour.
+  `EventRingBuffer.Dropped` is now read under the ring's lock.
 - **`service list` no longer fails outright when one service's start type cannot be read, and
   `startup_report` no longer loses its services section with it.** The SCM start-type query needs
   `SERVICE_QUERY_CONFIG`, which some services' DACLs deny (McmSvc) and which fails for a service

@@ -123,6 +123,89 @@ public sealed class LocalHttpServerFixture : IDisposable
                     continue;
                 }
 
+                // P3 (WMCP-07): /big?bytes=N&chunked=1 answers N bytes of ASCII HTML (BigBody), chunked
+                // with no Content-Length when chunked=1, else with Content-Length N. Written in 64 KiB
+                // pieces on its own task: a client that stops at its byte budget leaves the writer
+                // blocked until it disposes the response, and the accept loop must keep serving.
+                if (ctx.Request.Url!.AbsolutePath == "/big"
+                    && long.TryParse(ctx.Request.QueryString["bytes"], out var bigBytes) && bigBytes >= 0)
+                {
+                    var big = ctx;
+                    var chunked = big.Request.QueryString["chunked"] is "1" or "true";
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            big.Response.ContentType = "text/html; charset=utf-8";
+                            if (chunked) big.Response.SendChunked = true;
+                            else big.Response.ContentLength64 = bigBytes;
+                            await WriteBigAsync(big.Response.OutputStream, bigBytes);
+                            big.Response.Close();
+                        }
+                        catch
+                        {
+                            // The client stopped reading at its budget and closed the connection.
+                        }
+                    });
+                    continue;
+                }
+
+                // P3 (WMCP-07): /declared-length?declared=D&send=S declares a Content-Length of D, sends
+                // S bytes of BigBody and then holds the connection open for 30 s before aborting it, so
+                // a reader that waits for the declared length (or for the end of the stream) is caught
+                // by the clock. A Content-Length is a claim, not a bound.
+                if (ctx.Request.Url!.AbsolutePath == "/declared-length"
+                    && long.TryParse(ctx.Request.QueryString["declared"], out var declared)
+                    && long.TryParse(ctx.Request.QueryString["send"], out var declaredSend))
+                {
+                    var held = ctx;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            held.Response.ContentType = "text/html; charset=utf-8";
+                            held.Response.ContentLength64 = declared;
+                            await WriteBigAsync(held.Response.OutputStream, declaredSend);
+                            await held.Response.OutputStream.FlushAsync();
+                            await Task.Delay(30_000);
+                            held.Response.Abort();
+                        }
+                        catch
+                        {
+                            // The client disposed the response at its budget (the point of this path).
+                        }
+                    });
+                    continue;
+                }
+
+                // P3 (WMCP-07): /premature-end?declared=D&send=S declares a Content-Length of D, sends S
+                // bytes (S < D) and then closes the connection: an incomplete message, which a reader
+                // must report as an error rather than return as a short success. The pause before the
+                // abort lets the client parse the headers first, so the failure lands in the body read.
+                if (ctx.Request.Url!.AbsolutePath == "/premature-end"
+                    && long.TryParse(ctx.Request.QueryString["declared"], out var prematureDeclared)
+                    && long.TryParse(ctx.Request.QueryString["send"], out var prematureSend))
+                {
+                    var cut = ctx;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            cut.Response.ContentType = "text/html; charset=utf-8";
+                            cut.Response.ContentLength64 = prematureDeclared;
+                            await WriteBigAsync(cut.Response.OutputStream, prematureSend);
+                            await cut.Response.OutputStream.FlushAsync();
+                            await Task.Delay(500);
+                            cut.Response.Abort();
+                        }
+                        catch
+                        {
+                            // The client went away first.
+                        }
+                    });
+                    continue;
+                }
+
                 // C-5: a path that answers only after a long delay, so a scrape with a short
                 // client timeout can prove a host that does not respond in time is reported as a
                 // TimeoutException. Answered on its own task: the accept loop must keep serving
@@ -192,6 +275,17 @@ public sealed class LocalHttpServerFixture : IDisposable
                     continue;
                 }
 
+                // P3 GREEN: a page in windows-1252, declared as such, so scrape and http_request can be
+                // shown to decode a code-page charset end to end (0x80 is the euro sign, 0x93/0x94 curly quotes).
+                if (ctx.Request.Url!.AbsolutePath == "/cp1252")
+                {
+                    var page = Cp1252PageBytes;
+                    ctx.Response.ContentType = "text/html; charset=windows-1252";
+                    ctx.Response.OutputStream.Write(page, 0, page.Length);
+                    ctx.Response.Close();
+                    continue;
+                }
+
                 var body = ctx.Request.Url!.AbsolutePath switch
                 {
                     "/" => "<html><body><h1>Hello</h1></body></html>",
@@ -209,6 +303,49 @@ public sealed class LocalHttpServerFixture : IDisposable
     }
 
     public string UrlFor(string path) => BaseUrl + path;
+
+    /// <summary>
+    /// P3 (WMCP-07): the repeating line the <c>/big</c>, <c>/declared-length</c> and
+    /// <c>/premature-end</c> bodies are made of — ASCII, so a byte count is a character count.
+    /// </summary>
+    internal const string BigLine = "<p>lorem ipsum dolor sit amet, consectetur adipiscing elit</p>\n";
+
+    /// <summary>P3 GREEN: the <c>/cp1252</c> page as text — what a windows-1252 decoder must produce.</summary>
+    internal const string Cp1252Page =
+        "<html><head><title>Café € 5</title></head><body><p>naïve “quoted”</p></body></html>";
+
+    /// <summary>
+    /// P3 GREEN: the <c>/cp1252</c> page's bytes, spelled out so the fixture needs no code-pages provider:
+    /// é and ï are their Latin-1 bytes, € is 0x80, the curly quotes are 0x93 and 0x94.
+    /// </summary>
+    internal static byte[] Cp1252PageBytes => System.Text.Encoding.Latin1.GetBytes(
+        "<html><head><title>Café \u0080 5</title></head><body><p>naïve \u0093quoted\u0094</p></body></html>");
+
+    /// <summary>P3: the first <paramref name="length"/> bytes of the endless <see cref="BigLine"/> stream.</summary>
+    internal static string BigBody(int length)
+    {
+        var text = new System.Text.StringBuilder(length + BigLine.Length);
+        while (text.Length < length) text.Append(BigLine);
+        return text.ToString(0, length);
+    }
+
+    /// <summary>P3: writes <paramref name="count"/> bytes of <see cref="BigLine"/>s in 64 KiB pieces.</summary>
+    private static async Task WriteBigAsync(Stream output, long count)
+    {
+        const int Piece = 64 * 1024;
+        var line = System.Text.Encoding.ASCII.GetBytes(BigLine);
+        var piece = new byte[Piece];
+        for (var i = 0; i < Piece; i++) piece[i] = line[i % line.Length];
+        // Every piece starts where the previous one stopped in the line pattern.
+        long written = 0;
+        while (written < count)
+        {
+            var offset = (int)(written % line.Length);
+            var n = (int)Math.Min(Piece - line.Length, count - written);
+            await output.WriteAsync(piece.AsMemory(offset, n));
+            written += n;
+        }
+    }
 
     /// <summary>
     /// F9: a page whose body is <paramref name="levels"/> nested <c>&lt;div&gt;</c> elements around
