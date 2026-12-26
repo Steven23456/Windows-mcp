@@ -271,3 +271,160 @@ The `[Description]` of `file_edit` gains one sentence on the conflict behaviour.
 3. **live:** acceptance 2 to 4. Add rows FILE_SEARCH-xx and DISK_INSPECT-xx to `docs/testing/e2e-test-plan.md`.
 4. `review-agent` → `docs-agent` (README tool table, `docs/architecture/COMPONENTS.md`
    FileSystem/Disk rows, SKILL.md if it shows `file_search` output) → PR.
+
+## As built (0.8.0)
+
+Where the code differs from the steps above, the code is what shipped. The version is **0.8.0**
+(`Directory.Build.props` and `.claude-plugin/plugin.json`), for decision 1's shape change.
+
+**Step 1 (WMCP-09).**
+
+- **The walk.** It is `FileSystemService.Walk`, a `FileSystemEnumerator<WalkEntry>` subclass, not
+  `EnumerateCandidates`. `IgnoreInaccessible` is **off**, so every folder that cannot be listed
+  reaches `ContinueOnError`, which counts it under `inaccessible` and goes on. An error opening the
+  folder the walk starts in is not counted: it is thrown (the runtime's `UnauthorizedAccessException`
+  or `DirectoryNotFoundException` naming it). That applies to the root and to a folder named in the
+  pattern. The per-file rule is `ClassifyFile`: not on disk → `cloudOnly`, a reparse point that is a
+  link → `links`. The name search, the duplicate search, the content search and `EnumerateAsync`
+  all use this walk.
+- **The pattern** (`SplitPattern`):
+  - A name-mode pattern may still name a folder under `root` (`sub\*.txt`), as
+    `Directory.EnumerateFiles` allowed: the folder joins the root, and the rest is the glob.
+  - A rooted pattern, or one containing `:` (`C:*.txt` is relative to a drive's current folder;
+    `a.txt:s` names a stream), is refused as an `ArgumentException`.
+  - `.` or an empty glob means every file, as `Directory.EnumerateFiles` treated `.`.
+  - The content search keeps refusing a folder in `pattern`, and now refuses `:` too.
+- **Name-mode truncation.** `truncated` is true only when a hit exists past the cap, so exactly
+  `maxResults` matching files is not truncated. `incomplete` is then `{reason:"maxResults",
+  candidatesExamined: <hits>, bytesHashed: 0}`.
+- **Duplicates.**
+  - Hashing is SHA-256 through `IncrementalHash`, 64 KiB at a time on the `Task.Run` thread, not
+    `SHA256.HashDataAsync`. The token and the byte budget are checked before every buffer.
+  - Each candidate's attributes are read again just before it is opened. One that has become a link
+    or cloud-only since the walk is counted, not followed or downloaded; one that is gone, denied or
+    locked is counted under `inaccessible`.
+  - A size group that the hash budget cuts short contributes no group.
+  - **`maxResults` skips a group that does not fit** and goes on, instead of stopping at it. One
+    oversized group (every empty file, say) would otherwise hide the smaller groups after it.
+    `incomplete.reason` names the first bound that was hit.
+- **`disk_inspect`.**
+  - `usage`, `file_types` and `stale` stream `EnumerateAsync`, which drops what the search would
+    count. So **cloud-only files are left out of the totals** as well as unlistable folders and
+    links, and a root that cannot be opened is refused.
+  - **`stale` is capped at the 1,000 oldest files, oldest first** (`DiskService.MaxStaleEntries`, a
+    bounded max-heap). It was unbounded, about 9 MB of JSON for `C:\Program Files`.
+  - **Ties at the cut are broken by path** (`DiskService.StaleOrder`: write time, then the path
+    ordinal ignoring case, then ordinal), so which files survive the 1,000 cut, and their order,
+    does not depend on the order the walk met them. Not in the plan (review round 2).
+  - The `disk_inspect` `[Description]` states the cap and what the totals leave out: cloud-only
+    files, links (junctions, directory and file symlinks) and folders that cannot be listed.
+
+**Step 2 (WMCP-05).**
+
+- **ISO 8601 / RFC 3339 only.** `ParseCutoffUtc` first matches the shape
+  `yyyy-MM-dd[(T|t| )HH:mm[:ss[(.|,)f{1,7}]]][Z|z|±HH|±HHmm|±HH:mm]` (the generated `IsoCutoff`
+  regex). Only then does it parse, because `DateTime.TryParse` alone also accepts `12/01/2026`,
+  `Dec 1` and `10:00`, whose meaning depends on the culture and the date; US-style and other
+  non-ISO forms are refused. What matches is rewritten in one canonical spelling (`T`, `.`, `Z`)
+  before it is parsed.
+- **The rest of ISO 8601 / RFC 3339** (review round 2): RFC 3339's lowercase `t` and `z` and ISO
+  8601's comma decimal (`10:00:00,5`) are accepted. `T24:00` (only exactly `24:00[:00[.0…]]`) is
+  00:00 the next day, with or without an offset. A date with an offset and no time
+  (`2026-12-01-05:00`, `2026-12-01Z`) is midnight at that offset, whatever the host zone.
+- **A date alone, or `T24:00`, is the start of that day** (review round 3). Without an offset it is
+  local midnight; in a zone that skips midnight at the spring-forward change (Chile's Pacific SA
+  Standard Time, Cuba) that start is the end of the gap (the first valid minute), not a refusal.
+  An explicit local time in the gap is still refused.
+- **The fall-back hour** takes the larger of `GetAmbiguousTimeOffsets`, which is the earlier instant,
+  as planned.
+- **Known limit (R3-4): the far ends of the `DateTime` range.** Local-time handling there is not
+  symmetric: `9999-12-31T24:00` local in a +13 zone is refused although its instant is
+  representable; `9999-12-31T23:00` local in Eastern clamps to `DateTime.MaxValue`; and
+  `0001-01-01T00:00` local in Tonga clamps too. None of these can select a wrong file.
+- **The service** refuses a cutoff whose `Kind` is not `Utc` in both search modes (`RequireUtc`).
+
+**Step 3 (WMCP-02).**
+
+- **The lock key** is the full path with its **folder** resolved through `IFinalPathNative.FinalPathOf`
+  (the C-1 final-path seam), compared case-insensitively. It is not the file handle's final path,
+  because the lock is taken before the file is opened. A different case anywhere in the path, a
+  short-name or junctioned spelling of the folder, and a short (8.3) spelling of the file name
+  itself (`Path.GetFullPath` expands it; the first review demonstrated this) all share one lock.
+- **Native calls.** The identity is `FILE_ID_INFO`, falling back to the 64-bit index from
+  `GetFileInformationByHandle`. When neither answers, identity is not compared. The calls
+  (`GetFileInformationByHandleEx`, `SetFileInformationByHandle`, `CreateFileW`, and from round 3
+  `GetVolumeInformationByHandleW` and ntdll's `RtlGetLastNtStatus`) are private
+  `DllImport`s in `FileSystemService`, not CsWin32 entries in `NativeMethods.txt`.
+- **The change check retries a brief holder.** The check opens the file to hash it, so a sharing
+  violation or byte-range lock there is retried after 50 ms and then 100 ms, like the replace
+  itself. After that the edit fails with "… is in use by another program …; nothing was written".
+  Not in the plan.
+- **The backup settle** (`SettleBackup`) hashes the displaced file twice:
+  1. Through a shared-read handle, which decides between the delete path and the conflict path
+     (when that read fails, the attributes decide; see below).
+  2. Through the exclusive `GENERIC_READ | DELETE`, `FILE_SHARE_READ` handle, which then sets the
+     delete disposition (a new stage, `BeforeBackupOpen`, sits between the two).
+
+  `CreateFileW` gets the extended-length path, so **a backup path over 260 characters** can still be
+  deleted. Otherwise every such edit would keep its backup.
+- **When the backup is kept, the reply says why.** A kept backup is reported as `retainedBackup` plus
+  a **`note`** key (not in the plan): "Another program still had the previous version open, so it
+  was kept; anything that program writes to it now goes to '<path>'." (The plan's "open for
+  writing" was dropped in review round 2.) It is kept when:
+  - the exclusive open fails with anything but "gone" (2, 3) or "being deleted" (5, confirmed by
+    the attributes-only open's NT status; see below);
+  - the exclusive handle's re-hash fails or differs;
+  - the delete disposition cannot be set;
+  - the shared-read hash cannot be taken and the attributes say it is unchanged (below).
+
+  **Known wording limit:** in the third case (the delete disposition cannot be set) nothing
+  shows another program has the file open, so the `note` can overstate why it was kept.
+- **A displaced file that cannot be read** (review round 2): another program holds it without read
+  sharing, its ACL denies us read, or a byte-range lock stops the read. Its file ID, size and
+  last-write time, read through an attributes-only open (`FILE_READ_ATTRIBUTES`, every share mode;
+  `SettleBackup` → `Compare`), are compared with what the edit read:
+  - all equal: it is kept and returned as `retainedBackup`;
+  - any different: a conflict, handled as below (their content back at the path, ours aside to
+    `~wmcp-<16 hex>.edit`, the error names both);
+  - gone or delete-pending (the attributes open fails saying so): nothing is reported.
+
+  So an edit never succeeds with an unreported backup holding another program's change.
+- **"Gone" is narrow** (review round 3). A failed attributes-only open counts as gone only for
+  not-found (Win32 2 or 3), or for error 5 whose NT status (`RtlGetLastNtStatus`) is
+  `STATUS_DELETE_PENDING` (`SaysGone`). Any other failure keeps the backup and names it: an ACL
+  denial (`STATUS_ACCESS_DENIED`), a dropped share, a device not ready. The opening check that
+  used to be `File.Exists` (which says false for a file it cannot open) uses the same rule
+  (`IsGone`).
+- **File IDs only where they survive the rename** (review round 3). `Compare` checks the file ID
+  only on a volume whose `GetVolumeInformationByHandleW` flags include
+  `FILE_SUPPORTS_OPEN_BY_FILE_ID` (NTFS, ReFS). On FAT/exFAT the ID is the directory entry's
+  position and the rename to the backup name can change it, so size and write time alone decide.
+- **The conflict aside** is `~wmcp-<16 hex>.edit`, the edit's own temp/backup stem with `.edit`. The
+  test rows' `.wmcp-edit-` name is this file.
+- **Fixed on the way:**
+  - **Different spelling of the name.** `File.Replace` gives the result the destination's spelling,
+    so an edit through `a.TXT` renamed `A.txt`, and an edit through a short (8.3) name replaced the
+    long one. The replace now targets the name as the folder stores it (`OnDiskSpelling`).
+  - **Parity D-83** (an unreported leftover backup) is closed by `retainedBackup`.
+
+**Tests.** The plan's rows are spread over these classes:
+
+- `FileSystemServiceSearchTests` (new);
+- `FileToolsTimeTests` (new) and `FileToolsTimeIntegrationTests` (new; the plan's two
+  `FileToolsTests` cutoff rows, moved out of the mocked `Unit` class);
+- `DiskServiceUsageIntegrationTests` (new; the plan's two `DiskServiceTests` usage rows, moved out
+  of the mocked `Unit` class);
+- `FileSystemServiceEditTests`, `FileToolsEditTests`, `FileToolsTests`,
+  `FileToolsContentSearchTests`, `FileSystemServiceTests` and `DiskServiceTests`, extended.
+
+**Live acceptance** (2026-12-16, a bundle built from this tree):
+
+| Criterion | Result |
+|---|---|
+| 2 | `file_search root:C:\ pattern:*.log max_results:50` returned 50 hits, `truncated:true`, `skipped.inaccessible` 42, `skipped.links` 40, with no error |
+| 3 | `disk_inspect usage C:\Users` completed |
+| 4 | the `-05:00` and `Z` cutoffs gave byte-identical results |
+| extra | `stale` over `C:\Program Files` returned 1000 entries |
+
+Criterion 5 is left to P8 as planned. The rows are FILE_SEARCH-14, FILE_SEARCH-15, DISK_INSPECT-07
+and DISK_INSPECT-08 in `docs/testing/e2e-test-plan.md`.

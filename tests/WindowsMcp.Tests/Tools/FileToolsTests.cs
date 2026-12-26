@@ -21,8 +21,8 @@ public class FileToolsTests
         IFileStreamService? streams = null)
     {
         return new FileTools(
-            fs      ?? new Mock<IFileSystemService>().Object,
-            input   ?? new Mock<IInputService>().Object,
+            fs ?? new Mock<IFileSystemService>().Object,
+            input ?? new Mock<IInputService>().Object,
             streams ?? new Mock<IFileStreamService>().Object);
     }
 
@@ -62,23 +62,31 @@ public class FileToolsTests
         mock.Verify(s => s.DeleteAsync(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    /// <summary>
+    /// P2 step 2: the expected instant is a literal UTC value, not one computed with the parse
+    /// under test (the old version parsed the same string the same way and could not disagree).
+    /// </summary>
     [Fact]
     public async Task FileSearch_passes_args_to_service()
     {
         var mock = new Mock<IFileSystemService>();
-        var isoDate = "2024-01-15T10:00:00Z";
-        var expectedDate = DateTime.Parse(isoDate, null, System.Globalization.DateTimeStyles.RoundtripKind);
+        var expectedDate = new DateTime(2024, 1, 15, 10, 0, 0, DateTimeKind.Utc);
 
         mock.Setup(s => s.SearchAsync(
-                @"C:\data", "*.txt", null, It.Is<DateTime?>(d => d.HasValue && d.Value == expectedDate), false, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<FileSearchHit>());
+                @"C:\data", "*.txt", null,
+                It.Is<DateTime?>(d => d.HasValue && d.Value == expectedDate && d.Value.Kind == DateTimeKind.Utc),
+                false, 1000, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(EmptySearch);
 
         var tools = MakeTools(fs: mock.Object);
-        var result = await tools.FileSearch(@"C:\data", "*.txt", modified_since: isoDate);
+        var result = await tools.FileSearch(@"C:\data", "*.txt", modified_since: "2024-01-15T10:00:00Z");
 
         result.Should().NotBeNull();
         mock.VerifyAll();
     }
+
+    /// <summary>P2: the name-search result a mocked service hands back when the hits do not matter.</summary>
+    private static FileSearchResult EmptySearch => new([], false, 1000, new SearchSkips(0, 0, 0), null);
 
     // ---- C-1 R1 (roadmap R1): absolute paths only, refused in the tool ------------------------
 
@@ -159,7 +167,7 @@ public class FileToolsTests
         (await act.Should().ThrowAsync<ArgumentException>()).Which.Message
             .Should().Contain("root").And.ContainEquivalentOf("absolute");
         mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
-            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -413,7 +421,7 @@ public class FileToolsTests
         (await act.Should().ThrowAsync<ArgumentException>()).Which.Message
             .Should().Contain("modified_since").And.Contain("last tuesday");
         mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
-            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ---- C-1: the description is the only thing that makes a parameter usable ------------------
@@ -529,7 +537,7 @@ public class FileToolsTests
 
         (await act.Should().ThrowAsync<ArgumentException>()).Which.Message.Should().Contain("root");
         mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
-            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ---- C-1 R4-5: the listing's cap -----------------------------------------------------------
@@ -761,7 +769,7 @@ public class FileToolsTests
 
         (await act.Should().ThrowAsync<ArgumentException>()).Which.Message.Should().Contain("root");
         mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
-            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ---- R4b-4: the four read-only file tools go through RequireAbsolute too ---------------------
@@ -1094,5 +1102,231 @@ public class FileToolsTests
         attribute!.Description.Should().ContainEquivalentOf("absolute",
             $"{method}('{parameter}') refuses a relative path; the description is the only place a caller "
             + "learns that before they send one");
+    }
+
+    // ==== P2 decision 1: the name search's object shape (WMCP-09) =================================
+
+    private static Mock<IFileSystemService> NameSearch(FileSearchResult result)
+    {
+        var mock = new Mock<IFileSystemService>();
+        mock.Setup(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
+                It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(result);
+        return mock;
+    }
+
+    /// <summary>The hit's own field, whatever its casing: the plan fixes the outer keys, not the hit's.</summary>
+    private static JsonElement Field(JsonElement hit, string name) =>
+        hit.EnumerateObject().Single(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)).Value;
+
+    /// <summary>
+    /// P2 decision 1: <c>{ "hits": [...], "truncated": bool, "maxResults": n, "skipped": {
+    /// "inaccessible": n, "links": n, "cloudOnly": n } }</c>, with <c>incomplete</c> omitted when the
+    /// pass was complete. (Content mode is unchanged: FileToolsContentSearchTests pins its object.)
+    /// </summary>
+    [Fact]
+    public async Task Name_search_returns_hits_truncated_and_skipped()
+    {
+        var when = new DateTime(2026, 12, 1, 15, 0, 0, DateTimeKind.Utc);
+        var mock = NameSearch(new FileSearchResult(
+            [new FileSearchHit(@"C:\data\a.txt", 42, when)], Truncated: true, MaxResults: 1000,
+            new SearchSkips(Inaccessible: 3, Links: 2, CloudOnly: 1), Incomplete: null));
+
+        var root = Parse(await MakeTools(fs: mock.Object).FileSearch(@"C:\data", "*.txt"));
+
+        root.ValueKind.Should().Be(JsonValueKind.Object, "decision 1: the bare array becomes an object");
+        root.EnumerateObject().Select(p => p.Name).Should().Equal("hits", "truncated", "maxResults", "skipped");
+        root.GetProperty("truncated").GetBoolean().Should().BeTrue();
+        root.GetProperty("maxResults").GetInt32().Should().Be(1000);
+        var skipped = root.GetProperty("skipped");
+        skipped.EnumerateObject().Select(p => p.Name).Should().Equal("inaccessible", "links", "cloudOnly");
+        skipped.GetProperty("inaccessible").GetInt32().Should().Be(3);
+        skipped.GetProperty("links").GetInt32().Should().Be(2);
+        skipped.GetProperty("cloudOnly").GetInt32().Should().Be(1);
+        var hit = root.GetProperty("hits").EnumerateArray().Single();
+        Field(hit, "path").GetString().Should().Be(@"C:\data\a.txt");
+        Field(hit, "size").GetInt64().Should().Be(42);
+        Field(hit, "modified").GetDateTime().ToUniversalTime().Should().Be(when);
+    }
+
+    /// <summary>P2-B: an incomplete pass says which bound stopped it and how far it got.</summary>
+    [Fact]
+    public async Task Name_search_reports_an_incomplete_duplicate_pass()
+    {
+        var mock = NameSearch(new FileSearchResult([], Truncated: true, MaxResults: 50, new SearchSkips(0, 0, 0),
+            new SearchCoverage("candidateBudget", CandidatesExamined: 250_000, BytesHashed: 1234)));
+
+        var root = Parse(await MakeTools(fs: mock.Object).FileSearch(@"C:\data", find_duplicates: true, max_results: 50));
+
+        root.ValueKind.Should().Be(JsonValueKind.Object, "decision 1: the bare array becomes an object");
+        root.EnumerateObject().Select(p => p.Name).Should().Equal("hits", "truncated", "maxResults", "skipped", "incomplete");
+        var incomplete = root.GetProperty("incomplete");
+        incomplete.EnumerateObject().Select(p => p.Name).Should().Equal("reason", "candidatesExamined", "bytesHashed");
+        incomplete.GetProperty("reason").GetString().Should().Be("candidateBudget");
+        incomplete.GetProperty("candidatesExamined").GetInt32().Should().Be(250_000);
+        incomplete.GetProperty("bytesHashed").GetInt64().Should().Be(1234);
+        root.GetProperty("hits").GetArrayLength().Should().Be(0);
+    }
+
+    /// <summary>P2 step 1: "default 1,000" - the tool owns the default, and passes it on every name search.</summary>
+    [Fact]
+    public async Task Name_search_caps_at_a_thousand_results_by_default()
+    {
+        var mock = NameSearch(EmptySearch);
+
+        await MakeTools(fs: mock.Object).FileSearch(@"C:\data", "*.log");
+
+        mock.Verify(s => s.SearchAsync(@"C:\data", "*.log", null, null, false, 1000, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(10_000, false)]
+    [InlineData(50, true)]
+    public async Task Name_search_forwards_max_results(int maxResults, bool findDuplicates)
+    {
+        var mock = NameSearch(EmptySearch);
+
+        await MakeTools(fs: mock.Object).FileSearch(@"C:\data", find_duplicates: findDuplicates, max_results: maxResults);
+
+        mock.Verify(s => s.SearchAsync(@"C:\data", null, null, null, findDuplicates, maxResults, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>P2 step 1: "range 1 to 10,000" - refused by name, before anything is enumerated.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(10_001)]
+    public async Task Name_search_refuses_max_results_outside_1_to_10000(int maxResults)
+    {
+        var mock = NameSearch(EmptySearch);
+
+        var act = () => MakeTools(fs: mock.Object).FileSearch(@"C:\data", max_results: maxResults);
+
+        (await act.Should().ThrowAsync<ArgumentException>()).Which.Message.Should().Contain("max_results");
+        mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    // ==== P2 step 2: what reaches the service is a UTC instant (WMCP-05) ==========================
+
+    /// <summary>
+    /// An explicit offset decides, on any host zone: <c>10:00-05:00</c> reaches the service as
+    /// 15:00 with <c>Kind=Utc</c>. Today the parse hands over a Local-kind wall-clock time, which
+    /// the service compares to LastWriteTimeUtc as if it were UTC.
+    /// </summary>
+    [Fact]
+    public async Task An_offset_modified_since_reaches_the_service_as_that_utc_instant()
+    {
+        var mock = NameSearch(EmptySearch);
+        var expected = new DateTime(2026, 12, 1, 15, 0, 0, DateTimeKind.Utc);
+
+        await MakeTools(fs: mock.Object).FileSearch(@"C:\data", modified_since: "2026-12-01T10:00:00-05:00");
+
+        mock.Verify(s => s.SearchAsync(@"C:\data", null, null,
+            It.Is<DateTime?>(d => d == expected && d!.Value.Kind == DateTimeKind.Utc),
+            false, 1000, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Decision 2: no offset is host local time. The tool passes <see cref="TimeZoneInfo.Local"/>,
+    /// so the instant the service sees is that wall-clock time converted from the host's zone - as
+    /// UTC kind, never Unspecified.
+    /// </summary>
+    [Fact]
+    public async Task A_modified_since_without_an_offset_is_host_local_time()
+    {
+        var mock = NameSearch(EmptySearch);
+        var local = new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Unspecified);
+        var expected = TimeZoneInfo.ConvertTimeToUtc(local, TimeZoneInfo.Local);
+
+        await MakeTools(fs: mock.Object).FileSearch(@"C:\data", modified_since: "2026-12-01T10:00");
+
+        mock.Verify(s => s.SearchAsync(@"C:\data", null, null,
+            It.Is<DateTime?>(d => d == expected && d!.Value.Kind == DateTimeKind.Utc),
+            false, 1000, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>The content mode gets the same instant: one parse for both modes.</summary>
+    [Fact]
+    public async Task Content_search_gets_the_same_utc_instant()
+    {
+        var mock = new Mock<IFileSystemService>();
+        mock.Setup(s => s.SearchContentAsync(It.IsAny<ContentSearchRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ContentSearchResult([], 0, 0, false, 100));
+        var expected = new DateTime(2026, 12, 1, 15, 0, 0, DateTimeKind.Utc);
+
+        await MakeTools(fs: mock.Object).FileSearch(@"C:\data", modified_since: "2026-12-01T16:00:00+01:00", content: "x");
+
+        mock.Verify(s => s.SearchContentAsync(
+            It.Is<ContentSearchRequest>(r => r.ModifiedSince == expected && r.ModifiedSince!.Value.Kind == DateTimeKind.Utc),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>A nonexistent local time (spring-forward gap) is a caller-facing refusal naming the parameter.</summary>
+    [Fact]
+    public async Task A_modified_since_in_the_spring_forward_gap_is_refused_when_the_host_has_one()
+    {
+        // The gap depends on the host's zone; find one this host actually has, or there is nothing to refuse.
+        var zone = TimeZoneInfo.Local;
+        var gap = Enumerable.Range(0, 366 * 24 * 2)
+            .Select(i => new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Unspecified).AddMinutes(30 * i))
+            .Cast<DateTime?>()
+            .FirstOrDefault(t => zone.IsInvalidTime(t!.Value));
+        if (gap is null)
+            Assert.Skip($"The host zone '{zone.Id}' has no spring-forward gap in 2026; FileToolsTimeTests pins the rule under Eastern.");
+        var mock = NameSearch(EmptySearch);
+        var text = gap.Value.ToString("yyyy-MM-ddTHH:mm", System.Globalization.CultureInfo.InvariantCulture);
+
+        var act = () => MakeTools(fs: mock.Object).FileSearch(@"C:\data", modified_since: text);
+
+        (await act.Should().ThrowAsync<ArgumentException>()).Which.Message.Should().Contain(text);
+        mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    // ==== P2: what the descriptions owe the caller ==================================================
+
+    /// <summary>
+    /// Decision 1 and 2: the name-search shape, the cap and its parameter, the skip counts, and the
+    /// timestamp rule (no offset = host local time; an ambiguous local time takes the earlier instant).
+    /// </summary>
+    [Fact]
+    public void FileSearch_description_states_the_shape_the_cap_and_the_time_rule()
+    {
+        var method = typeof(FileTools).GetMethod(nameof(FileTools.FileSearch))!;
+        var description = method.GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        description.Should().Contain("hits").And.Contain("maxResults").And.Contain("skipped");
+        description.Should().Contain("inaccessible").And.Contain("links").And.Contain("cloudOnly");
+        description.Should().Contain("incomplete");
+        description.Should().Contain("max_results").And.MatchRegex(@"1[,. ]?000", "the default cap is stated");
+        description.Should().NotContain("Returns [{Path, Size, Modified}]", "the bare array is gone");
+        var since = method.GetParameters().Single(p => p.Name == "modified_since").GetCustomAttribute<DescriptionAttribute>()!.Description;
+        (description + " " + since).Should().MatchRegex(@"(?i)(no|without (an? )?)(time ?zone|offset)[^.]*local|local[^.]*(no|without (an? )?)(time ?zone|offset)",
+            "decision 2: a timestamp with no offset is host local time, and the description says so");
+        (description + " " + since).Should().MatchRegex(@"(?i)earlier", "an ambiguous (fall-back) local time takes the earlier instant");
+        method.GetParameters().Single(p => p.Name == "max_results").GetCustomAttribute<DescriptionAttribute>()
+            .Should().NotBeNull("'max_results' needs its own description");
+    }
+
+    /// <summary>
+    /// P2 round 2, decision B (R2-3): modified_since is described as "ISO 8601 / RFC 3339
+    /// (yyyy-MM-dd, optional time, optional Z or offset)", so a caller knows a date alone, a
+    /// lowercase t/z and an offset on a bare date are all accepted. Checked on the tool description
+    /// and the parameter's own description together.
+    /// </summary>
+    [Fact]
+    public void FileSearch_description_names_iso_8601_rfc_3339_and_the_shape()
+    {
+        var method = typeof(FileTools).GetMethod(nameof(FileTools.FileSearch))!;
+        var description = method.GetCustomAttribute<DescriptionAttribute>()!.Description;
+        var since = method.GetParameters().Single(p => p.Name == "modified_since").GetCustomAttribute<DescriptionAttribute>()!.Description;
+        var both = description + " " + since;
+
+        both.Should().Contain("ISO 8601");
+        both.Should().Contain("RFC 3339");
+        both.Should().Contain("yyyy-MM-dd", "the date shape is spelled out");
+        both.Should().MatchRegex(@"(?i)optional (Z or offset|offset or Z)", "the zone designator is optional");
     }
 }

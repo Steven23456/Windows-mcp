@@ -138,8 +138,8 @@ the result, never an error.
 | `FileWrite` | Write text to a file (`confirm:true`), `append` to it, and create the parent directory unless `create_parents:false` |
 | `FileManage` | Copy, move (`overwrite:true` replaces an existing destination — set aside first, removed only once the copy or move has landed, put back on any failure or cancel), delete (`confirm:true`, plus `recursive:true` for a non-empty directory; a junction is unlinked, a missing path says so), or list `{Entries:[{Path, Name, IsDirectory, Size, Modified, Hidden, IsLink}], Truncated, MaxEntries}` (`pattern`, `recursive`, `include_hidden`, `max_entries`). Volume roots, device paths and a destination inside its own source are refused before anything is touched |
 | `FileInfo` | Get file/directory metadata |
-| `FileSearch` | Search for files by pattern, size and date; with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
-| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9) |
+| `FileSearch` | Search for files by pattern, size and date — `{hits, truncated, maxResults, skipped, incomplete?}`, capped by `max_results`, unreadable folders, links and cloud-only files skipped and counted, duplicates by SHA-256 within a candidate and a hash budget (P2); with `content` (E-9), search inside them by regex, line by line, with context and a match cap |
+| `FileEdit` | Replace one exact string in an existing text file (`confirm:true`), keeping its encoding, BOM and line endings — only the two strings cross the wire (E-9). Edits of one file are serialized, and a change another program makes during the edit is kept, never overwritten (P2) |
 | `FileHash` | Compute SHA256/SHA1/MD5 hex digest |
 | `FileStreams` | NTFS alternate data streams + reparse target |
 | `FileDialog` | Interact with open/save dialogs |
@@ -213,7 +213,7 @@ the result, never an error.
 ### Disk Tool (`DiskTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `DiskInspect` | List drives with capacity, free space, file system |
+| `DiskInspect` | Disk usage analysis: `usage` (top folders by size), `reclaimable` (temp/cache/recycle bin), `file_types` (by extension), `stale` (the 1,000 oldest files older than 365 days); the walking modes stream every file, with no search cap |
 
 ### Storage Tool (`StorageTools` — 1 tool)
 | Tool | Purpose |

@@ -353,4 +353,84 @@ public class FileToolsEditTests
         description.Should().ContainEquivalentOf("wire", "nothing but the two strings crosses the wire - the reason to use it over file_read + file_write");
         description.Should().ContainEquivalentOf("absolute");
     }
+
+    // ==== P2 step 3 (WMCP-02, P2-A): the retained backup =============================================
+
+    private const string RetainedBackupPath = @"C:\cfg\~wmcp-0123456789abcdef.bak";
+
+    private static async Task<JsonDocument> EditWithRetainedBackup()
+    {
+        var mock = new Mock<IFileSystemService>();
+        mock.Setup(s => s.EditTextAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Sample with { RetainedBackup = RetainedBackupPath });
+        return JsonDocument.Parse(await MakeTools(mock.Object).FileEdit(Abs, "a=1", "a=2", confirm: true));
+    }
+
+    /// <summary>
+    /// P2-A: when another program still holds the previous version open, the edit has landed but
+    /// the backup is kept: the result adds "retainedBackup": "&lt;path&gt;" and a sentence in
+    /// <c>note</c> (the key other tools use for one). P2 review F9: the sentence no longer says the
+    /// program had it open "for writing" - the service cannot tell what the handle is for, only
+    /// that the backup could not be shut off from writers.
+    /// </summary>
+    [Fact]
+    public async Task FileEdit_reports_a_retained_backup_and_says_what_it_is()
+    {
+        using var doc = await EditWithRetainedBackup();
+
+        var root = doc.RootElement;
+        root.EnumerateObject().Select(p => p.Name).Should().Equal(
+            "path", "replacements", "firstLine", "encoding", "bom", "lineEndings", "bytesBefore", "bytesAfter", "retainedBackup", "note");
+        root.GetProperty("retainedBackup").GetString().Should().Be(RetainedBackupPath);
+        var note = root.GetProperty("note").GetString();
+        note.Should().Contain(RetainedBackupPath).And.MatchRegex("(?i)still had the previous version open",
+            "the caller is told why the file is there and that later writes go to it");
+        note.Should().NotContainEquivalentOf("for writing", "F9: the service cannot tell that the other program is writing");
+    }
+
+    /// <summary>F9: the note is the decided sentence, word for word.</summary>
+    [Fact]
+    public async Task FileEdit_retained_backup_note_is_the_decided_wording()
+    {
+        using var doc = await EditWithRetainedBackup();
+
+        doc.RootElement.GetProperty("note").GetString().Should().Be(
+            $"Another program still had the previous version open, so it was kept; anything that program writes to it now goes to '{RetainedBackupPath}'.");
+    }
+
+    /// <summary>F9: the [Description] drops "for writing" too: "... when another program still had the previous version open".</summary>
+    [Fact]
+    public void FileEdit_description_does_not_say_the_holder_was_writing()
+    {
+        var description = Method.GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        description.Should().MatchRegex("(?i)still had the previous version open", "the retainedBackup case is still described");
+        description.Should().NotContainEquivalentOf("open for writing");
+    }
+
+    /// <summary>"retainedBackup on file_edit (omitted when the backup was deleted)" - no key, and no note.</summary>
+    [Fact]
+    public async Task FileEdit_omits_retained_backup_and_note_when_the_backup_was_deleted()
+    {
+        var mock = Service();
+
+        var json = await MakeTools(mock.Object).FileEdit(Abs, "a=1", "a=2", confirm: true);
+
+        using var doc = JsonDocument.Parse(json);
+        doc.RootElement.TryGetProperty("retainedBackup", out _).Should().BeFalse();
+        doc.RootElement.TryGetProperty("note", out _).Should().BeFalse();
+    }
+
+    /// <summary>"The [Description] of file_edit gains one sentence on the conflict behaviour."</summary>
+    [Fact]
+    public void FileEdit_description_states_the_conflict_behaviour()
+    {
+        var description = Method.GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        description.Should().MatchRegex(@"(?i)(another|other) (program|writer)",
+            "a change by another program during the edit is kept, and the description says so");
+        description.Should().Contain(".edit", "the caller learns where its own edit is saved in a conflict");
+        description.Should().Contain("retainedBackup");
+    }
 }

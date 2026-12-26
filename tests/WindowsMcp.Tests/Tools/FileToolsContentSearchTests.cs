@@ -33,8 +33,8 @@ public class FileToolsContentSearchTests
         mock.Setup(s => s.SearchContentAsync(It.IsAny<ContentSearchRequest>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(result ?? Empty);
         mock.Setup(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
-                It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<FileSearchHit>());
+                It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new FileSearchResult([], false, 1000, new SearchSkips(0, 0, 0), null));
         return mock;
     }
 
@@ -42,7 +42,7 @@ public class FileToolsContentSearchTests
     {
         mock.Verify(s => s.SearchContentAsync(It.IsAny<ContentSearchRequest>(), It.IsAny<CancellationToken>()), Times.Never);
         mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
-            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ==== with content ===============================================================================
@@ -51,17 +51,18 @@ public class FileToolsContentSearchTests
     public async Task FileSearch_with_content_calls_the_content_search_with_every_filter()
     {
         var mock = Service();
-        const string Iso = "2026-01-15T10:00:00Z";
-        var since = DateTime.Parse(Iso, null, System.Globalization.DateTimeStyles.RoundtripKind);
+        // P2 step 2: a literal UTC instant, not one computed with the parse under test.
+        var since = new DateTime(2026, 1, 15, 10, 0, 0, DateTimeKind.Utc);
 
-        await MakeTools(mock.Object).FileSearch(Root, "*.config", min_size: 10, modified_since: Iso,
+        await MakeTools(mock.Object).FileSearch(Root, "*.config", min_size: 10, modified_since: "2026-01-15T10:00:00Z",
             content: "connectionString", max_matches: 25, context_lines: 2);
 
         mock.Verify(s => s.SearchContentAsync(
-            new ContentSearchRequest(Root, "connectionString", "*.config", 10, since, 25, 2),
+            It.Is<ContentSearchRequest>(r => r == new ContentSearchRequest(Root, "connectionString", "*.config", 10, since, 25, 2)
+                                             && r.ModifiedSince!.Value.Kind == DateTimeKind.Utc),
             It.IsAny<CancellationToken>()), Times.Once);
         mock.Verify(s => s.SearchAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<long?>(),
-            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never,
+            It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never,
             "content mode does not also run the name search");
     }
 
@@ -157,22 +158,31 @@ public class FileToolsContentSearchTests
 
     // ==== without content: today's behaviour =========================================================
 
-    /// <summary>"null/blank = today's behaviour, unchanged": the same call, and the reply is the serialised hit array.</summary>
+    /// <summary>
+    /// "null/blank = the name search": the same call. P2 decision 1 replaced the bare hit array with
+    /// the {hits, truncated, maxResults, skipped} object (pinned key for key in
+    /// <c>FileToolsTests.Name_search_returns_hits_truncated_and_skipped</c>); what this row still
+    /// pins is that blank content is the name search, with the content-mode keys absent.
+    /// </summary>
     [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]
-    public async Task FileSearch_without_content_is_todays_name_search_byte_for_byte(string? content)
+    public async Task FileSearch_without_content_is_the_name_search(string? content)
     {
         var when = new DateTime(2026, 3, 4, 5, 6, 7, DateTimeKind.Utc);
         FileSearchHit[] hits = [new(@"C:\data\a.txt", 42, when), new(@"C:\data\b.txt", 7, when)];
         var mock = new Mock<IFileSystemService>();
-        mock.Setup(s => s.SearchAsync(Root, "*.txt", 5, null, true, It.IsAny<CancellationToken>())).ReturnsAsync(hits);
+        mock.Setup(s => s.SearchAsync(Root, "*.txt", 5, null, true, 1000, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new FileSearchResult(hits, false, 1000, new SearchSkips(0, 0, 0), null));
 
         var json = await MakeTools(mock.Object).FileSearch(Root, "*.txt", min_size: 5, find_duplicates: true, content: content);
 
-        json.Should().Be(JsonSerializer.Serialize(hits), "the reply without content is exactly what it was before E-9");
-        mock.Verify(s => s.SearchAsync(Root, "*.txt", 5, null, true, It.IsAny<CancellationToken>()), Times.Once);
+        using var doc = JsonDocument.Parse(json);
+        doc.RootElement.ValueKind.Should().Be(JsonValueKind.Object, "P2 decision 1: the name search returns an object");
+        doc.RootElement.GetProperty("hits").GetArrayLength().Should().Be(2);
+        doc.RootElement.TryGetProperty("matches", out _).Should().BeFalse("the content-mode keys belong to the content search");
+        mock.Verify(s => s.SearchAsync(Root, "*.txt", 5, null, true, 1000, It.IsAny<CancellationToken>()), Times.Once);
         mock.Verify(s => s.SearchContentAsync(It.IsAny<ContentSearchRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -274,7 +284,7 @@ public class FileToolsContentSearchTests
 
         await MakeTools(mock.Object).FileSearch(Root, pattern);
 
-        mock.Verify(s => s.SearchAsync(Root, pattern, null, null, false, It.IsAny<CancellationToken>()), Times.Once);
+        mock.Verify(s => s.SearchAsync(Root, pattern, null, null, false, 1000, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -297,7 +307,7 @@ public class FileToolsContentSearchTests
 
         await MakeTools(mock.Object).FileSearch(Root, find_duplicates: true, content: " ");
 
-        mock.Verify(s => s.SearchAsync(Root, null, null, null, true, It.IsAny<CancellationToken>()), Times.Once);
+        mock.Verify(s => s.SearchAsync(Root, null, null, null, true, 1000, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -323,8 +333,10 @@ public class FileToolsContentSearchTests
     {
         var parameters = Method.GetParameters().Where(p => p.ParameterType != typeof(CancellationToken)).ToArray();
 
+        // P2 appends max_results after context_lines (the name search's cap, default 1000).
         parameters.Select(p => p.Name).Should().Equal(
-            "root", "pattern", "min_size", "modified_since", "find_duplicates", "content", "max_matches", "context_lines");
+            "root", "pattern", "min_size", "modified_since", "find_duplicates", "content", "max_matches", "context_lines", "max_results");
+        parameters.Single(p => p.Name == "max_results").DefaultValue.Should().Be(1000);
         parameters.Single(p => p.Name == "content").DefaultValue.Should().BeNull();
         parameters.Single(p => p.Name == "max_matches").DefaultValue.Should().Be(100);
         parameters.Single(p => p.Name == "context_lines").DefaultValue.Should().Be(0);

@@ -1149,6 +1149,19 @@
   hard over stdio, with and without a detached child), and the `DrainRaces`, `Lifecycle` and
   `Round2` parts of `PowerShellServiceTests` and `JobServiceTests`, with the pipe-holding fixture
   `tests/WindowsMcp.Tests/Assets/pipe-holding-fixture.ps1`.
+- **`file_search` gains `max_results`, `skipped` and `incomplete`; `file_edit` gains
+  `retainedBackup` and `note`** (WMCP-09, WMCP-02, plan P2; additive inside the 0.8.0 shape change
+  under *Changed*). `max_results` (1–10,000, default 1,000, range-checked on every call) caps a
+  name search. `skipped:{inaccessible, links, cloudOnly}` counts what the walk passed over.
+  `incomplete:{reason, candidatesExamined, bytesHashed}`, omitted when the pass was complete, says
+  which bound stopped it: `maxResults`, `candidateBudget` or `hashBudget`. `retainedBackup` (the
+  path) and `note` appear only when an edit kept the displaced original because another program
+  still had it open (see *Fixed*). New records `FileSearchResult`, `SearchSkips` and
+  `SearchCoverage` (`Models/FileSystemDtos.cs`), the trailing `FileEditResult.RetainedBackup`, and
+  `IFileSystemService.EnumerateAsync(root, pattern)`, a streamed, uncapped walk for `DiskService`.
+  Tests: `FileSystemServiceSearchTests`, `FileToolsTests`, `FileToolsTimeTests`,
+  `FileToolsTimeIntegrationTests`, `FileSystemServiceEditTests`, `FileToolsEditTests`,
+  `DiskServiceTests`, `DiskServiceUsageIntegrationTests`.
 
 ### Changed
 
@@ -1614,6 +1627,50 @@
   left running is not the job's to kill. Likewise a caller's cancel that arrives during the drain
   after a normal exit returns the completed result instead of killing anything.
 - **Version 0.7.5** (plan P1; `Directory.Build.props` and `.claude-plugin/plugin.json`).
+- **`file_search` without `content` returns an object, not a bare array** (WMCP-09, plan P2
+  decision 1, breaking: hence 0.8.0). The reply is `{hits:[{Path, Size, Modified}], truncated,
+  maxResults, skipped:{inaccessible, links, cloudOnly}, incomplete?}`; the hits keep their
+  PascalCase records. At most 1,000 hits are returned by default, with `truncated:true` past the
+  cap (it was unbounded: e2e FILE_SEARCH-06).
+- **Both `file_search` modes share one walk** (WMCP-09, plan P2; closes parity D-74). The name
+  search used `Directory.EnumerateFiles(…, AllDirectories)`, which failed outright on the first
+  folder it could not list and descended into junctions. Now a folder that cannot be listed is
+  skipped and counted under `inaccessible`; junctions and directory symlinks are not entered and
+  file symlinks are not returned (`links`); cloud-only files are counted, never downloaded
+  (`cloudOnly`). A root, or a folder named in the pattern, that cannot be opened is still refused
+  (`UnauthorizedAccessException` or `DirectoryNotFoundException` naming it). A name-mode pattern
+  may still name a folder under `root` (`sub\*.txt`); a rooted pattern or one containing `:` is
+  refused, in both modes; `.` means every file. The content search uses the same walk and keeps
+  refusing a folder in `pattern` (`Services/FileSystemService.cs`, `Walk`).
+- **`find_duplicates` hashes with SHA-256 within three bounds** (WMCP-09, plan P2-B), replacing
+  MD5. The walk holds at most 250,000 candidates, then at most 4 GiB is hashed (a size group cut
+  short contributes nothing), then whole groups are returned up to `max_results`: a group that does
+  not fit is skipped, and later groups are still returned. Each candidate's attributes are read
+  again just before it is hashed, so one that became a link or cloud-only since the walk is
+  counted, not followed or downloaded. Hashing is cancellable per 64 KiB buffer.
+- **`modified_since` is ISO 8601 only, and a value without an offset is local time** (WMCP-05,
+  plan P2 decision 3, behaviour change; closes parity D-78). Accepted: ISO 8601 / RFC 3339,
+  `yyyy-MM-dd[(T|t| )HH:mm[:ss[(.|,)f]]][Z|z|±HH|±HHmm|±HH:mm]` — RFC 3339's lowercase `t` and
+  `z` and ISO 8601's comma decimal (`10:00:00,5`) included. US-style and other non-ISO forms such
+  as `12/01/2026`, `2026/12/01` or `Dec 1` are refused. `T24:00` (exactly; `24:01` is refused) is
+  00:00 the next day. An offset or `Z` is that instant, and a date alone with one
+  (`2026-12-01-05:00`) is midnight at that offset. No offset is this host's local time (it was
+  read as UTC by accident). A date alone or `T24:00` without an offset is the start of that local
+  day; in a zone that skips midnight at the spring-forward change (Chile's Pacific SA Standard
+  Time, Cuba) that is the end of the gap, not a refusal. An explicit local time in the gap is
+  refused, and one in the fall-back hour means the earlier instant. The cutoff reaches the service as `DateTimeKind.Utc` (anything else is an
+  `ArgumentException`) and is inclusive in both modes (`FileTools.ParseCutoffUtc`).
+- **`disk_inspect` `usage`, `file_types` and `stale` stream the walk** (WMCP-09, plan P2). They
+  call `IFileSystemService.EnumerateAsync` instead of `SearchAsync`, so no search cap applies and
+  no hit list is held. Folders that cannot be listed, links (junctions, directory and file
+  symlinks) and cloud-only files are left out of the totals (before, one unlistable folder failed
+  the call), and a root that cannot be opened is refused; the `disk_inspect` description says so.
+  `stale` returns the 1,000 oldest files, oldest first; it was unbounded (about 9 MB for
+  `C:\Program Files`). Files with the same write time are ordered by path, so which ones survive
+  the 1,000 cut, and their order, is the same on every run (`Services/DiskService.cs`,
+  `StaleOrder`).
+- **Version 0.8.0** (plan P2; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  `file_search` shape change.
 
 ### Removed
 
@@ -1661,6 +1718,43 @@
   in-flight call and running job through its `OwnedProcess` and wait up to 5 s, outside the lock
   the calls need to finish; a job start still launching after that wait terminates itself. The
   messages are under *Changed*.
+- **`file_edit` no longer overwrites a change another program makes during the edit** (WMCP-02,
+  plan P2; closes parity D-83). The change check compared only size and write time, so a
+  same-length write with the write time put back, or a write between the check and the swap, was
+  lost. Now:
+  - **Serialized.** Edits of one file are serialized in-process by a per-file lock. Its key is the
+    full path with the folder resolved through its final path, compared case-insensitively.
+  - **The change check** compares size, write time, file ID and a SHA-256 of the content against
+    the read, before the first replace and again after every retry. A brief exclusive holder or a
+    byte-range lock is retried after 50 ms and then 100 ms; after that the edit fails with
+    "… is in use by another program …; nothing was written".
+  - **The displaced original is deleted only if** an exclusive open
+    (`GENERIC_READ | DELETE`, `FILE_SHARE_READ`) re-hashes it as what was read. If another program
+    still holds it open, it is kept and returned as `retainedBackup` with a `note` ("Another
+    program still had the previous version open, so it was kept; anything that program writes to
+    it now goes to '<path>'.").
+  - **Another writer's content wins.** If the displaced file's content differs (another program
+    wrote during the edit), that content is put back at the path and ours is moved aside to
+    `~wmcp-<16 hex>.edit`. The `IOException` names both. If the path reappears meanwhile, nothing is
+    overwritten and all three files are named.
+  - **A displaced file that cannot be read is judged by its attributes.** When another program
+    holds it without read sharing, its ACL denies us read, or a byte-range lock stops the read, its
+    file ID, size and last-write time, read through an attributes-only open, are compared with what
+    the edit read. The file ID counts only on a volume that reports `FILE_SUPPORTS_OPEN_BY_FILE_ID`
+    (NTFS, ReFS): on FAT/exFAT the rename to the backup name can change it, so size and write time
+    alone decide there. All equal: it is kept and returned as `retainedBackup`. Any difference: it
+    is a conflict, handled as above. Nothing is reported only when the open says the file is gone:
+    not found (Win32 error 2 or 3), or error 5 with the NT status `STATUS_DELETE_PENDING` (read
+    through `RtlGetLastNtStatus`). Any other failure (an ACL denial, which is
+    `STATUS_ACCESS_DENIED`; a dropped share; a device not ready) keeps the backup and names it. The
+    first check that a backup exists, which used `File.Exists`, and the exclusive open's error 5
+    use the same rule. An edit never succeeds with an unreported backup holding another program's
+    change.
+  - **Long paths.** A backup path over 260 characters is opened in its extended-length form.
+- **Editing through another spelling of the name no longer renames the file** (plan P2).
+  `File.Replace` gives the result the destination's spelling, so `file_edit` on `a.TXT` renamed
+  `A.txt`, and a short (8.3) name replaced the long one. The replace now targets the name as the
+  folder stores it.
 - **`service list` no longer fails outright when one service's start type cannot be read, and
   `startup_report` no longer loses its services section with it.** The SCM start-type query needs
   `SERVICE_QUERY_CONFIG`, which some services' DACLs deny (McmSvc) and which fails for a service

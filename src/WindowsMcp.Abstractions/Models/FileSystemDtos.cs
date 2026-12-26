@@ -21,6 +21,25 @@ public record FileInfoDto(
 
 public record FileSearchHit(string Path, long Size, DateTime Modified);
 
+/// <summary>
+/// P2 (WMCP-09): what a search walk passed over and counted - folders it could not list (and
+/// files that vanished or could not be read), directory and file links it did not follow, and
+/// cloud-only files it did not open.
+/// </summary>
+public record SearchSkips(int Inaccessible, int Links, int CloudOnly);
+
+/// <summary>
+/// P2-B: why a <c>file_search</c> stopped short and how far it got. <see cref="Reason"/> is
+/// <c>candidateBudget</c> | <c>hashBudget</c> | <c>maxResults</c>.
+/// </summary>
+public record SearchCoverage(string Reason, int CandidatesExamined, long BytesHashed);
+
+/// <summary>
+/// P2 decision 1: a name-mode <c>file_search</c>. <see cref="Truncated"/> is true whenever any
+/// bound was hit; <see cref="Incomplete"/> is null when the pass was complete.
+/// </summary>
+public record FileSearchResult(FileSearchHit[] Hits, bool Truncated, int MaxResults, SearchSkips Skipped, SearchCoverage? Incomplete);
+
 public record RegistryValueDto(string Path, string Name, object? Data, string Kind);
 
 public record ServiceDto(string Name, string DisplayName, string Status, string StartType);
@@ -89,7 +108,8 @@ public record FileEditResult(
     bool Bom,
     string LineEndings,
     long BytesBefore,
-    long BytesAfter);
+    long BytesAfter,
+    string? RetainedBackup = null);
 
 /// <summary>E-9: <c>file_search</c> with <c>content</c>. <see cref="Content"/> is a .NET regex matched per line.</summary>
 public record ContentSearchRequest(

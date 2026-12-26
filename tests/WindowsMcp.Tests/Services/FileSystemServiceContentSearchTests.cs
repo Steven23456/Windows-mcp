@@ -558,7 +558,7 @@ public class FileSystemServiceContentSearchTests : IDisposable
         var inSub = File_(Path.Combine("sub", "a.txt"), "needle\n");
         File_("b.txt", "needle\n");
 
-        var hits = await Svc().SearchAsync(_root, Path.Combine("sub", "*.txt"), null, null, false);
+        var hits = (await Svc().SearchAsync(_root, Path.Combine("sub", "*.txt"), null, null, false, 1000)).Hits;
 
         hits.Select(h => h.Path).Should().Equal(inSub);
     }

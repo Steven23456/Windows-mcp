@@ -88,8 +88,8 @@ public class FileSystemServiceTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(_tmp, "a.txt"), "a");
         await File.WriteAllTextAsync(Path.Combine(_tmp, "b.txt"), "b");
         await File.WriteAllTextAsync(Path.Combine(_tmp, "c.log"), "c");
-        var hits = await svc.SearchAsync(_tmp, "*.txt", null, null, false);
-        hits.Should().HaveCount(2);
+        var result = await svc.SearchAsync(_tmp, "*.txt", null, null, false, 1000);
+        result.Hits.Should().HaveCount(2);
     }
 
     [Fact]
@@ -132,7 +132,7 @@ public class FileSystemServiceTests : IDisposable
         // Hold the third file open exclusively so HashFile's File.OpenRead throws IOException.
         using var hold = new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.None);
 
-        var dups = await svc.SearchAsync(_tmp, "*.bin", null, null, findDuplicates: true);
+        var dups = (await svc.SearchAsync(_tmp, "*.bin", null, null, findDuplicates: true, maxResults: 1000)).Hits;
 
         // The two accessible identical files are still found; the locked one is skipped, not fatal.
         dups.Select(d => d.Path).Should().BeEquivalentTo(new[] { f1, f2 });
