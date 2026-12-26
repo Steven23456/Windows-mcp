@@ -12,39 +12,43 @@ public sealed class PowerService : IPowerService
     /// <summary>D-10 R15: the native calls are behind a seam so the refusal path is testable without a power action.</summary>
     internal PowerService(IPowerNative native) => _native = native;
 
+    /// <summary>
+    /// What each power action does, in the order refusals list them. Review N5: <see cref="Actions"/>
+    /// and <see cref="ExecuteAsync"/> both come from this one table, so the pre-lease check and the
+    /// dispatch cannot drift apart.
+    /// </summary>
+    private static readonly (string Name, Func<IPowerNative, (bool Ok, int Error)> Run)[] Table =
+    [
+        ("shutdown", native => { native.EnableShutdownPrivilege(); return (native.ExitWindows(PowerExitKind.Shutdown, out int e), e); }),
+        ("reboot", native => { native.EnableShutdownPrivilege(); return (native.ExitWindows(PowerExitKind.Reboot, out int e), e); }),
+        // Logoff needs no special privilege, but the call is still checked.
+        ("logoff", native => (native.ExitWindows(PowerExitKind.Logoff, out int e), e)),
+        ("lock", native => (native.LockWorkStation(out int e), e)),
+        ("sleep", native => (native.SetSuspendState(hibernate: false, out int e), e)),
+        ("hibernate", native => (native.SetSuspendState(hibernate: true, out int e), e)),
+    ];
+
+    /// <summary>The power actions <see cref="ExecuteAsync"/> knows, lower case.</summary>
+    internal static readonly string[] Actions = Table.Select(t => t.Name).ToArray();
+
+    /// <summary>Review F7: the unknown-action refusal alone, so <c>power_action</c> can run it before it waits for the desktop.</summary>
+    internal static void CheckAction(string action)
+    {
+        if (Array.IndexOf(Actions, (action ?? "").ToLowerInvariant()) < 0)
+            throw UnknownAction(action ?? "");
+    }
+
+    private static ArgumentException UnknownAction(string action)
+        => new($"Unknown power action '{action}'; expected {string.Join('|', Actions)}");
+
     public Task ExecuteAsync(string action, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
 
         var name = action.ToLowerInvariant();
-        bool ok;
-        int error;
-        switch (name)
-        {
-            case "shutdown":
-                _native.EnableShutdownPrivilege();
-                ok = _native.ExitWindows(PowerExitKind.Shutdown, out error);
-                break;
-            case "reboot":
-                _native.EnableShutdownPrivilege();
-                ok = _native.ExitWindows(PowerExitKind.Reboot, out error);
-                break;
-            case "logoff":
-                // Logoff needs no special privilege, but still verify the call succeeded.
-                ok = _native.ExitWindows(PowerExitKind.Logoff, out error);
-                break;
-            case "lock":
-                ok = _native.LockWorkStation(out error);
-                break;
-            case "sleep":
-                ok = _native.SetSuspendState(hibernate: false, out error);
-                break;
-            case "hibernate":
-                ok = _native.SetSuspendState(hibernate: true, out error);
-                break;
-            default:
-                throw new ArgumentException($"Unknown power action '{action}'; expected shutdown|reboot|logoff|lock|sleep|hibernate");
-        }
+        int at = Array.FindIndex(Table, t => t.Name == name);
+        if (at < 0) throw UnknownAction(action);
+        var (ok, error) = Table[at].Run(_native);
 
         if (!ok) throw Refused(name, error);
         return Task.CompletedTask;

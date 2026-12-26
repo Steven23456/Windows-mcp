@@ -15,7 +15,11 @@ public record DragResult(int FromX, int FromY, int ToX, int ToY, MouseButton But
 /// back afterwards; false when it held something that is not text, so nothing was restored; null
 /// when no paste happened.
 /// </param>
-public record TypeResult(int CharsTyped, string Method = "keys", bool? ClipboardRestored = null);
+/// <param name="ClipboardNote">
+/// P4 (WMCP-04): why the clipboard was not borrowed or not restored (non-text content, a change
+/// made by someone else during the paste, a restore that failed); null when there is nothing to say.
+/// </param>
+public record TypeResult(int CharsTyped, string Method = "keys", bool? ClipboardRestored = null, string? ClipboardNote = null);
 
 /// <summary>B-1: where the caret goes before the text is entered.</summary>
 public enum CaretPosition { Idle, Start, End }

@@ -21,7 +21,7 @@ namespace WindowsMcp.Tests.Tools;
 public sealed class SequenceStepsTests
 {
     private static readonly string[] Allowlist =
-        ["click", "type", "key", "shortcut", "scroll", "drag", "interact_element", "wait", "wait_for", "assert_element"];
+        ["click", "type", "key", "shortcut", "scroll", "drag", "interact_element", "wait", "wait_for", "assert_element", "focus", "switch_to_window"];   // P4-A appends focus and switch_to_window
 
     private static MethodInfo InputMethod(string name) => typeof(InputTools).GetMethod(name)!;
     private static MethodInfo UiaMethod(string name) => typeof(UIAutomationTools).GetMethod(name)!;
@@ -230,8 +230,6 @@ public sealed class SequenceStepsTests
     [InlineData("process")]
     [InlineData("start_process")]
     [InlineData("window")]
-    [InlineData("focus")]
-    [InlineData("switch_to_window")]
     [InlineData("launch")]
     [InlineData("clipboard")]
     [InlineData("Click")]             // ordinal: wrong case is another name
@@ -265,6 +263,8 @@ public sealed class SequenceStepsTests
         { "wait", """{"seconds":1}""" },
         { "wait_for", """{"text":"OK"}""" },
         { "assert_element", """{"element_id":"el_1","state":"exists"}""" },
+        { "focus", """{"title":"Editor"}""" },
+        { "switch_to_window", """{"hwnd":4660}""" },
     };
 
     [Theory]
@@ -283,6 +283,8 @@ public sealed class SequenceStepsTests
             "interact_element" => UiaMethod(nameof(UIAutomationTools.InteractElement)),
             "wait_for" => UiaMethod(nameof(UIAutomationTools.WaitFor)),
             "assert_element" => UiaMethod(nameof(UIAutomationTools.AssertElement)),
+            "focus" => typeof(WindowTools).GetMethod(nameof(WindowTools.Focus))!,
+            "switch_to_window" => typeof(WindowTools).GetMethod(nameof(WindowTools.SwitchToWindow))!,
             _ => throw new ArgumentOutOfRangeException(nameof(tool)),
         };
 
@@ -516,14 +518,13 @@ public sealed class SequenceStepsTests
 
     // ---- what only the tool can decide is left to the step ----------------------------------------
 
+    // Review N4 (round 3): an unknown click button, key repeat 1000 and an unknown interact action are
+    // now refused at parse (BadStepValues); what is left here is still the step's own judgement.
     [Theory]
-    [InlineData("click", """{"x":1,"y":2,"button":"bogus"}""")]       // an unknown button
     [InlineData("click", """{"element_id":"el_999"}""")]              // an expired id
     [InlineData("wait", """{"seconds":0}""")]                         // seconds out of range
     [InlineData("wait", """{"seconds":-1}""")]
-    [InlineData("key", """{"key":"a","repeat":1000}""")]
     [InlineData("wait_for", """{"text":"a","timeout_ms":999999}""")]
-    [InlineData("interact_element", """{"element_id":"el_1","action":"bogus"}""")]
     [InlineData("assert_element", """{"element_id":"el_1","state":"bogus"}""")]
     [InlineData("click", """{"x":1}""")]                              // x without y: the tool's own rule
     public void A_value_only_the_tool_can_judge_parses(string tool, string args)
@@ -597,9 +598,34 @@ public sealed class SequenceStepsTests
         if (type == typeof(string)) return "\"v\"";
         if (type == typeof(bool)) return "true";
         if (type == typeof(int)) return "1";
+        if (type == typeof(long)) return "7";   // P4-A: focus and switch_to_window take hwnd as a long
         if (type == typeof(double)) return "0.5";
         throw new InvalidOperationException($"{p.Member.DeclaringType!.Name}.{p.Member.Name} parameter '{p.Name}' has type {p.ParameterType}, which a sequence step cannot set");
     }
+
+    /// <summary>
+    /// A literal the tool ACCEPTS (review N4, round 3: parse now runs the tools' value checks): the
+    /// checked arguments get a valid value - a real button, caret, direction, action and modifier, two drag
+    /// steps (shift_wheel is true, so the scroll direction is horizontal) - and the rest the plain
+    /// literal of their type.
+    /// </summary>
+    private static (string Json, object Value) AcceptedLiteral(ParameterInfo p) => p.Name switch
+    {
+        "button" => ("\"left\"", "left"),
+        "caret" => ("\"idle\"", "idle"),
+        "direction" => ("\"left\"", "left"),
+        "action" => ("\"click\"", "click"),
+        "steps" => ("2", 2),
+        "modifiers" => ("\"ctrl\"", "ctrl"),
+        _ => LiteralFor(p) switch
+        {
+            "\"v\"" => ("\"v\"", "v"),
+            "true" => ("true", true),
+            "1" => ("1", 1),
+            "7" => ("7", 7L),
+            var other => (other, (object)0.5),
+        },
+    };
 
     [Theory]
     [MemberData(nameof(EveryAllowedTool))]
@@ -613,21 +639,18 @@ public sealed class SequenceStepsTests
         var settable = method.GetParameters()
             .Where(p => p.ParameterType != typeof(CancellationToken) && p.Name is not ("observe" or "settle_ms"))
             .ToArray();
-        var args = "{" + string.Join(",", settable.Select(p => $"\"{p.Name}\":{LiteralFor(p)}")) + "}";
+        var args = "{" + string.Join(",", settable.Select(p => $"\"{p.Name}\":{AcceptedLiteral(p).Json}")) + "}";
 
         var step = SequenceSteps.Parse($$$"""[{"tool":"{{{tool}}}","args":{{{args}}}}]""").Single();
 
         foreach (var p in settable)
-        {
-            var expected = LiteralFor(p) switch { "\"v\"" => (object)"v", "true" => true, "1" => 1, _ => 0.5 };
-            step.Arguments[p.Name!].Should().Be(expected, "{0}.{1} is bound from its own JSON type", tool, p.Name);
-        }
+            step.Arguments[p.Name!].Should().Be(AcceptedLiteral(p).Value, "{0}.{1} is bound from its own JSON type", tool, p.Name);
     }
 
     // ---- E-6 round 2 (F6): the dispatcher's assumptions about the allowlisted methods --------------
 
     [Fact]
-    public void The_allowlist_the_code_uses_is_exactly_the_design_notes_ten_in_order()
+    public void The_allowlist_the_code_uses_is_exactly_the_design_notes_twelve_in_order()
     {
         SequenceSteps.AllowedNames.Split(", ").Should().Equal(Allowlist,
             "the rows of this class (EveryAllowedTool) cover exactly what the dispatcher allows");
@@ -635,7 +658,7 @@ public sealed class SequenceStepsTests
 
     [Theory]
     [MemberData(nameof(EveryAllowedTool))]
-    public void Every_allowlisted_method_lives_on_InputTools_or_UIAutomationTools_and_has_no_overload(string tool, string args)
+    public void Every_allowlisted_method_lives_on_one_of_the_sequences_tool_instances_and_has_no_overload(string tool, string args)
     {
         // SequenceTools picks the instance by DeclaringType (InputTools, else UIAutomationTools) and
         // SequenceSteps finds the method by name with Type.GetMethod(name): a method moved to a third
@@ -644,8 +667,8 @@ public sealed class SequenceStepsTests
         // failing, not just this tool's.
         var method = SequenceSteps.Parse($$$"""[{"tool":"{{{tool}}}","args":{{{args}}}}]""").Single().Method;
 
-        method.DeclaringType.Should().Match<Type>(t => t == typeof(InputTools) || t == typeof(UIAutomationTools),
-            "{0} must be a method of one of the two tool instances the sequence builds", tool);
+        method.DeclaringType.Should().Match<Type>(t => t == typeof(InputTools) || t == typeof(UIAutomationTools) || t == typeof(WindowTools),
+            "{0} must be a method of one of the three tool instances the sequence builds (P4-A adds WindowTools)", tool);
         method.DeclaringType!.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static)
             .Count(m => m.Name == method.Name).Should().Be(1, "{0}.{1} must have exactly one public overload", method.DeclaringType.Name, method.Name);
         method.ReturnType.Should().Be(typeof(Task<string>), "the dispatcher casts the invocation to Task<string>");
@@ -719,5 +742,69 @@ public sealed class SequenceStepsTests
 
         if (step.Arguments.TryGetValue("observe", out var observe))
             observe.Should().Be("none", "{0} in a sequence never observes", tool);
+    }
+    // ---- review N4 (round 3): a step's values are checked with the tool's own pre-lease checks -----------
+
+    private const string ThreeGoodSteps =
+        """{"tool":"key","args":{"key":"a"}},{"tool":"key","args":{"key":"b"}},{"tool":"key","args":{"key":"c"}}""";
+
+    public static TheoryData<string, string> BadStepValues => new()
+    {
+        { "scroll amount 101", """{"tool":"scroll","args":{"direction":"down","amount":101,"x":1,"y":2}}""" },
+        { "scroll amount -101", """{"tool":"scroll","args":{"direction":"down","amount":-101,"x":1,"y":2}}""" },
+        { "scroll amount int.MinValue", """{"tool":"scroll","args":{"direction":"down","amount":-2147483648,"x":1,"y":2}}""" },
+        { "scroll unknown direction", """{"tool":"scroll","args":{"direction":"sideways","x":1,"y":2}}""" },
+        { "scroll shift_wheel with up", """{"tool":"scroll","args":{"direction":"up","shift_wheel":true,"x":1,"y":2}}""" },
+        { "type pace_ms 1001", """{"tool":"type","args":{"text":"abc","pace_ms":1001}}""" },
+        { "type pace_ms -1", """{"tool":"type","args":{"text":"abc","pace_ms":-1}}""" },
+        { "click unknown button", """{"tool":"click","args":{"x":1,"y":2,"button":"sideways"}}""" },
+        { "key repeat 0", """{"tool":"key","args":{"key":"a","repeat":0}}""" },
+        { "key repeat 101", """{"tool":"key","args":{"key":"a","repeat":101}}""" },
+        { "key hold_ms 10001", """{"tool":"key","args":{"key":"a","hold_ms":10001}}""" },
+        { "key repeat with hold_ms", """{"tool":"key","args":{"key":"a","repeat":2,"hold_ms":100}}""" },
+        { "drag duration_ms 10001", """{"tool":"drag","args":{"to_x":5,"to_y":5,"duration_ms":10001}}""" },
+        { "drag steps 1", """{"tool":"drag","args":{"to_x":5,"to_y":5,"steps":1}}""" },
+        { "drag middle button", """{"tool":"drag","args":{"to_x":5,"to_y":5,"button":"middle"}}""" },
+        { "interact_element unknown action", """{"tool":"interact_element","args":{"element_id":"el_1","action":"explode"}}""" },
+        { "interact_element type without a value", """{"tool":"interact_element","args":{"element_id":"el_1","action":"type"}}""" },
+        { "interact_element expand with a value", """{"tool":"interact_element","args":{"element_id":"el_1","action":"expand","value":"x"}}""" },
+    };
+
+    [Theory]
+    [MemberData(nameof(BadStepValues))]
+    public void A_bad_value_in_a_later_step_refuses_the_batch_naming_that_step(string why, string badStep)
+    {
+        // Parse is the "everything is checked before anything runs" half: a value the tool would refuse
+        // before its lease must refuse the whole batch here, not after steps 0-2 already acted.
+        var act = () => SequenceSteps.Parse("[" + ThreeGoodSteps + "," + badStep + "]");
+
+        var ex = act.Should().Throw<ArgumentException>("{0} is refused at parse", why).Which;
+        ex.Message.Should().StartWith("steps_json[3]", "the refusal names the step");
+        ex.ParamName.Should().Be("steps_json");
+    }
+
+    public static TheoryData<string> GoodStepValuesAtTheBounds => new()
+    {
+        """{"tool":"scroll","args":{"direction":"down","amount":100,"x":1,"y":2}}""",
+        """{"tool":"scroll","args":{"direction":"up","amount":-100,"x":1,"y":2}}""",
+        """{"tool":"scroll","args":{"direction":"left","shift_wheel":true,"x":1,"y":2}}""",
+        """{"tool":"type","args":{"text":"abc","pace_ms":1000}}""",
+        """{"tool":"type","args":{"text":"abc","pace_ms":0}}""",
+        """{"tool":"click","args":{"x":1,"y":2,"button":"right"}}""",
+        """{"tool":"key","args":{"key":"a","repeat":100}}""",
+        """{"tool":"key","args":{"key":"a","hold_ms":10000}}""",
+        """{"tool":"drag","args":{"to_x":5,"to_y":5,"duration_ms":10000,"steps":200}}""",
+        """{"tool":"drag","args":{"to_x":5,"to_y":5,"steps":2,"button":"right"}}""",
+        """{"tool":"interact_element","args":{"element_id":"el_1","action":"Invoke"}}""",
+        """{"tool":"interact_element","args":{"element_id":"el_1","action":"expand","value":""}}""",
+    };
+
+    [Theory]
+    [MemberData(nameof(GoodStepValuesAtTheBounds))]
+    public void A_value_the_tool_accepts_is_accepted_at_parse(string step)
+    {
+        var act = () => SequenceSteps.Parse("[" + ThreeGoodSteps + "," + step + "]");
+
+        act.Should().NotThrow("the step's own tool accepts it");
     }
 }

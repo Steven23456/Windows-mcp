@@ -12,6 +12,9 @@ namespace WindowsMcp.Services;
 
 public sealed class InputService : IInputService
 {
+    /// <summary>P4 (WMCP-04): the note a <c>type</c> carries when the clipboard held something that is not text.</summary>
+    internal const string NonTextClipboardNote = "clipboard held non-text content; typed instead of pasting";
+
     private readonly InputSimulator _sim = new();
 
     /// <summary>
@@ -24,24 +27,46 @@ public sealed class InputService : IInputService
     /// <summary>B-1: where typing plans are executed; null = the real simulator, a recorder in the unit tests.</summary>
     internal IKeyboardSink? Keyboard { get; }
 
+    /// <summary>P4 (WMCP-08): where pointer moves, buttons and the wheel go; null = the real pointer, a recorder in the unit tests.</summary>
+    internal IMouseSink? Mouse { get; }
+
     private SimulatorKeyboardSink? _simulatorSink;
     private IKeyboardSink Sink
     {
         get
         {
             if (Keyboard is not null) return Keyboard;
-            return _simulatorSink ??= new SimulatorKeyboardSink(_sim);
+            return _simulatorSink ??= new SimulatorKeyboardSink(_sim.Keyboard);
         }
     }
 
+    private SimulatorMouseSink? _simulatorMouse;
+    private IMouseSink Pointer => Mouse ?? (_simulatorMouse ??= new SimulatorMouseSink(_sim.Mouse));
+
     /// <summary>After Ctrl+V the target reads the clipboard on its own schedule; the previous text is put back after this.</summary>
     private static readonly TimeSpan PasteSettle = TimeSpan.FromMilliseconds(150);
+
+    /// <summary>Review F4: the most wheel notches one scroll sends, either way.</summary>
+    internal const int MaxScrollNotches = 100;
 
     public InputService(IClipboardService? clipboard = null) => Clipboard = clipboard;
 
     /// <summary>Test seam (B-1): record the keystrokes a type plan produces without injecting any.</summary>
     internal InputService(IClipboardService? clipboard, IKeyboardSink keyboard) : this(clipboard)
         => Keyboard = keyboard;
+
+    /// <summary>
+    /// P4 (WMCP-08) test seam: keyboard AND mouse go to recorders, so drag, scroll and hover can be
+    /// cancelled mid-way in a unit test without moving the real pointer.
+    /// </summary>
+    internal InputService(IClipboardService? clipboard, IKeyboardSink keyboard, IMouseSink mouse) : this(clipboard, keyboard)
+        => Mouse = mouse;
+
+    /// <summary>
+    /// P4 (WMCP-04) test seam: the wait after Ctrl+V before the clipboard is returned
+    /// (<see cref="PasteSettle"/>). Every paste goes through it, so a test can cancel during it.
+    /// </summary>
+    internal Func<TimeSpan, CancellationToken, Task> SettleDelay { get; set; } = Task.Delay;
 
     /// <summary>
     /// Places the cursor at (<paramref name="x"/>, <paramref name="y"/>): physical pixels on the
@@ -57,7 +82,7 @@ public sealed class InputService : IInputService
     /// SetCursorPos silently clamps a point outside the virtual screen to the nearest edge, which is
     /// that same failure in a different coat, so the position is read back and a mismatch throws.
     /// </remarks>
-    private static void MoveCursor(int x, int y)
+    internal static void MoveCursor(int x, int y)
     {
         if (!PInvoke.SetCursorPos(x, y))
             throw new InvalidOperationException($"SetCursorPos({x},{y}) failed (Win32 error {Marshal.GetLastPInvokeError()}).");
@@ -80,16 +105,12 @@ public sealed class InputService : IInputService
     public Task<ClickResult> ClickAsync(int x, int y, MouseButton button = MouseButton.Left, int clicks = 1, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        MoveCursor(x, y);
+        var pointer = Pointer;
+        pointer.MoveTo(x, y);
         for (int i = 0; i < clicks; i++)
         {
             ct.ThrowIfCancellationRequested();
-            switch (button)
-            {
-                case MouseButton.Left: _sim.Mouse.LeftButtonClick(); break;
-                case MouseButton.Right: _sim.Mouse.RightButtonClick(); break;
-                case MouseButton.Middle: _sim.Mouse.MiddleButtonClick(); break;
-            }
+            pointer.Click(button);
         }
         return Task.FromResult(new ClickResult(x, y, button, clicks));
     }
@@ -101,6 +122,11 @@ public sealed class InputService : IInputService
     private static ArgumentException MiddleDragRefused(string paramName)
         => new("Middle-button drag is not supported (the input library has no middle-button press and release); use left or right.", paramName);
 
+    /// <summary>
+    /// The press-jump-release drag no tool calls any more (B-2's overload below is the tool's). Kept
+    /// for the interface; P4 (WMCP-08) gives it the same release in a finally, so a destination the
+    /// pointer cannot reach never leaves the button held down.
+    /// </summary>
     public Task<DragResult> DragAsync(int fromX, int fromY, int toX, int toY, MouseButton button = MouseButton.Left, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -109,29 +135,75 @@ public sealed class InputService : IInputService
         // Reject middle-button drag rather than silently degrading to a left-button drag.
         if (button == MouseButton.Middle) throw MiddleDragRefused(nameof(button));
 
-        MoveCursor(fromX, fromY);
-
-        switch (button)
+        var pointer = Pointer;
+        pointer.MoveTo(fromX, fromY);
+        nint originWindow = ProbeRootWindow(pointer, fromX, fromY);
+        pointer.ButtonDown(button);
+        bool completed = false;
+        try
         {
-            case MouseButton.Left: _sim.Mouse.LeftButtonDown(); break;
-            case MouseButton.Right: _sim.Mouse.RightButtonDown(); break;
+            ct.ThrowIfCancellationRequested();
+            pointer.MoveTo(toX, toY);
+            completed = true;
         }
-
-        MoveCursor(toX, toY);
-
-        switch (button)
+        finally
         {
-            case MouseButton.Left: _sim.Mouse.LeftButtonUp(); break;
-            case MouseButton.Right: _sim.Mouse.RightButtonUp(); break;
+            ReleaseDrag(pointer, button, completed, fromX, fromY, originWindow);
         }
 
         return Task.FromResult(new DragResult(fromX, fromY, toX, toY, button));
     }
 
     /// <summary>
+    /// The end of every drag. A drag that did not reach its destination (cancelled, or a move that
+    /// threw) must not drop what it carries wherever the pointer stopped (review F3). Review N1: it
+    /// goes back to the origin and lets go there, with no keyboard input (Esc reaches whatever has
+    /// the focus, not necessarily the drag source). Only when that move back throws is Esc sent,
+    /// best effort, as the lesser evil. Review R1: going back is safe only while the origin still
+    /// shows the root window it showed at button-down (<paramref name="originWindow"/>); a different
+    /// window, 0 at either probe, or a probe that throws means no move back - Esc, then the release
+    /// where the pointer is. The button comes up whatever happens before it, and nothing here
+    /// throws in place of the fault that ended the drag. A completed drag only releases, on the
+    /// destination, with no probe.
+    /// </summary>
+    private void ReleaseDrag(IMouseSink pointer, MouseButton button, bool completed, int fromX, int fromY, nint originWindow)
+    {
+        if (!completed)
+        {
+            bool goHome = originWindow != 0 && ProbeRootWindow(pointer, fromX, fromY) == originWindow;
+            bool sendEsc = !goHome;
+            if (goHome)
+            {
+                try
+                {
+                    pointer.MoveTo(fromX, fromY);
+                }
+                catch (Exception)
+                {
+                    sendEsc = true;
+                }
+            }
+            if (sendEsc)
+            {
+                try { Sink.Key("esc"); }
+                catch (Exception) { /* the release below matters more than the cancel */ }
+            }
+        }
+        pointer.ButtonUp(button);
+    }
+
+    /// <summary>Review R1: the root window under the point, or 0 when the probe itself fails.</summary>
+    private static nint ProbeRootWindow(IMouseSink pointer, int x, int y)
+    {
+        try { return pointer.RootWindowAt(x, y); }
+        catch (Exception) { return 0; }
+    }
+
+    /// <summary>
     /// B-2: press at the origin, then a short nudge past the system drag threshold and
     /// <paramref name="steps"/> interpolated moves spread over <paramref name="durationMs"/>, then
-    /// release exactly on the destination. The button is released even when the drag is cancelled.
+    /// release exactly on the destination. The button is released even when the drag is cancelled
+    /// (P4, WMCP-08: the token is checked before every move and the pause between moves ends with it).
     /// </summary>
     public async Task<DragResult> DragAsync(int fromX, int fromY, int toX, int toY, MouseButton button, int durationMs, int steps, CancellationToken ct = default)
     {
@@ -144,30 +216,38 @@ public sealed class InputService : IInputService
         var points = DragPath.Points((fromX, fromY), (toX, toY), steps, nudge);
         var pause = TimeSpan.FromMilliseconds((double)durationMs / steps);
 
-        MoveCursor(fromX, fromY);
-        if (button == MouseButton.Left) _sim.Mouse.LeftButtonDown(); else _sim.Mouse.RightButtonDown();
+        var pointer = Pointer;
+        pointer.MoveTo(fromX, fromY);
+        nint originWindow = ProbeRootWindow(pointer, fromX, fromY);   // review R1
+        pointer.ButtonDown(button);
+        bool completed = false;   // review N1: true once the pointer is on the destination
         try
         {
-            foreach (var (x, y) in points)
+            for (int i = 0; i < points.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                MoveCursor(x, y);
+                var (x, y) = points[i];
+                pointer.MoveTo(x, y);
+                // A cancel in the pause after the last move finds the payload on its target: that is
+                // a drag that arrived, released there, not one to drag back out.
+                if (i == points.Count - 1) completed = true;
                 if (pause > TimeSpan.Zero) await Task.Delay(pause, ct).ConfigureAwait(false);
             }
+            completed = true;
         }
         finally
         {
-            if (button == MouseButton.Left) _sim.Mouse.LeftButtonUp(); else _sim.Mouse.RightButtonUp();
+            ReleaseDrag(pointer, button, completed, fromX, fromY, originWindow);
         }
         return new DragResult(fromX, fromY, toX, toY, button);
     }
 
-    public Task HoverAsync(int x, int y, int durationMs = 0, CancellationToken ct = default)
+    /// <summary>P4 (WMCP-08): the dwell is <c>Task.Delay(duration, ct)</c>, so a cancel ends it at once.</summary>
+    public async Task HoverAsync(int x, int y, int durationMs = 0, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        MoveCursor(x, y);
-        if (durationMs > 0) return Task.Delay(durationMs, ct);
-        return Task.CompletedTask;
+        Pointer.MoveTo(x, y);
+        if (durationMs > 0) await Task.Delay(durationMs, ct).ConfigureAwait(false);
     }
 
     public Task<TypeResult> TypeAsync(string text, CancellationToken ct = default)
@@ -176,8 +256,9 @@ public sealed class InputService : IInputService
     /// <summary>
     /// B-1 (roadmap C8): runs the <see cref="TypePlanner"/> plan — clear, caret, then the text by
     /// keys (newlines and tabs as Enter and Tab, <c>PaceMs</c> between steps) or by one clipboard
-    /// paste that restores the previous clipboard text afterwards — and reports which path ran.
-    /// A paste that cannot borrow the clipboard falls back to keys and says so.
+    /// paste that puts the previous clipboard back afterwards — and reports which path ran.
+    /// A paste that cannot borrow the clipboard falls back to keys and says why in
+    /// <see cref="TypeResult.ClipboardNote"/>.
     /// </summary>
     public async Task<TypeResult> TypeAsync(string text, TypeOptions options, CancellationToken ct = default)
     {
@@ -187,6 +268,7 @@ public sealed class InputService : IInputService
         if (sink is SimulatorKeyboardSink simulator) simulator.PaceMs = options.PaceMs;
         string method = plan.Method;
         bool? restored = null;
+        string? note = null;
 
         for (int i = 0; i < plan.Steps.Count; i++)
         {
@@ -196,12 +278,13 @@ public sealed class InputService : IInputService
             {
                 case "shortcut": sink.Shortcut(step.Value); break;
                 case "key": sink.Key(step.Value); break;
-                case "text": sink.Text(step.Value); break;
+                case "text": sink.Text(step.Value, ct); break;
                 case "paste":
                     {
-                        var outcome = await PasteAsync(step.Value, sink, ct).ConfigureAwait(false);
-                        if (outcome is null) method = "keys";   // typed instead: the clipboard was not available
-                        else restored = outcome;
+                        var outcome = await PasteAsync(step.Value, sink, options.PaceMs, ct).ConfigureAwait(false);
+                        if (!outcome.Pasted) method = "keys";   // typed instead: the clipboard was not borrowed
+                        restored = outcome.Restored;
+                        note = outcome.Note;
                         break;
                     }
             }
@@ -209,45 +292,98 @@ public sealed class InputService : IInputService
                 await Task.Delay(options.PaceMs, ct).ConfigureAwait(false);
         }
 
-        return new TypeResult(text.Length, method, restored);
+        return new TypeResult(text.Length, method, restored, note);
     }
 
     /// <summary>
-    /// Borrows the clipboard for one Ctrl+V. Null when there was no clipboard to borrow (the text
-    /// was typed instead); otherwise whether the previous text was put back.
+    /// P4 (WMCP-04): one Ctrl+V between the clipboard's two open sessions. The borrow session takes
+    /// the clipboard only when it holds text or nothing (anything else is typed instead, untouched);
+    /// the return session, in a <c>finally</c> so a cancel still runs it, puts the previous content
+    /// back only when nobody else wrote in between. <c>Pasted</c> false means the text was typed and
+    /// <c>Restored</c> is null.
     /// </summary>
-    private async Task<bool?> PasteAsync(string text, IKeyboardSink sink, CancellationToken ct)
+    private async Task<(bool Pasted, bool? Restored, string? Note)> PasteAsync(string text, IKeyboardSink sink, int paceMs, CancellationToken ct)
     {
         if (Clipboard is null)
         {
-            sink.Text(text);
-            return null;
+            await TypeInsteadAsync(text, sink, paceMs, ct).ConfigureAwait(false);
+            return (false, null, null);
         }
 
-        string? previous;
+        ClipboardLease? lease;
+        string? declined = null;
         try
         {
-            previous = await Clipboard.GetTextAsync(ct).ConfigureAwait(false);
-            await Clipboard.SetTextAsync(text, ct).ConfigureAwait(false);
+            lease = Clipboard.BorrowForPaste(text);
+        }
+        catch (ClipboardTextNotSavedException ex)
+        {
+            lease = null;
+            declined = ex.Message;   // review F8: the decline's message is the note, verbatim
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            sink.Text(text);   // another app holds the clipboard: type it, slowly but surely
-            return null;
+            lease = null;   // another app holds the clipboard: type it, slowly but surely
+            declined = $"the clipboard could not be borrowed ({ex.Message}); typed instead of pasting";
         }
 
-        sink.Shortcut("ctrl+v");
-        if (previous is null) return false;   // nothing to restore: the clipboard held no text
+        if (lease is null)
+        {
+            await TypeInsteadAsync(text, sink, paceMs, ct).ConfigureAwait(false);
+            return (false, null, declined ?? NonTextClipboardNote);
+        }
 
+        // Review F2: a cancel that arrived during the borrow sends no Ctrl+V; the clipboard goes back first.
+        if (ct.IsCancellationRequested)
+        {
+            ReturnClipboard(lease);
+            ct.ThrowIfCancellationRequested();
+        }
+
+        ClipboardReturn returned;
         try
         {
-            if (Keyboard is null) await Task.Delay(PasteSettle, ct).ConfigureAwait(false);   // real desktop only
-            await Clipboard.SetTextAsync(previous, ct).ConfigureAwait(false);
-            return true;
+            sink.Shortcut("ctrl+v");
+            // Review F2: once Ctrl+V is out the target may read the clipboard at any moment of the
+            // settle, so a cancel must not shorten it: the return would pull the text from under it.
+            await SettleDelay(PasteSettle, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        finally
         {
-            return false;
+            // Never with the caller's token: a cancelled paste still gives the clipboard back.
+            returned = ReturnClipboard(lease);
+        }
+        ct.ThrowIfCancellationRequested();
+        return (true, returned.Restored, returned.Note);
+    }
+
+    /// <summary>
+    /// Review F5: a paste that falls back to typing runs the keys-mode steps, so a newline is Enter
+    /// and a tab is Tab as in keys mode (a raw "\n" through TextEntry is not an Enter in every app).
+    /// </summary>
+    private static async Task TypeInsteadAsync(string text, IKeyboardSink sink, int paceMs, CancellationToken ct)
+    {
+        bool first = true;
+        foreach (var step in TypePlanner.KeySteps(text))
+        {
+            if (!first && paceMs > 0) await Task.Delay(paceMs, ct).ConfigureAwait(false);
+            first = false;
+            ct.ThrowIfCancellationRequested();
+            if (step.Kind == "key") sink.Key(step.Value);
+            else sink.Text(step.Value, ct);
+        }
+    }
+
+    /// <summary>The contract says ReturnAfterPaste never throws; this keeps a faulty one from masking the call's own outcome.</summary>
+    private ClipboardReturn ReturnClipboard(ClipboardLease lease)
+    {
+        try
+        {
+            return Clipboard!.ReturnAfterPaste(lease);
+        }
+        catch (Exception ex)
+        {
+            return new ClipboardReturn(false, $"the previous clipboard content could not be put back: {ex.Message}");
         }
     }
 
@@ -285,32 +421,59 @@ public sealed class InputService : IInputService
     /// <summary>
     /// B-3: the wheel at a point. <paramref name="shiftWheel"/> sends Shift + the vertical wheel
     /// for <c>left</c>/<c>right</c> — the horizontal scroll for apps that ignore the horizontal
-    /// wheel — and is refused for a vertical direction.
+    /// wheel — and is refused for a vertical direction. P4 (WMCP-08): one notch per wheel event with
+    /// the token checked before each, and Shift released in a finally.
     /// </summary>
     public async Task ScrollAsync(int x, int y, string direction, int amount, bool shiftWheel, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        // Review F4: a bounded number of wheel events, checked before the pointer moves (and before
+        // Math.Abs, which throws for int.MinValue).
+        if (amount == int.MinValue || Math.Abs(amount) > MaxScrollNotches)
+            throw new ArgumentException($"amount must be between -{MaxScrollNotches} and {MaxScrollNotches} notches, got {amount}", nameof(amount));
         var dir = direction.ToLowerInvariant();
         if (dir is not ("up" or "down" or "left" or "right"))
             throw new ArgumentException($"Invalid direction: '{direction}'", nameof(direction));
         if (shiftWheel && dir is "up" or "down")
             throw new ArgumentException("shiftWheel is the horizontal scroll: use it with left or right only.", nameof(shiftWheel));
 
-        await HoverAsync(x, y, 0, ct);
+        await HoverAsync(x, y, 0, ct).ConfigureAwait(false);
+        var pointer = Pointer;
+        int notches = Math.Abs(amount);
+        int sign = Math.Sign(amount);
+
         if (shiftWheel)
         {
             // Shift + wheel up scrolls left, Shift + wheel down scrolls right, by convention.
-            _sim.Keyboard.KeyDown(VirtualKeyCode.SHIFT);
-            try { _sim.Mouse.VerticalScroll(dir == "left" ? amount : -amount); }
-            finally { _sim.Keyboard.KeyUp(VirtualKeyCode.SHIFT); }
+            int notch = (dir == "left" ? 1 : -1) * sign;
+            var keys = Sink;
+            keys.KeyDown("shift");
+            try
+            {
+                for (int i = 0; i < notches; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    pointer.VerticalWheel(notch);
+                }
+            }
+            finally
+            {
+                keys.KeyUp("shift");
+            }
             return;
         }
-        switch (dir)
+
+        (bool vertical, int unit) = dir switch
         {
-            case "up": _sim.Mouse.VerticalScroll(amount); break;
-            case "down": _sim.Mouse.VerticalScroll(-amount); break;
-            case "left": _sim.Mouse.HorizontalScroll(-amount); break;
-            case "right": _sim.Mouse.HorizontalScroll(amount); break;
+            "up" => (true, sign),
+            "down" => (true, -sign),
+            "left" => (false, -sign),
+            _ => (false, sign),
+        };
+        for (int i = 0; i < notches; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (vertical) pointer.VerticalWheel(unit); else pointer.HorizontalWheel(unit);
         }
     }
 
@@ -331,7 +494,12 @@ public sealed class InputService : IInputService
 /// injected character for every queued key, so "abc" arrives as "c"), which is why upstream
 /// paces per key too.
 /// </summary>
-internal sealed class SimulatorKeyboardSink(InputSimulator sim) : IKeyboardSink
+/// <remarks>
+/// P4 (WMCP-08): takes H.InputSimulator's <see cref="IKeyboardSimulator"/> (the layer that calls
+/// SendInput) rather than the whole simulator, so a test can record what would be sent. A chord is
+/// one <c>ModifiedKeyStroke</c> (one SendInput), so its modifiers never outlive it.
+/// </remarks>
+internal sealed class SimulatorKeyboardSink(IKeyboardSimulator keyboard) : IKeyboardSink
 {
     /// <summary>Milliseconds between characters and after every step; set by the executor from <c>TypeOptions.PaceMs</c>.</summary>
     public int PaceMs { get; set; } = 5;
@@ -340,33 +508,101 @@ internal sealed class SimulatorKeyboardSink(InputSimulator sim) : IKeyboardSink
     {
         var parsed = ShortcutParser.Parse(chord);
         if (parsed.Modifiers.Length == 0)
-            sim.Keyboard.KeyPress(parsed.Key);                                    // bare key: "win" opens Start, "esc" dismisses
+            keyboard.KeyPress(parsed.Key);                                    // bare key: "win" opens Start, "esc" dismisses
         else
-            sim.Keyboard.ModifiedKeyStroke(parsed.Modifiers, parsed.Key);
+            keyboard.ModifiedKeyStroke(parsed.Modifiers, parsed.Key);
     }
 
     public void Key(string key)
     {
         var token = ShortcutParser.ResolveKey(key);
         if (token.ImpliedModifiers.Length == 0)
-            sim.Keyboard.KeyPress(token.Key);
+            keyboard.KeyPress(token.Key);
         else
-            sim.Keyboard.ModifiedKeyStroke(token.ImpliedModifiers, token.Key);    // e.g. key("+") on a US layout = Shift + OEM_PLUS
+            keyboard.ModifiedKeyStroke(token.ImpliedModifiers, token.Key);    // e.g. key("+") on a US layout = Shift + OEM_PLUS
     }
 
-    public void KeyDown(string key) => sim.Keyboard.KeyDown(ShortcutParser.ResolveKey(key).Key);
+    public void KeyDown(string key) => keyboard.KeyDown(ShortcutParser.ResolveKey(key).Key);
 
-    public void KeyUp(string key) => sim.Keyboard.KeyUp(ShortcutParser.ResolveKey(key).Key);
+    public void KeyUp(string key) => keyboard.KeyUp(ShortcutParser.ResolveKey(key).Key);
 
-    public void Text(string text)
+    /// <summary>
+    /// P4 (WMCP-08): the token is checked before every character, and the pace between characters
+    /// is an interruptible wait (the tool caps <c>pace_ms</c> at 1000 but this sink caps nothing,
+    /// so a plain sleep could ignore a cancel); after the wait the token is checked again before the next character.
+    /// </summary>
+    public void Text(string text, CancellationToken ct = default)
     {
         // One character per call, so a surrogate pair stays together and nothing is batched.
         for (int i = 0; i < text.Length; i++)
         {
+            ct.ThrowIfCancellationRequested();
             bool pair = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]);
-            sim.Keyboard.TextEntry(pair ? text.Substring(i, 2) : text[i].ToString());
+            keyboard.TextEntry(pair ? text.Substring(i, 2) : text[i].ToString());
             if (pair) i++;
-            if (PaceMs > 0 && i < text.Length - 1) Thread.Sleep(PaceMs);
+            if (PaceMs > 0 && i < text.Length - 1) Pace(ct);
         }
+    }
+
+    private void Pace(CancellationToken ct)
+    {
+        if (!ct.CanBeCanceled)
+        {
+            Thread.Sleep(PaceMs);
+            return;
+        }
+        ct.WaitHandle.WaitOne(PaceMs);
+        ct.ThrowIfCancellationRequested();
+    }
+}
+
+/// <summary>
+/// P4 (WMCP-08): the production <see cref="IMouseSink"/> — <see cref="InputService.MoveCursor"/>
+/// (SetCursorPos with its read-back, D-3) plus H.InputSimulator's buttons and wheel.
+/// </summary>
+internal sealed class SimulatorMouseSink(IMouseSimulator mouse) : IMouseSink
+{
+    public void MoveTo(int x, int y) => InputService.MoveCursor(x, y);
+
+    public void ButtonDown(MouseButton button)
+    {
+        switch (button)
+        {
+            case MouseButton.Left: mouse.LeftButtonDown(); break;
+            case MouseButton.Right: mouse.RightButtonDown(); break;
+            default: throw new ArgumentException("Only the left and right buttons can be held down.", nameof(button));
+        }
+    }
+
+    public void ButtonUp(MouseButton button)
+    {
+        switch (button)
+        {
+            case MouseButton.Left: mouse.LeftButtonUp(); break;
+            case MouseButton.Right: mouse.RightButtonUp(); break;
+            default: throw new ArgumentException("Only the left and right buttons can be released.", nameof(button));
+        }
+    }
+
+    public void Click(MouseButton button)
+    {
+        switch (button)
+        {
+            case MouseButton.Left: mouse.LeftButtonClick(); break;
+            case MouseButton.Right: mouse.RightButtonClick(); break;
+            case MouseButton.Middle: mouse.MiddleButtonClick(); break;
+        }
+    }
+
+    public void VerticalWheel(int notches) => mouse.VerticalScroll(notches);
+
+    public void HorizontalWheel(int notches) => mouse.HorizontalScroll(notches);
+
+    /// <summary>Review R1: <c>GetAncestor(WindowFromPoint(p), GA_ROOT)</c>; 0 when no window is under the point.</summary>
+    public unsafe nint RootWindowAt(int x, int y)
+    {
+        var hit = PInvoke.WindowFromPoint(new System.Drawing.Point(x, y));
+        if (hit.IsNull) return 0;
+        return (nint)PInvoke.GetAncestor(hit, GET_ANCESTOR_FLAGS.GA_ROOT).Value;
     }
 }

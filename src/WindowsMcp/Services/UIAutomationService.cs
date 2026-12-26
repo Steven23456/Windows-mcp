@@ -1442,16 +1442,7 @@ public sealed class UIAutomationService : IUIAutomationService
         ct.ThrowIfCancellationRequested();
         // Errors about the CALL come first, before the element is looked at: an unknown action on a
         // disabled control is still an unknown action.
-        var verb = action.ToLowerInvariant();
-        if (Array.IndexOf(InteractActions, verb) < 0)
-            throw UnknownInteractAction(action);
-        if (verb == "type" && value is null)
-            throw new ArgumentException("'type' requires a value: the text to enter.", nameof(value));
-        if (verb == "set_value" && value is null)
-            throw new ArgumentException(SetValueNeedsValue, nameof(value));
-        // An empty string is "no value": model clients send "" for an argument they do not use.
-        if (verb is "expand" or "collapse" or "scroll_into_view" && !string.IsNullOrEmpty(value))
-            throw new ArgumentException($"'{verb}' takes no value.", nameof(value));
+        var verb = CheckInteract(action, value);
 
         // E-2: scroll_into_view moves nothing but the view, so a disabled row may still be brought
         // on screen; every other verb acts on the control and is refused when it reports disabled.
@@ -1470,6 +1461,26 @@ public sealed class UIAutomationService : IUIAutomationService
     // control — never a silent no-op — and the result says which pattern or fallback fired.
     private static readonly string[] InteractActions =
         ["click", "invoke", "toggle", "select", "focus", "type", "expand", "collapse", "set_value", "scroll_into_view"];
+
+    /// <summary>
+    /// The refusals of <see cref="InteractAsync"/> that are about the call, not the element; the
+    /// lower-cased verb when it passes. Review F7: <c>interact_element</c> runs it before it waits
+    /// for the desktop.
+    /// </summary>
+    internal static string CheckInteract(string action, string? value)
+    {
+        var verb = (action ?? "").ToLowerInvariant();
+        if (Array.IndexOf(InteractActions, verb) < 0)
+            throw UnknownInteractAction(action ?? "");
+        if (verb == "type" && value is null)
+            throw new ArgumentException("'type' requires a value: the text to enter.", nameof(value));
+        if (verb == "set_value" && value is null)
+            throw new ArgumentException(SetValueNeedsValue, nameof(value));
+        // An empty string is "no value": model clients send "" for an argument they do not use.
+        if (verb is "expand" or "collapse" or "scroll_into_view" && !string.IsNullOrEmpty(value))
+            throw new ArgumentException($"'{verb}' takes no value.", nameof(value));
+        return verb;
+    }
 
     private const string SetValueNeedsValue =
         "'set_value' requires a value: a number for a slider or other range control, otherwise the text to set.";

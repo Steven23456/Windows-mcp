@@ -22,7 +22,7 @@ public class InputServiceKeyHoldTests
 
         public void Shortcut(string chord) => Log.Add($"shortcut:{chord}");
         public void Key(string key) => Log.Add($"key:{key}");
-        public void Text(string text) => Log.Add($"text:{text}");
+        public void Text(string text, CancellationToken ct = default) => Log.Add($"text:{text}");
         public void KeyDown(string key) => Log.Add($"down:{key}");
         public void KeyUp(string key) => Log.Add($"up:{key}");
     }

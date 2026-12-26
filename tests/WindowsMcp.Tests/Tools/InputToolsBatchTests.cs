@@ -351,9 +351,9 @@ public class InputToolsBatchTests
         var select = typeof(InputTools).GetMethod(nameof(InputTools.MultiSelect))!.GetParameters();
         var edit = typeof(InputTools).GetMethod(nameof(InputTools.MultiEdit))!.GetParameters();
 
-        select.Select(p => p.Name).Should().Equal("targets_json", "ctrl");
+        select.Select(p => p.Name).Should().Equal("targets_json", "ctrl", "ct");
         select[1].DefaultValue.Should().Be(true, "upstream's press_ctrl defaults on");
-        edit.Select(p => p.Name).Should().Equal("entries_json");
+        edit.Select(p => p.Name).Should().Equal("entries_json", "ct");
         select[0].GetCustomAttribute<DescriptionAttribute>().Should().NotBeNull();
         edit[0].GetCustomAttribute<DescriptionAttribute>().Should().NotBeNull();
     }

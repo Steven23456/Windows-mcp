@@ -480,11 +480,13 @@ public sealed class SequenceToolsTests
     {
         var rig = new Rig();
 
-        var root = Json(await rig.Run(Steps(Key("a"), """{"tool":"click","args":{"x":1,"y":2,"button":"bogus"}}""", Key("c"))));
+        // Review N4 (round 3) moved the value checks (button, ranges...) to parse; x without y is still
+        // the tool's own judgement at step time, so step 0 runs and step 1 fails with click's refusal.
+        var root = Json(await rig.Run(Steps(Key("a"), """{"tool":"click","args":{"x":1}}""", Key("c"))));
 
         root.GetProperty("failedIndex").GetInt32().Should().Be(1);
         root.GetProperty("stoppedBy").GetString().Should().Be("error");
-        root.GetProperty("error").GetString().Should().Contain("Unknown button 'bogus'", "the same refusal the standalone click gives");
+        root.GetProperty("error").GetString().Should().Contain("x and y must be given together", "the same refusal the standalone click gives");
         rig.InputSent.Should().Equal(["key:a"], "click refused before sending anything, and the batch stopped");
     }
 
@@ -1255,5 +1257,259 @@ public sealed class SequenceToolsTests
 
         await act.Should().ThrowAsync<OperationCanceledException>("the cancelled call ends instead of returning a result"); rig.InputSent.Should().Equal(beforeStep0 ? Array.Empty<string>() : ["key:a"], "no step starts after the call was cancelled");
         rig.Log.Should().NotContain(e => e.StartsWith("assert:", StringComparison.Ordinal) || e.StartsWith("waitfor:", StringComparison.Ordinal));
+    }
+
+    // ---- P4-A: focus and switch_to_window as steps; a failed activation stops the batch ---------------
+
+    private static WindowInfo EditorWindow(string title = "Editor", long hwnd = 0x4242)
+        => new(title, hwnd, 4242, "editor", WindowState.Normal, new Bounds(0, 0, 800, 600), 0, true, false, 0);
+
+    /// <summary>A sequence over mocked input and window services, all writing to one log.</summary>
+    private sealed class WindowRig
+    {
+        public List<string> Log { get; } = [];
+        public Mock<IInputService> Input { get; } = new();
+        public Mock<IWindowService> Window { get; } = new();
+        public Mock<IControlIndicator> Indicator { get; } = new();
+        public SequenceTools Tools { get; }
+
+        /// <summary>What BringToFrontAsync reports as Success; when <see cref="ActivationFault"/> is set it throws that instead.</summary>
+        public bool ActivationSucceeds { get; set; } = true;
+
+        public Exception? ActivationFault { get; set; }
+
+        public WindowRig()
+        {
+            Input.Setup(s => s.TypeAsync(It.IsAny<string>(), It.IsAny<TypeOptions>(), It.IsAny<CancellationToken>()))
+                .Returns((string text, TypeOptions _, CancellationToken _) => { Log.Add($"type:{text}"); return Task.FromResult(new TypeResult(text.Length)); });
+            Input.Setup(s => s.PressKeyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns((string key, CancellationToken _) => { Log.Add($"key:{key}"); return Task.CompletedTask; });
+            Window.Setup(w => w.BringToFrontAsync(It.IsAny<string?>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()))
+                .Returns((string? title, long? hwnd, CancellationToken _) =>
+                {
+                    Log.Add($"front:{title ?? hwnd?.ToString(System.Globalization.CultureInfo.InvariantCulture)}");
+                    if (ActivationFault is { } fault) throw fault;
+                    var window = EditorWindow(title ?? "Editor", hwnd ?? 0x4242);
+                    return Task.FromResult(new ForegroundResult(window, hwnd is null ? "exact" : "hwnd", 100, false,
+                        ActivationSucceeds ? "SetForegroundWindow" : null, ActivationSucceeds));
+                });
+            Indicator.SetupGet(i => i.TakeoverPending).Returns(false);
+            Indicator.SetupGet(i => i.TakeoverCount).Returns(0L);
+            Tools = new SequenceTools(Input.Object, new Mock<IClipboardService>().Object, new Mock<IUIAutomationService>().Object,
+                Indicator.Object, filter: null, window: Window.Object, desktops: new Mock<IVirtualDesktopService>().Object);
+        }
+
+        public string[] InputSent => Log.Where(e => e.StartsWith("type:", StringComparison.Ordinal) || e.StartsWith("key:", StringComparison.Ordinal)).ToArray();
+    }
+
+    [Fact]
+    public async Task Focus_and_switch_steps_are_allowed()
+    {
+        var rig = new WindowRig();
+
+        var root = Json(await rig.Tools.Sequence(Steps(
+            """{"tool":"focus","args":{"title":"Editor"}}""",
+            Key("a"),
+            """{"tool":"switch_to_window","args":{"hwnd":4660}}""",
+            Key("b"))));
+
+        root.GetProperty("completed").GetInt32().Should().Be(4);
+        IsNull(root, "stoppedBy").Should().BeTrue();
+        rig.Log.Should().Equal("front:Editor", "key:a", "front:4660", "key:b");
+        rig.Window.Verify(w => w.BringToFrontAsync("Editor", null, It.IsAny<CancellationToken>()), Times.Once);
+        rig.Window.Verify(w => w.BringToFrontAsync(null, 4660L, It.IsAny<CancellationToken>()), Times.Once);
+        var results = Results(root);
+        results[0].GetProperty("tool").GetString().Should().Be("focus");
+        results[0].GetProperty("result").GetProperty("Success").GetBoolean().Should().BeTrue("the step's result is focus's own result");
+        results[2].GetProperty("tool").GetString().Should().Be("switch_to_window");
+    }
+
+    [Theory]
+    [InlineData("""{"tool":"focus","args":{"window":"Editor"}}""", "window")]              // focus's argument is title, not window
+    [InlineData("""{"tool":"focus","args":{"hwnd":"4660"}}""", "hwnd")]                    // no coercion: "4660" is not a number
+    [InlineData("""{"tool":"switch_to_window","args":{"title":5}}""", "title")]
+    [InlineData("""{"tool":"focus","args":{"title":"Editor","observe":"foreground"}}""", "observe")]
+    [InlineData("""{"tool":"launch","args":{"app_name":"notepad"}}""", "launch")]          // still outside the allowlist
+    [InlineData("""{"tool":"window","args":{"action":"minimize","title":"Editor"}}""", "window")]
+    public async Task Focus_and_switch_steps_are_validated_before_the_first_step_like_the_others(string badStep, string fragment)
+    {
+        var rig = new WindowRig();
+
+        var act = () => rig.Tools.Sequence(Steps(Key("a"), """{"tool":"focus","args":{"title":"Editor"}}""", badStep));
+
+        var ex = (await act.Should().ThrowAsync<ArgumentException>()).Which;
+        ex.Message.Should().Contain("steps_json[2]").And.Contain(fragment);
+        rig.Log.Should().BeEmpty("the whole batch is refused before step 0 runs, focus steps included");
+    }
+
+    public static TheoryData<string, bool> FailedActivations => new()
+    {
+        { "focus", false },             // Success:false, no exception
+        { "switch_to_window", false },
+        { "focus", true },              // the activation throws
+        { "switch_to_window", true },
+    };
+
+    [Theory]
+    [MemberData(nameof(FailedActivations))]
+    public async Task Failed_activation_stops_the_batch_before_input(string tool, bool throws)
+    {
+        // WindowTools.Focus and SwitchToWindow return Success:false without throwing when Windows
+        // refused the foreground change. Typing on regardless would put "abc" in whatever window
+        // kept the foreground - serialization alone does not prevent that; this rule does.
+        var rig = new WindowRig { ActivationSucceeds = false };
+        if (throws) rig.ActivationFault = new KeyNotFoundException("No window matches 'Editor'.");
+
+        var root = Json(await rig.Tools.Sequence(Steps(
+            $$$"""{"tool":"{{{tool}}}","args":{"title":"Editor"}}""",
+            """{"tool":"type","args":{"text":"abc"}}""")));
+
+        rig.InputSent.Should().BeEmpty("no input reaches a window that did not become the foreground");
+        rig.Input.Invocations.Should().BeEmpty();
+        root.GetProperty("completed").GetInt32().Should().Be(0);
+        root.GetProperty("failedIndex").GetInt32().Should().Be(0, "the batch stops at the activation step");
+        root.GetProperty("error").GetString().Should().Contain("activation failed").And.Contain("Editor",
+            "the error names the window the step asked for");
+        Results(root).Should().HaveCount(1, "step 1 was never attempted");
+        // Decision 5: a refused activation (Success:false) is named by its tool, like wait_for and
+        // assert_element; a step that THREW is an error like any other step's, its message prefixed.
+        root.GetProperty("stoppedBy").GetString().Should().Be(throws ? "error" : tool);
+    }
+
+    [Fact]
+    public async Task A_successful_activation_lets_the_batch_continue()
+    {
+        var rig = new WindowRig();
+
+        var root = Json(await rig.Tools.Sequence(Steps(
+            """{"tool":"focus","args":{"title":"Editor"}}""",
+            """{"tool":"type","args":{"text":"abc"}}""")));
+
+        root.GetProperty("completed").GetInt32().Should().Be(2);
+        rig.Log.Should().Equal("front:Editor", "type:abc");
+    }
+
+    [Fact]
+    public void StopReason_names_a_failed_activation_and_the_window()
+    {
+        var failed = JsonSerializer.Serialize(new ForegroundResult(EditorWindow("Untitled - Notepad"), "substring", 90, false, null, false));
+
+        var reason = SequenceTools.StopReason("focus", failed, SequenceTools.Embed(failed));
+
+        reason.Should().NotBeNull().And.Contain("activation failed").And.Contain("Untitled - Notepad");
+        var ok = JsonSerializer.Serialize(new ForegroundResult(EditorWindow(), "exact", 100, false, "SetForegroundWindow", true));
+        SequenceTools.StopReason("switch_to_window", ok, SequenceTools.Embed(ok)).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("""{"Window":{"Title":""},"Success":false}""")]
+    [InlineData("""{"Success":false}""")]
+    [InlineData("""{"Window":null}""")]
+    [InlineData("""{"Success":"true"}""")]
+    [InlineData("pressed tab")]
+    public void StopReason_fails_closed_on_an_activation_result_it_cannot_read_as_success(string result)
+    {
+        // Only Success:true (a JSON true) lets the batch go on; anything else stops it, so no input
+        // follows an activation nobody can show succeeded.
+        var reason = SequenceTools.StopReason("focus", result, SequenceTools.Embed(result));
+
+        reason.Should().Be("focus: activation failed; the window did not become the foreground window, so the remaining steps were not run.");
+    }
+
+    [Theory]
+    [InlineData("""{"tool":"focus","args":{"hwnd":4660}}""", "hwnd 4660")]
+    [InlineData("""{"tool":"switch_to_window","args":{"title":"Editor"}}""", "'Editor'")]
+    [InlineData("""{"tool":"focus","args":{"title":"Editor","hwnd":4660}}""", "hwnd 4660")]   // review F11: the handle is what was acted on
+    public async Task A_throwing_activation_names_the_window_it_was_given(string step, string named)
+    {
+        var rig = new WindowRig { ActivationFault = new KeyNotFoundException("No window matches.") };
+
+        var root = Json(await rig.Tools.Sequence(Steps(step, """{"tool":"key","args":{"key":"a"}}""")));
+
+        root.GetProperty("error").GetString().Should().StartWith($"activation failed for {named}: ").And.EndWith("No window matches.");
+        rig.InputSent.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_focus_step_naming_no_window_fails_as_an_activation_before_any_input()
+    {
+        // title and hwnd are both optional to the binder; the tool's own refusal runs at the step.
+        var rig = new WindowRig();
+
+        var root = Json(await rig.Tools.Sequence(Steps("""{"tool":"focus"}""", """{"tool":"key","args":{"key":"a"}}""")));
+
+        root.GetProperty("failedIndex").GetInt32().Should().Be(0);
+        root.GetProperty("error").GetString().Should().StartWith("activation failed for the window: ").And.Contain("Give a title");
+        rig.Window.Invocations.Should().BeEmpty();
+        rig.InputSent.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("1.5")]
+    [InlineData("1e30")]
+    public async Task A_window_handle_that_is_not_a_whole_64_bit_number_is_refused_up_front(string hwnd)
+    {
+        var rig = new WindowRig();
+
+        var act = () => rig.Tools.Sequence(Steps("""{"tool":"key","args":{"key":"a"}}""", $$$"""{"tool":"switch_to_window","args":{"hwnd":{{{hwnd}}}}}"""));
+
+        (await act.Should().ThrowAsync<ArgumentException>()).Which.Message.Should().Contain("steps_json[1]").And.Contain("whole number");
+        rig.Log.Should().BeEmpty("the whole array is validated before the first step");
+    }
+
+    [Fact]
+    public async Task A_window_step_in_a_sequence_built_without_window_services_is_refused_before_the_first_step()
+    {
+        // Review (decision 7 revised): direct construction without window/desktops leaves no
+        // WindowTools. The refusal is a parse refusal like any other, so [key, focus] presses nothing.
+        var input = new Mock<IInputService>();
+        var indicator = new Mock<IControlIndicator>();
+        indicator.SetupGet(i => i.TakeoverPending).Returns(false);
+        var tools = new SequenceTools(input.Object, new Mock<IClipboardService>().Object, new Mock<IUIAutomationService>().Object, indicator.Object);
+
+        var act = () => tools.Sequence(Steps(
+            """{"tool":"key","args":{"key":"a"}}""",
+            """{"tool":"focus","args":{"title":"Editor"}}"""));
+
+        (await act.Should().ThrowAsync<ArgumentException>()).Which.Message.Should().Contain("steps_json[1]").And.Contain("focus");
+        input.Invocations.Should().BeEmpty("the batch is refused as a whole before its first step");
+    }
+
+    [Theory]
+    [InlineData("""{"tool":"scroll","args":{"direction":"down","amount":101,"x":1,"y":2}}""")]
+    [InlineData("""{"tool":"type","args":{"text":"abc","pace_ms":1001}}""")]
+    [InlineData("""{"tool":"interact_element","args":{"element_id":"el_1","action":"explode"}}""")]
+    public async Task A_bad_value_at_step_3_refuses_the_batch_before_step_0_runs(string badStep)
+    {
+        // Review N4 (round 3): the tool's own pre-lease value checks run at parse, so steps 0-2 never act.
+        var input = new Mock<IInputService>();
+        var uia = new Mock<IUIAutomationService>();
+        var indicator = new Mock<IControlIndicator>();
+        indicator.SetupGet(i => i.TakeoverPending).Returns(false);
+        var tools = new SequenceTools(input.Object, new Mock<IClipboardService>().Object, uia.Object, indicator.Object);
+
+        var act = () => tools.Sequence(Steps(
+            """{"tool":"key","args":{"key":"a"}}""",
+            """{"tool":"click","args":{"x":1,"y":2}}""",
+            """{"tool":"key","args":{"key":"b"}}""",
+            badStep));
+
+        (await act.Should().ThrowAsync<ArgumentException>()).Which.Message.Should().StartWith("steps_json[3]");
+        input.Invocations.Should().BeEmpty("nothing runs when any step is refused");
+        uia.Invocations.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void The_description_says_a_throwing_activation_stops_with_stoppedBy_error()
+    {
+        // Review F11: a refused foreground change (Success:false) stops with stoppedBy focus or
+        // switch_to_window; a focus or switch_to_window step that THROWS (no such window) stops with
+        // stoppedBy error, its error starting "activation failed". The activation clause says both.
+        var description = typeof(SequenceTools).GetMethod(nameof(SequenceTools.Sequence))!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), false).Cast<System.ComponentModel.DescriptionAttribute>().Single().Description;
+
+        description.Should().MatchRegex(@"(?s)focus or switch_to_window.{0,400}stoppedBy error",
+            "the activation clause names the stoppedBy of a throwing activation step");
+        description.Should().Contain("stoppedBy focus or switch_to_window");
     }
 }

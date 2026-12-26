@@ -42,7 +42,7 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | CLIPBOARD | 8 | 7 | 7 | 0 | 0 | 1 |  |
 | DEFENDER_STATUS | 1 | 1 | 0 | 1 | 0 | 0 |  |
 | DISK_INSPECT | 8 | 5 | 4 | 1 | 0 | 1 |  |
-| DRAG | 8 | 7 | 6 | 1 | 0 | 1 |  |
+| DRAG | 9 | 7 | 6 | 1 | 0 | 1 |  |
 | DRIVER_LIST | 2 | 2 | 1 | 1 | 0 | 0 |  |
 | ENV | 10 | 9 | 7 | 2 | 1 | 0 |  |
 | EVENT_LOG | 10 | 10 | 8 | 2 | 0 | 0 |  |
@@ -97,7 +97,7 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | STORAGE_HEALTH | 4 | 4 | 3 | 1 | 0 | 0 |  |
 | SWITCH_TO_WINDOW | 5 | 4 | 4 | 0 | 0 | 1 |  |
 | SYSTEM_INFO | 3 | 2 | 2 | 0 | 0 | 0 |  |
-| TYPE | 8 | 7 | 7 | 0 | 1 | 0 |  |
+| TYPE | 12 | 7 | 7 | 0 | 1 | 0 |  |
 | VERIFY_SIGNATURE | 4 | 4 | 3 | 1 | 0 | 0 |  |
 | WAIT | 6 | 6 | 6 | 0 | 0 | 0 |  |
 | WAIT_FOR | 10 | 9 | 9 | 0 | 0 | 0 |  |
@@ -105,7 +105,7 @@ Counts are recomputed from §3 by the sync script; only the Notes column is writ
 | WINDOW | 10 | 10 | 10 | 0 | 0 | 0 |  |
 | WMI_QUERY | 9 | 9 | 6 | 3 | 0 | 0 |  |
 | OBSERVE | 10 | 0 | 0 | 0 | 0 | 0 |  |
-| SEQUENCE | 4 | 0 | 0 | 0 | 0 | 0 |  |
+| SEQUENCE | 7 | 0 | 0 | 0 | 0 | 0 |  |
 | FILE_EDIT | 8 | 0 | 0 | 0 | 0 | 0 |  |
 
 ## 3. Test log
@@ -746,6 +746,14 @@ of the deciding field, or a path under the evidence folder.
 | STARTUP_REPORT-09 | T0 | L | NOT RUN | | |
 | STARTUP_REPORT-10 | T0 | L | NOT RUN | | |
 | STARTUP_REPORT-11 | T0 | L | NOT RUN | | |
+| SEQUENCE-05 | T0 | L | NOT RUN | | |
+| SEQUENCE-06 | T2 | L | NOT RUN | | |
+| SEQUENCE-07 | T2 | H | NOT RUN | | |
+| TYPE-09 | T2 | L | NOT RUN | | |
+| TYPE-10 | T2 | L | NOT RUN | | |
+| TYPE-11 | T2 | L | NOT RUN | | |
+| TYPE-12 | T2 | L | NOT RUN | | |
+| DRAG-09 | T2 | S | NOT RUN | | |
 
 ## 4. Defects
 

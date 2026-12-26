@@ -243,15 +243,18 @@ public class InputToolsDragTests
     }
 
     [Fact]
-    public async Task Drag_forwards_the_middle_button_so_the_service_can_refuse_it()
+    public async Task Drag_refuses_the_middle_button_itself_before_any_service_call()
     {
-        // The rejection belongs to the service (H.InputSimulator has no MiddleButtonDown/Up); the
-        // tool must not swallow the request and must not silently degrade it to a left drag.
+        // Review F7 (supersedes "forwards Middle so the service can refuse it"): every argument
+        // refusal comes before the desktop lease, so the tool refuses Middle itself. The service
+        // still refuses it on its own (InputServiceTypeTests.DragAsync_*_middle_button*).
         var input = DraggingInput();
 
-        await InputVerb.Tools(input).Drag(from_x: 0, from_y: 0, to_x: 9, to_y: 9, button: "middle");
+        var act = () => InputVerb.Tools(input).Drag(from_x: 0, from_y: 0, to_x: 9, to_y: 9, button: "middle");
 
-        input.Verify(s => s.DragAsync(0, 0, 9, 9, MouseButton.Middle, 300, 20, It.IsAny<CancellationToken>()), Times.Once);
+        var ex = (await act.Should().ThrowAsync<ArgumentException>().WithMessage("*iddle*")).Which;
+        ex.ParamName.Should().Be("button");
+        input.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -274,7 +277,7 @@ public class InputToolsDragTests
 
         parameters.Select(p => p.Name).Should().Equal(
             "from_x", "from_y", "to_x", "to_y", "element_id", "from_element_id", "button", "duration_ms", "steps",
-            "observe", "settle_ms");   // E-5 appends these two (ObservationSurfaceTests)
+            "observe", "settle_ms", "ct");   // E-5 appends observe and settle_ms (ObservationSurfaceTests); P4 (WMCP-08) the token
         parameters.Should().OnlyContain(p => p.HasDefaultValue);
     }
 

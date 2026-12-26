@@ -13,8 +13,11 @@ internal interface IKeyboardSink
     /// <summary>One key, e.g. <c>enter</c>, <c>tab</c>, <c>backspace</c>.</summary>
     void Key(string key);
 
-    /// <summary>A literal chunk of text.</summary>
-    void Text(string text);
+    /// <summary>
+    /// A literal chunk of text. P4 (WMCP-08): typed one character at a time, the token checked
+    /// before each character and the pace waited out interruptibly.
+    /// </summary>
+    void Text(string text, CancellationToken ct = default);
 
     /// <summary>B-7: press <paramref name="key"/> and hold it (the Ctrl of a multi-select).</summary>
     void KeyDown(string key);

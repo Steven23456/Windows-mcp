@@ -282,4 +282,60 @@ public class InputToolsTests
             .Should().Contain("get").And.Contain("set");
         clipboard.VerifyNoOtherCalls();
     }
+
+    // ---- P4 (WMCP-08): every input tool passes the request's token --------------------------
+
+    /// <summary>
+    /// The five tools P4 gives a <see cref="CancellationToken"/> (Drag, Type, Shortcut, Scroll,
+    /// Hover), with the arguments to call each with and the service call that must receive the
+    /// token. Invoked by reflection so this row compiles before the parameter exists and fails
+    /// naming the tool that lacks it.
+    /// </summary>
+    public static TheoryData<string> TokenTools => new() { "Drag", "Type", "Shortcut", "Scroll", "Hover" };
+
+    private static readonly Dictionary<string, Dictionary<string, object?>> TokenToolArgs = new()
+    {
+        ["Drag"] = new() { ["from_x"] = 1, ["from_y"] = 2, ["to_x"] = 30, ["to_y"] = 40 },
+        ["Type"] = new() { ["text"] = "hello" },
+        ["Shortcut"] = new() { ["shortcut"] = "ctrl+c" },
+        ["Scroll"] = new() { ["direction"] = "down", ["x"] = 5, ["y"] = 6 },
+        ["Hover"] = new() { ["x"] = 7, ["y"] = 8, ["duration_ms"] = 0 },
+    };
+
+    [Theory]
+    [MemberData(nameof(TokenTools))]
+    public async Task Every_input_tool_passes_its_cancellation_token(string tool)
+    {
+        var input = new Mock<IInputService>();
+        var seen = new List<CancellationToken>();
+        input.Setup(s => s.DragAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<MouseButton>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Callback((int _, int _, int _, int _, MouseButton _, int _, int _, CancellationToken ct) => seen.Add(ct))
+            .ReturnsAsync(new DragResult(1, 2, 30, 40, MouseButton.Left));
+        input.Setup(s => s.TypeAsync(It.IsAny<string>(), It.IsAny<TypeOptions>(), It.IsAny<CancellationToken>()))
+            .Callback((string _, TypeOptions _, CancellationToken ct) => seen.Add(ct))
+            .ReturnsAsync(new TypeResult(5));
+        input.Setup(s => s.PressShortcutAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback((string _, CancellationToken ct) => seen.Add(ct))
+            .Returns(Task.CompletedTask);
+        input.Setup(s => s.ScrollAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Callback((int _, int _, string _, int _, bool _, CancellationToken ct) => seen.Add(ct))
+            .Returns(Task.CompletedTask);
+        input.Setup(s => s.HoverAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Callback((int _, int _, int _, CancellationToken ct) => seen.Add(ct))
+            .Returns(Task.CompletedTask);
+        using var cts = new CancellationTokenSource();
+        var method = typeof(InputTools).GetMethod(tool)!;
+        var parameters = method.GetParameters();
+        parameters.Should().Contain(p => p.ParameterType == typeof(CancellationToken),
+            "{0} must take the request's CancellationToken (the SDK binds it; it is not a wire parameter)", tool);
+
+        var args = parameters.Select(p =>
+            p.ParameterType == typeof(CancellationToken) ? cts.Token
+            : TokenToolArgs[tool].TryGetValue(p.Name!, out var value) ? value
+            : p.DefaultValue).ToArray();
+        await (Task<string>)method.Invoke(NewTools(input), args)!;
+
+        seen.Should().ContainSingle("{0} makes one service call", tool)
+            .Which.Should().Be(cts.Token, "{0} hands the service the caller's token, not CancellationToken.None", tool);
+    }
 }

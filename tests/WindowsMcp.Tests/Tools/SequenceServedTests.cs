@@ -20,7 +20,7 @@ namespace WindowsMcp.Tests.Tools;
 public sealed class SequenceServedTests
 {
     private static readonly string[] Allowlist =
-        ["click", "type", "key", "shortcut", "scroll", "drag", "interact_element", "wait", "wait_for", "assert_element"];
+        ["click", "type", "key", "shortcut", "scroll", "drag", "interact_element", "wait", "wait_for", "assert_element", "focus", "switch_to_window"];   // P4-A appends focus and switch_to_window
 
     private static HashSet<string> AllBut(params string[] excluded) =>
         new(Hosting.DrivingToolsTests.WireNames().Except(excluded), StringComparer.Ordinal);

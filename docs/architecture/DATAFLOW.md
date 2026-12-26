@@ -48,6 +48,13 @@ to an unserved tool: `AddWindowsMcp` removed it from `McpServerOptions.ToolColle
 the SDK's unknown-tool error. The call-tool filter runs before that lookup, so it brackets only a
 *served* driving tool with the indicator.
 
+Inside the tool method, an acting tool (P4-A: one marked `[DesktopAction]` — every tool call that
+changes focus or the foreground, or injects input) first runs every argument refusal that needs
+no lookup, then awaits `IDesktopCoordinator.AcquireAsync(<wire name>, ct)` and holds the lease
+until it returns. Calls from different clients, on either transport, act one at a time in
+arrival order; a queued call that waits 30 s gets a "desktop is busy" `TimeoutException` with
+nothing performed. Observations take no lease.
+
 All tool methods follow the same shape:
 ```csharp
 [McpServerTool, Description("...")]
@@ -331,6 +338,10 @@ work is the parameter check and the result is the body's string untouched.
 ```
 1. MCP Request: click(element_id="el_7", observe="window", settle_ms=400)
 
+1a. P4: Observation.Validate + the tool's own value checks (CheckClick, CheckTarget, …)
+    — refused here at once, without waiting for the desktop
+1b. P4-A: IDesktopCoordinator.AcquireAsync("click", ct) — FIFO; held until the result returns
+
 2. Observation.PrepareAsync — before anything is sent
    ├─► observe ∈ none|foreground|window (any case)   else ArgumentException
    ├─► settle_ms ∈ 0..5000 (checked even for none)   else ArgumentException
@@ -348,7 +359,7 @@ work is the parameter check and the result is the body's string untouched.
                (throws → propagates; nothing is observed)
              → "{\"action\":\"click\",...}"
 
-4. Delay(settle_ms, ct)          — ct is the request's token for click and key, None otherwise
+4. Delay(settle_ms, ct)          — ct is the request's token (every acting tool since P4)
 
 5. IUIAutomationService.SnapshotAsync
      foreground: SnapshotRequest(Foreground, IncludePopups: true)
@@ -392,19 +403,34 @@ the pure `TypePlanner` (roadmap C8); `InputService` executes the plan against it
 Input:  text="report.txt", element_id="el_7", clear=true, press_enter=true, pace_ms=5
 
 Processing:
+  CheckType (caret; pace_ms 0..1000), CheckTarget   — refused before the lease (P4)
+  IDesktopCoordinator.AcquireAsync("type", ct)       — held for the whole call (P4-A)
   ResolveTargetAsync(…, "el_7") → (420, 260)   → ClickAsync(420, 260, Left, 1)
   TypePlanner.Plan("report.txt", TypeOptions(Clear:true, Idle, PressEnter:true, 5)):
     ├─► shortcut "ctrl+a"      (Clear)
     ├─► key      "backspace"   (Clear)
     ├─► text     "report.txt"  (< 200 chars → keys; a "\n" here would be key "enter")
     └─► key      "enter"       (PressEnter)
-  InputService.TypeAsync: each step on the sink, Task.Delay(PaceMs) between steps
+  InputService.TypeAsync: each step on the sink, Task.Delay(PaceMs, ct) between steps;
+    a text step types one character per SendInput, ct checked before each
 
-  A ≥ 200-character step with no control characters other than \n/\t becomes ONE paste step:
-    GetTextAsync() → previous  ·  SetTextAsync(text)  ·  shortcut "ctrl+v"
-    · 150 ms settle · SetTextAsync(previous)          → clipboardRestored: true
+  A ≥ 200-character step with no control characters other than \n/\t becomes ONE paste step
+  (P4, WMCP-04 — ClipboardService, two clipboard-open sessions):
+    BorrowForPaste(text)  [one OpenClipboard]
+      non-text formats                → null: typed by KeySteps instead, untouched
+      foreign exclusion markers       → "clipboard holds protected content; typed instead of pasting"
+      unreadable text / held open     → typed instead, clipboardNote says why
+      else save previous (to 1st NUL) · EmptyClipboard · set text + 3 exclusion markers
+           · read the sequence number  → lease
+    cancelled already?                → ReturnAfterPaste, no Ctrl+V, OperationCanceledException
+    shortcut "ctrl+v" · 150 ms settle (CancellationToken.None)
+    finally ReturnAfterPaste(lease)  [one OpenClipboard]
+      sequence moved by > 3, or no longer our text → left as is
+                                         → clipboardRestored: false, clipboardNote "…changed during the paste…"
+      else empty again / previous text + markers back → clipboardRestored: true
+    (not borrowed → method "keys", clipboardRestored: null)
 
-Output: {"typed":10,"method":"keys","clipboardRestored":null,
+Output: {"typed":10,"method":"keys","clipboardRestored":null,"clipboardNote":null,
          "x":420,"y":260,"elementId":"el_7","name":"File name"}
 ```
 
@@ -906,7 +932,14 @@ SequenceSteps.Parse(steps_json, served)  — parse (or unwrap a JSON string), 1.
   │                                S-1: a step naming a tool outside ToolFilterOptions.Served
   │                                is refused with its index (refusals list served tools only),
   │                                bind each step's args to the tool method's parameters with
-  │                                its defaults; any refusal → ArgumentException, nothing run
+  │                                its defaults, then (P4) check each step's values through the
+  │                                tool's own Check* methods; any refusal → ArgumentException
+  │                                naming steps_json[i], nothing run
+  │                                P4-A: built without window services → a focus or
+  │                                switch_to_window step is refused here too
+  ▼
+IDesktopCoordinator.AcquireAsync("sequence", ct)  — P4-A: one lease for the whole batch; each
+  │                                step's own acquisition is nested (same flow, same coordinator)
   ▼
 Observation.AroundAsync(observe, settle_ms, elementId: null)  — window refused, settle_ms 0..5000
   │
@@ -915,8 +948,10 @@ takeoversAtStart = indicator.TakeoverCount
 for each step:
   ct cancelled?                         → OperationCanceledException (the call ends)
   TakeoverPending or TakeoverCount moved → stoppedBy "takeover", failedIndex null, break
-  invoke InputTools.X / UIAutomationTools.X (the step's own method; ct where it takes one)
+  invoke InputTools.X / UIAutomationTools.X / WindowTools.X (the step's own method; ct where it takes one)
     throws (not the caller's cancel)    → ok:false, error (masked), stoppedBy "error", break
+                                          (focus/switch_to_window: error "activation failed for …: …")
+    focus/switch_to_window not Success:true → ok:false, stoppedBy that tool, "activation failed", break
     wait_for not Satisfied:true          → ok:false, stoppedBy "wait_for", break
     assert_element not "PASS"            → ok:false, stoppedBy "assert_element", break
     otherwise                           → ok:true, completed++
@@ -1019,7 +1054,7 @@ Host.CreateApplicationBuilder()     ← no args (WindowsMcpHost.BuildStdioHost);
         │
         ▼
 builder.Services.AddSingleton<IInputService, InputService>()
-  ...  (41 services + the ScreenshotOptions record from --screenshot-scale,
+  ...  (42 services, P4-A's IDesktopCoordinator first, + the ScreenshotOptions record from --screenshot-scale,
        --flash, --profile-snapshot and --screenshot-backend, the
        UiTreeOptions record from --max-tree-elements and --profile-snapshot,
        the TransportOptions record from --transport: Stateless over HTTP,
@@ -1044,6 +1079,7 @@ builder.Build()
   │  InputTools ← IInputService (InputService)      │
   │            ← IClipboardService (ClipboardSvc)  │
   │            ← IUIAutomationService (element_id) │
+  │            ← IDesktopCoordinator (P4-A lease)  │
   │                                                 │
   │  UIAutomationTools ← IUIAutomationService       │
   │                      (UIAutomationService)      │
@@ -1305,8 +1341,9 @@ Scrollable (1):
 |----------|----------|-------|
 | `WaitFor` | Polls immediately, then every `interval_ms` (default 500 ms, range 0-5000, 10 ms floor) up to `timeout_ms` (default 10 s, range 0-120000); the sleep is clamped to the remaining budget, and under 1 ms left ends the loop; an `Unavailable` snapshot ends a `text_exists`/`focused_element` wait at once (E-8) The general-purpose polling loop (`launch`'s window wait and `service` start/stop poll too); a failed poll is retried, and a timeout — every-poll-failed included — is a `WaitForResult` with `Satisfied:false`, never a throw (roadmap C4) |
 | `InputService` clicks | No delays: clicks are back-to-back `SendInput`; the cursor is placed with `SetCursorPos` and read back before any button event | A clamped (off-monitor) point throws rather than clicking elsewhere |
-| `InputService.TypeAsync` | `TypeOptions.PaceMs` (default 5 ms) between the steps of a typing plan, never after the last one; a paste waits 150 ms after `ctrl+v` before restoring the previous clipboard text | The settle only runs on the real simulator sink, so the unit tests do not pay it. The target reads the clipboard on its own schedule, which is what the settle covers |
-| `InputService.DragAsync(…, durationMs, steps)` | `durationMs / steps` between the interpolated moves (default 300 ms / 20 = 15 ms), including after the last one; `durationMs:0` moves without pausing | A drop target needs real motion, not a teleport; the button is released in a `finally`, so a cancelled drag never leaves it down |
+| `InputService.TypeAsync` | `TypeOptions.PaceMs` (default 5 ms; the tool accepts 0–1000) between the steps of a typing plan, never after the last one, and between the characters of a text step (an interruptible `ct.WaitHandle.WaitOne`); a paste waits 150 ms after `ctrl+v` before returning the clipboard, on `CancellationToken.None` | The target reads the clipboard on its own schedule, which is what the settle covers, so a cancel does not shorten it once Ctrl+V is out (P4). Every paste goes through the `SettleDelay` seam, which the unit tests replace. A keyed fallback for a clipboard that could not be borrowed is paced like keys mode, so a long text typed that way is slow |
+| `DesktopCoordinator.AcquireAsync` (P4-A) | A queued acting call waits for the holder, in arrival order, at most 30 s (`WaitBoundSeconds`) and no longer than its own token allows | Past the bound: a caller-facing `TimeoutException` naming the holder's action and how long it has run; nothing was performed. A `launch`, a `start_process` or a UAC-prompting program holds the lease for as long as it takes |
+| `InputService.DragAsync(…, durationMs, steps)` | `durationMs / steps` between the interpolated moves (default 300 ms / 20 = 15 ms), including after the last one (`Task.Delay(pause, ct)`, P4); `durationMs:0` moves without pausing | A drop target needs real motion, not a teleport; the button is released in a `finally`, so a cancelled drag never leaves it down. P4: a drag that did not reach its destination goes back to the origin and releases there if the origin still shows the top-level window it showed at button-down; otherwise (or if the check or the move fails) it sends Esc and releases where the pointer is (R1) |
 | `wait` (`InputTools`) | The only tool whose *job* is a delay: one `Task.Delay(seconds)` on the request's cancellation token, `seconds` in (0, 60] | Validated in the tool before the delay; outside the range is an `ArgumentException` naming it and pointing at `wait_for`. No process is spawned — it replaces `powershell("Start-Sleep")`, which paid a cold start and took the serialization gate |
 | `key` (`InputTools`, E-3) | `repeat:N` waits `RepeatPace` (5 ms) between presses, never after the last; `hold_ms:M` (0–10000) is one key-down, a `Delay` of M ms on the request's token, one key-up | Both delays go through the internal `InputTools.Delay` seam so the unit tests do not sleep. A cancelled hold still releases the key (on a non-cancellable token); a held key is not auto-repeated |
 | `observe` (`Observation`, E-5) | After the action of `click`, `type`, `key`, `shortcut`, `scroll`, `drag` or `interact_element` with `observe` other than `none`: one `Delay` of `settle_ms` (0–5000, default 250; 0 skips it), then one snapshot | Through the internal `Observation.Delay` seam so the unit tests do not sleep. Cancellable only on `click` and `key` (the request's token); the other five wait it out (parity D-40) |

@@ -61,8 +61,11 @@ internal static class TypePlanner
         return new TypePlan(paste ? "paste" : "keys", steps);
     }
 
-    /// <summary>Literal chunks with every newline (LF, CR or CRLF) as Enter and every tab as Tab.</summary>
-    private static IEnumerable<TypeStep> KeySteps(string text)
+    /// <summary>
+    /// Literal chunks with every newline (LF, CR or CRLF) as Enter and every tab as Tab. Also what a
+    /// paste that falls back to typing runs (review F5), so the fallback types like keys mode.
+    /// </summary>
+    internal static IEnumerable<TypeStep> KeySteps(string text)
     {
         var chunk = new System.Text.StringBuilder();
         for (int i = 0; i < text.Length; i++)

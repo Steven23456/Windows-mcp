@@ -12,9 +12,17 @@ public sealed class UIAutomationTools
 {
     private readonly IUIAutomationService _uia;
 
-    public UIAutomationTools(IUIAutomationService uia)
+    /// <summary>
+    /// P4-A: interact_element holds a lease from this for its whole call; every other tool here is
+    /// an observation and never takes one. DI passes the process-wide coordinator; direct
+    /// construction (tests) gets a private one.
+    /// </summary>
+    private readonly IDesktopCoordinator _desk;
+
+    public UIAutomationTools(IUIAutomationService uia, IDesktopCoordinator? coordinator = null)
     {
         _uia = uia;
+        _desk = coordinator ?? new Services.DesktopCoordinator();
         Observation = new Observation(uia);
     }
 
@@ -177,17 +185,26 @@ public sealed class UIAutomationTools
     }
 
     [McpServerTool(Title = "Interact with element", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Act on a UI element by id. action: click (InvokePattern, else SelectionItem, else Toggle, else a physical click at the element's centre), invoke, toggle, select (no value: select this item; value: pick the child item with that name in a combo/list), focus, type (value = text; a writable ValuePattern replaces the whole value, otherwise it is typed at the caret), expand / collapse (ExpandCollapsePattern: tree nodes, combo boxes, menus, collapsible panes; Detail is the state afterwards, or 'already Expanded'), set_value (a control with RangeValuePattern takes value = a number, '.' as the decimal point, and one outside the range is refused naming the minimum and maximum, which are the provider's numbers: a Win32 trackbar reports 0-100 percent of its own range; any other control gets value as text through a writable ValuePattern; Detail is the value the control shows afterwards, and a text write the control accepted but ignored, so that its value did not change, is refused; no focus call and no typing fallback, though a provider may bring the control's window forward), scroll_into_view (ScrollItemPattern, no pointer movement; where the control does not offer the pattern, an element already on screen succeeds with nothing done and any other gets an error that names the nearest scrollable container's id to pass to scroll). Returns {ElementId, Action, Method, Detail} saying which pattern or fallback fired and what the control shows afterwards; an unsupported pattern errors naming the pattern and the control, and a control that reports disabled is refused before anything is touched (scroll_into_view excepted)." + Observation.ToolNote)]
-    public Task<string> InteractElement(
+    [DesktopAction]
+    public async Task<string> InteractElement(
         [Description("Element ID from snapshot, find_element or get_state")] string element_id,
         [Description("click | invoke | toggle | select | focus | type | expand | collapse | set_value | scroll_into_view")] string action,
         [Description("Text for 'type'; child item name for 'select' (optional); for 'set_value' a number on a range control, otherwise the text to set. Must be empty for expand, collapse and scroll_into_view; ignored by the rest")] string? value = null,
         [Description(Observation.ObserveParameter)] string observe = "none",
-        [Description(Observation.SettleParameter)] int settle_ms = 250)
-        => Observation.AroundAsync(observe, settle_ms, element_id, CancellationToken.None, () => InteractElementCore(element_id, action, value));
-
-    private async Task<string> InteractElementCore(string element_id, string action, string? value)
+        [Description(Observation.SettleParameter)] int settle_ms = 250,
+        CancellationToken ct = default)
     {
-        var result = await _uia.InteractAsync(element_id, action, value);
+        // Review F7: every argument refusal before the wait for the desktop.
+        Observation.Validate(observe, settle_ms, element_id);
+        Services.UIAutomationService.CheckInteract(action, value);
+
+        using var lease = await _desk.AcquireAsync("interact_element", ct);
+        return await Observation.AroundAsync(observe, settle_ms, element_id, ct, () => InteractElementCore(element_id, action, value, ct));
+    }
+
+    private async Task<string> InteractElementCore(string element_id, string action, string? value, CancellationToken ct)
+    {
+        var result = await _uia.InteractAsync(element_id, action, value, ct);
         return JsonSerializer.Serialize(result);
     }
 

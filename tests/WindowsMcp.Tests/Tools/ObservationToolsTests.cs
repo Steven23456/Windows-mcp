@@ -54,7 +54,7 @@ public sealed class ObservationToolsTests
     private static readonly Dictionary<string, string> Baseline = new()
     {
         ["click"] = "{\"action\":\"click\",\"x\":120,\"y\":210,\"button\":\"left\",\"clicks\":1,\"elementId\":\"el_12\",\"name\":\"Save\",\"modifiers\":null}",
-        ["type"] = "{\"typed\":2,\"method\":\"keys\",\"clipboardRestored\":null,\"x\":120,\"y\":210,\"elementId\":\"el_12\",\"name\":\"Save\"}",
+        ["type"] = "{\"typed\":2,\"method\":\"keys\",\"clipboardRestored\":null,\"clipboardNote\":null,\"x\":120,\"y\":210,\"elementId\":\"el_12\",\"name\":\"Save\"}",
         ["key"] = "pressed enter",
         ["shortcut"] = "pressed ctrl+s",
         ["scroll"] = "{\"direction\":\"down\",\"amount\":3,\"x\":120,\"y\":210,\"target\":\"element\",\"shiftWheel\":false,\"elementId\":\"el_12\",\"name\":\"Save\"}",

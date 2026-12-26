@@ -314,11 +314,46 @@ presses, nudges past the system drag threshold, moves through interpolated point
 which is what file managers, canvases and browser drag-and-drop need to see.
 `type(text, element_id?, clear?, caret?, press_enter?)` does the whole field edit in one call:
 click the target, `clear` (Ctrl+A, Backspace), place the caret (`start`/`end`), type, press
-Enter. Newlines are typed as Enter and tabs as Tab; text of 200+ characters with no other control
-characters goes through the clipboard as one paste and the previous clipboard text is put back
-(the result's `method` says `keys` or `paste`). `key(key, repeat: 10)` presses a key up to 100
-times in one call (ten Down arrows), and `key(key, hold_ms: 2000)` holds a non-modifier key down
-for up to 10 s and then releases it; the two cannot be combined.
+Enter. Newlines are typed as Enter and tabs as Tab, `pace_ms` (0–1000, default 5) apart; text of
+200+ characters with no other control characters goes through the clipboard as one paste and the
+previous clipboard text is put back (the result's `method` says `keys` or `paste`). The paste
+borrows the clipboard only when it holds text or nothing: an image, a file list, rich text, text
+another application marked as protected (a password manager's) or text that cannot be read is
+left alone and the text is typed key by key instead, which is slower for long text. If anyone
+copies something while the paste is in flight, that newer value is kept and not overwritten.
+`clipboardRestored` is `true` or `false` after a paste and `null` when the clipboard was not
+borrowed, and `clipboardNote` says why it was not borrowed or not put back. `key(key, repeat: 10)`
+presses a key up to 100 times in one call (ten Down arrows), and `key(key, hold_ms: 2000)` holds a
+non-modifier key down for up to 10 s and then releases it; the two cannot be combined. `hover`
+dwells for at most 10 s (`duration_ms` 0–10000) and `scroll`'s `amount` is -100 to 100 notches.
+
+**Clipboard privacy.** The text a long `type` puts on the clipboard for its paste, and the
+previous text it puts back, carry the three Windows clipboard-history exclusion formats
+(`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0,
+`CanUploadToCloudClipboard` = 0), so neither is added to clipboard history (Win+V), synced to the
+cloud clipboard, or passed to clipboard monitors that honour the formats. Restoring your text this
+way also means a restore does not add it to history a second time. The `clipboard` tool's `set`
+does not add the markers.
+
+**Cancellation.** Cancelling an input call stops it at the next keystroke, notch or pointer move,
+and every key and mouse button it pressed is released. A drag that is cancelled before it reaches
+its destination goes back to its origin and lets go there, so nothing is dropped on the way —
+provided the window under the origin is still the one it started on. If another window is there
+now (or that cannot be checked), the drag does not go back: it sends `esc`, which ends a
+drag-and-drop whatever has the focus, and lets go where the pointer is; `esc` is also sent if the
+move back fails. A drag cancelled before its first move is a click at the origin. A long `type` cancelled before its Ctrl+V sends no
+paste; once Ctrl+V is out, the short settle and the clipboard's return always run.
+
+**One actor at a time.** Every call that changes focus or the foreground or sends input (`click`,
+`drag`, `hover`, `type`, `key`, `shortcut`, `scroll`, `multi_select`, `multi_edit`,
+`interact_element`, `file_dialog`, `focus`, `switch_to_window`, `launch`, `start_process`,
+`power_action`, the `window` actions that change a window, `clipboard` `set` and a whole
+`sequence`) holds the desktop for its whole run, so another client's input or focus change waits
+for it, in arrival order, on both transports. A call that waits more than 30 s fails with "the
+desktop is busy with another call (…); nothing was performed". Argument errors come back at once,
+without waiting. Read-only calls (`snapshot`, `screenshot`, `find_element`, `wait_for`, …) never
+wait. Nothing holds the desktop *between* calls: a `focus` in one call does not protect a `type`
+in the next, so put dependent steps in one `sequence`.
 
 `click`, `type`, `key`, `shortcut`, `scroll`, `drag` and `interact_element` take
 `observe: "none" | "foreground" | "window"` and `settle_ms` (0–5000, default 250). With
@@ -364,15 +399,19 @@ last and always releases it. Neither is atomic: they stop at the first failure a
 `sequence(steps_json, observe?, settle_ms?)` runs up to 20 UI steps in order in one call — a menu
 path, a wizard page, File → Save As → a name → Enter. `steps_json` is a JSON array (or a JSON
 string holding one) of `{"tool": name, "args": {...}}` steps; `tool` is one of `click`, `type`,
-`key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element`
-(exact, lower-case; nothing else can run in a sequence), and `args` are that tool's own arguments
-under their own names, with its defaults. A step may not carry `observe` or `settle_ms`: they
-belong to `sequence`. The whole array is validated before the first step runs — an unknown tool
-or argument, a missing required argument or a wrong JSON type (no coercion: `"5"` is not `5`) is
-refused naming `steps_json[i]`, with nothing done. Steps then run through the standalone tools'
-own code and stop at the first that throws (`stoppedBy: "error"`), a `wait_for` that is not
-`Satisfied` (`"wait_for"`) or an `assert_element` that is not `PASS` (`"assert_element"`); the
-steps before it were performed, so the batch is not atomic. If the person at the machine presses
+`key`, `shortcut`, `scroll`, `drag`, `interact_element`, `wait`, `wait_for`, `assert_element`,
+`focus`, `switch_to_window` (exact, lower-case; nothing else can run in a sequence), and `args`
+are that tool's own arguments under their own names, with its defaults. A step may not carry
+`observe` or `settle_ms`: they belong to `sequence`. The whole array is validated before the first
+step runs — an unknown tool or argument, a missing required argument, a wrong JSON type (no
+coercion: `"5"` is not `5`) or a value the tool itself would refuse (`pace_ms: 5000`, an unknown
+`direction`) is refused naming `steps_json[i]`, with nothing done. Steps then run through the
+standalone tools' own code and stop at the first that throws (`stoppedBy: "error"`), a `wait_for`
+that is not `Satisfied` (`"wait_for"`), an `assert_element` that is not `PASS`
+(`"assert_element"`), or a `focus` / `switch_to_window` whose window did not become the
+foreground (`"focus"` / `"switch_to_window"`, "activation failed"), so no later input lands in
+the wrong window; the steps before it were performed, so the batch is not atomic. The batch holds
+the desktop for its whole run (see "One actor at a time" above). If the person at the machine presses
 the takeover hotkey, the remaining steps are not run (`stoppedBy: "takeover"`, `failedIndex:
 null`) — the step in progress finishes first. The result is `{count, completed, results:[{index,
 tool, ok, result | error}], failedIndex, error, stoppedBy}`. No snapshot is taken between steps,
