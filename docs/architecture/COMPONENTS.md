@@ -349,8 +349,8 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `Scrape` | `(url?, query?, source = "http", summarize = false, max_chars = 100000, window?)` → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source:"http"` fetches the URL (http/https only, private address ranges rejected on the URL and on every redirect hop, DNS-rebinding aware) and converts the HTML to Markdown; `source:"dom"` reads the page already open in a Chromium browser — the `window` named, else the frontmost Chromium window in the A-1 inventory (Firefox is refused by name: no page document) — through one `SnapshotAsync(Window, …, UseDom:true)` (the picked window by its handle, `WindowHwnd`, so a same-titled window is never read instead; one that closed first is refused by its title), taking the first page that has a `DocumentId` and rendering it with `DomPage` (text plus one scroll hint). `Chars` is the size before `max_chars` cut it; `Truncated` covers that cut **and** a walk the element budget stopped early, whose `Note` names `--max-tree-elements`. `summarize:true` asks the client's model through MCP sampling (`ScrapeSummary` builds the request, 120 s bound): no capability, the stateless HTTP transport, blank text, no answer, or a failure returns the text with a `Note` saying which. Every refusal (`source`, `max_chars`, `url`/`window` against the source, `query` without `summarize`) names its parameter and runs before anything is fetched or walked. E-8: with `source:"dom"`, an `Unavailable` snapshot (the desktop cannot be read) is refused with the session note |
-| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional JSON headers and body; same http/https-only and private-range rejection, checked on every redirect hop (at most 10; an https→http or non-http(s) redirect is returned unfollowed), and a malformed `headers_json` is an `ArgumentException` naming the parameter |
+| `Scrape` | `(url?, query?, source = "http", summarize = false, max_chars = 100000, window?)` → JSON `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note, DownloadTruncated, BytesRead}`. `source:"http"` fetches the URL (http/https only, private address ranges rejected on the URL and on every redirect hop, DNS-rebinding aware), reads at most 8 MiB of HTML (P3: `DownloadTruncated` says the page was cut there, `BytesRead` how many bytes were read) and converts the HTML to Markdown; `source:"dom"` reads the page already open in a Chromium browser — the `window` named, else the frontmost Chromium window in the A-1 inventory (Firefox is refused by name: no page document) — through one `SnapshotAsync(Window, …, UseDom:true)` (the picked window by its handle, `WindowHwnd`, so a same-titled window is never read instead; one that closed first is refused by its title), taking the first page that has a `DocumentId` and rendering it with `DomPage` (text plus one scroll hint). `Chars` is the size before `max_chars` cut it; `Truncated` covers that cut **and** a walk the element budget stopped early, whose `Note` names `--max-tree-elements`. `summarize:true` asks the client's model through MCP sampling (`ScrapeSummary` builds the request, 120 s bound): no capability, the stateless HTTP transport, blank text, no answer, or a failure returns the text with a `Note` saying which. Every refusal (`source`, `max_chars`, `url`/`window` against the source, `query` without `summarize`) names its parameter and runs before anything is fetched or walked. E-8: with `source:"dom"`, an `Unavailable` snapshot (the desktop cannot be read) is refused with the session note |
+| `HttpRequest` | HTTP request (GET/POST/PUT/DELETE/PATCH) with optional JSON headers and body; same http/https-only and private-range rejection, checked on every redirect hop (at most 10; an https→http or non-http(s) redirect is returned unfollowed), and a malformed `headers_json` is an `ArgumentException` naming the parameter. P3: `max_bytes` (1 KiB–64 MiB, default 4 MiB, range-checked before anything is sent) bounds the body read; the JSON `{Status, Headers, Body, BodyTruncated, BytesRead}` says whether it was cut. The request's `CancellationToken` reaches `RequestAsync` |
 
 ---
 
@@ -416,7 +416,7 @@ normalisation the service's containment guards rely on, and a model has no reaso
 
 | Method | Description |
 |--------|-------------|
-| `Watch` | Live directory watching (`FileSystemWatcher`) with server-side buffering. `mode`: `start` (`path`, `filter` glob, `subdirs`; returns a session id) / `poll` (drain buffered created/changed/deleted/renamed events, `max` default 500) / `stop` / `list` (sessions with buffered/dropped counts). Events sit in a bounded ring (`EventRingBuffer`) between polls; oldest dropped when full |
+| `Watch` | Live directory watching (`FileSystemWatcher`) with server-side buffering. `mode`: `start` (`path`, `filter` glob, `subdirs`; returns a session id; refused past 32 open sessions) / `poll` (drain buffered created/changed/deleted/renamed events, a rename with `OldPath`, plus the synthetic `overflow`, `dropped` and `error` entries; `max` default 500, the leading `dropped` and a failed session's trailing `error` not counted against it; an unknown or stopped id is a `KeyNotFoundException`) / `stop` / `list` (open sessions, failed ones included, with `Status`, `Buffered`, `Dropped`, `Overflows`, `LastError`). Events sit in a bounded ring (`EventRingBuffer`) between polls; oldest dropped when full. See `WatchService` below |
 
 ---
 
@@ -470,10 +470,10 @@ Located in `src/WindowsMcp.Abstractions/`. Each interface is a separate file.
 | `IPowerService` | `ExecuteAsync(action)` — shutdown / reboot / logoff / lock / sleep / hibernate |
 | `INotificationService` | `ShowAsync(title, message, appId?)` → `NotificationResult` (C-4: in-process WinRT toast; `appId` null = the server's own id) |
 | `INetworkService` | `ListAdaptersAsync`, `ListPortsAsync`, `GetWifiAsync`, `DnsLookupAsync`, `PingAsync` |
-| `IWebService` | `ScrapeAsync(url, maxChars = 100000)` → `ScrapeResult` (C-5, replacing the string-returning overload; the scheme and private-address checks run first, `Chars` is the size before the cut), `RequestAsync(url, method, headers, body)` → `HttpResponseDto` |
+| `IWebService` | `ScrapeAsync(url, maxChars = 100000)` → `ScrapeResult` (C-5, replacing the string-returning overload; the scheme and private-address checks run first, `Chars` is the size before the cut), `RequestAsync(url, method, headers, body, maxBytes = 4 MiB, ct)` → `HttpResponseDto` (P3: the body read to `maxBytes`) |
 | `IIntegrityService` | `BaselineAsync`, `CheckAsync`, `GetBaseline`, `DefaultWatchList` |
 | `IUsnService` | `StatusAsync(volume)` → `UsnStatus`, `ReadAsync(volume, startUsn, max)` → `UsnReadResult` |
-| `IWatchService` | `Start(path, filter, subdirs)` → `WatchSession`, `Poll(id, max)` → `WatchEvent[]`, `Stop(id)`, `List()` |
+| `IWatchService` | `Start(path, filter, subdirs)` → `WatchSession`, `Poll(id, max)` → `WatchEvent[]` (P3: an unknown or stopped id is a `KeyNotFoundException`), `Stop(id)` → `bool`, `List()` |
 | `IAuthenticodeInspector` | `Inspect(path)` → `AuthenticodeInfo` (catalog-aware trust + signer) |
 | `ILspEnumerator` | `Enumerate()` → Winsock catalog providers |
 | `IShortcutResolver` | `ResolveTarget(lnk)` → `.lnk` target via IShellLink |
@@ -501,7 +501,7 @@ Located in `src/WindowsMcp.Abstractions/Models/` (one DTOs file per domain, 24 f
 | `SystemDtos.cs` | `WmiResultDto` |
 | `NetworkDtos.cs` | `NetworkAdapterDto`, `PortInfoDto`, `WifiInfoDto`, `PingResult` |
 | `FirewallDtos.cs` | `FirewallRuleDto` |
-| `WebDtos.cs` | `HttpResponseDto`, `ScrapeResult` (C-5: `Source` `http\|dom`, `Url` after redirects with any credentials stripped, `Title`, `Chars` before the cut, `Truncated`, `Content`, plus the trailing `Summarized`/`Model`/`Note`), `TransportOptions` (C-5: `Stateless`, with the `Stdio` instance a tool built without one assumes) |
+| `WebDtos.cs` | `HttpResponseDto` (`Status`, `Headers`, `Body`, and P3's `BodyTruncated`, `BytesRead`), `ScrapeResult` (C-5: `Source` `http\|dom`, `Url` after redirects with any credentials stripped, `Title`, `Chars` before the cut, `Truncated`, `Content`, plus the trailing `Summarized`/`Model`/`Note` and P3's `DownloadTruncated`/`BytesRead`), `TransportOptions` (C-5: `Stateless`, with the `Stdio` instance a tool built without one assumes) |
 | `DiskDtos.cs` | `DiskUsageEntry`, `FileTypeEntry`, `StaleFileEntry`, `ReclaimableSpace` |
 | `StorageDtos.cs` | `StorageHealthReport`, `PhysicalDiskInfo`, `DiskInfo`, `VolumeInfo`, `ReliabilityInfo`, `DiskEventInfo` |
 | `SecurityDtos.cs` | `AuthenticodeInfo`, `LspProviderDto`, `SecurityAuditDto`, `DefenderStatusDto`, `CertInfoDto` |
@@ -510,7 +510,7 @@ Located in `src/WindowsMcp.Abstractions/Models/` (one DTOs file per domain, 24 f
 | `StartupReportDtos.cs` | `StartupReportDto`, `StartupHeader` + one record per section (`RunEntry`, `StartupFolderEntry`, `StartupTaskEntry`, `StartupServiceEntry`, `HostsEntry`, `DnsEntry`, `LspProviderEntry`, `ShellExtensionEntry`, `ControlPanelAppletEntry`, `AccessibilityToolEntry`, `IfeoEntry`, `WinlogonHookEntry`, `AppInitDllEntry`, `ActiveSetupEntry`, `BrowserProxyEntry`, `TrustedZoneEntry`, `ProcessEntry`) |
 | `IntegrityDtos.cs` | `IntegrityItem`, `IntegrityBaseline`, `IntegrityChange`, `IntegrityCheckResult` |
 | `UsnDtos.cs` | `UsnStatus`, `UsnChange`, `UsnReadResult` |
-| `WatchDtos.cs` | `WatchSession`, `WatchEvent` |
+| `WatchDtos.cs` | `WatchSession` (`Id`, `Path`, `Filter`, `IncludeSubdirectories`, `Buffered`, `Dropped`, and P3's `Status` `ok\|degraded\|failed`, `Overflows`, `LastError`), `WatchEvent` (`Kind`, `Path`, `AtUtc`, and P3's `OldPath`, `Message`, `Count`) |
 | `ToolFilterDtos.cs` | `ToolFilterOptions` (S-1 / E-10: `Served`, the wire names this server serves as an `IReadOnlySet<string>?` — null when no filter option was given; registered by the host, read by `SequenceTools`) |
 | `ControlIndicatorDtos.cs` | `HotkeyChord` (S-11: `Modifiers` in `RegisterHotKey` flags — `ModAlt` 1, `ModControl` 2, `ModShift` 4, `ModWin` 8 — `Key` as a virtual-key code, `Display` such as `Ctrl+Alt+Shift+Backspace`; `Default`), `ControlIndicatorOptions` (`Enabled`, `Hotkey`, `Linger` — 5 s in `Default`), `TakeoverRecord` (`At`, wall-clock UTC, and `Hotkey`) |
 
@@ -645,14 +645,45 @@ Background PowerShell jobs (`powershell background:true` + the `job` tool):
   `BoundedTextBuffer.ReplaceAll` so `Tail`/`Length`/`TrimmedChars` stay consistent), and on read
   while a job is still running — `ClixmlStderr` drops a trailing partial document, so a mid-flush
   read still decodes the records that are complete. Stdout is never CLIXML and is left alone
-- Registry pattern mirrors `WatchService`: `Dictionary` + lock, sequential ids (`j1`, `j2`…),
-  forgiving unknown-id semantics
+- Registry pattern mirrors `WatchService`: `Dictionary` + lock, sequential ids (`j1`, `j2`…);
+  forgiving unknown-id semantics (`GetStatus`/`GetOutput` answer null, `Cancel` false), which
+  `watch poll` gave up in P3
 
 ### `BoundedTextBuffer`
 
 Thread-safe bounded text accumulator (lock + `StringBuilder`): keeps the most recent tail once
 capacity is exceeded and counts trimmed chars — the unit-testable core of job output capture
 (sibling of `EventRingBuffer`).
+
+### `WatchService` and `EventRingBuffer` — live watching, with its losses visible (P3)
+
+One `FileSystemWatcher` per session in a `Dictionary` + lock, ids `w1`, `w2`…, each feeding its own
+`EventRingBuffer` (2 000 events, oldest dropped when full):
+- **Admission (WMCP-12).** At most `DefaultMaxSessions` (32) sessions, failed ones included until
+  stopped. The watcher is built outside the lock and disposed when the check fails; the check and
+  the add are one lock, so parallel starts cannot pass the cap, and a failed start takes no slot.
+  The refusal is an `InvalidOperationException` naming the open ids and, separately, the failed
+  ones
+- **Watcher errors (WMCP-06, P3-X1).** `InternalBufferSize` is 64 KiB. The `Error` handler
+  classifies: `InternalBufferOverflowException` adds an `overflow` entry, counts `Overflows` and
+  sets `degraded` (from `ok` only), and the watcher keeps running; anything else (deleting the
+  watched directory or its parent raises `Win32Exception` "Access is denied") adds an `error`
+  entry, sets `failed` and `LastError`, and disposes the watcher. A second error after a failure is
+  ignored
+- **Moves.** Windows raises nothing when the watched directory is renamed or moved, so `Start`
+  opens the service's own handle on it (`CreateFileW`, `FILE_FLAG_BACKUP_SEMANTICS`, every share
+  mode) and records its `GetFinalPathNameByHandleW` path; `Poll` and `List` compare the current
+  final path with that one (ignoring case, so a junction or `subst` path is not a move) and fail
+  the session as for any other error. When the handle cannot be opened the check is skipped and the
+  watch still runs. `Stop`, `Dispose` and a failure release the handle
+- **`Poll`.** An unknown or stopped id is a `KeyNotFoundException` listing the open ids.
+  `EventRingBuffer.DrainReportingDrops(max, root)` drains up to `max` (`<= 0` → 500) under the
+  ring's lock and leads with one `dropped` entry (`Count` = drops since the last report) when the
+  ring dropped any, so each drop is reported once. A failed session's batch always ends with an
+  `error` entry, appended when the drained events hold none, so every later poll repeats it. A
+  batch can therefore be `max` + 2 long
+- **`List`** reads each session's `Status`, `Overflows` and `LastError` under the session's own
+  lock, beside the ring's `Count` and `Dropped` (now read under the ring's lock)
 
 ### `OutputPump`, `OwnedProcess`, `ProcessJob` — the P1 process lifecycle
 
@@ -853,6 +884,18 @@ infinite: the service follows redirects and enforces the budget itself:
   reports `Url` as the URL that answered after redirects with any user info stripped and every
   escape intact (`AbsoluteUri`), converts the HTML with `ReverseMarkdown`, and cuts to `maxChars`
   through `TextCap` — `Chars` is the length before the cut
+- **Bodies are read to a byte budget (P3, WMCP-07):** `ScrapeBudgetBytes` (8 MiB) for `scrape`,
+  `maxBytes` (`DefaultRequestBudgetBytes`, 4 MiB; the tool allows 1 KiB–64 MiB) for
+  `http_request`. `ReadBodyAsync` reads the stream into one private, never-pooled buffer that
+  starts at the declared length (or one 64 KiB chunk), doubles, and never grows past the budget
+  plus one byte — the extra byte tells "exactly the budget" from "more", so a `Content-Length`
+  past the budget is read to it, not refused. Every read goes through `WaitAsync(ct)`, so a stream
+  that ignores the token still ends with the fetch budget. Peak allocation is about 3× the budget
+  with a declared length and about 5× without one. `Decode` picks the `Content-Type` charset
+  (code pages registered, so `windows-1252` works), else a byte-order mark, else UTF-8; an unknown
+  or unusable charset, `utf-7` included, falls back. A cut body is decoded without flushing, so a
+  character the cut split is dropped, never U+FFFD. A body that ends before its `Content-Length`
+  (`ReadBodyOrEndedEarlyAsync`) is an `IOException` saying the response from the URL ended early
 - **Failures are answers, not faults:** for `scrape` **and** `http_request`, a refused connection
   or a name that does not resolve (and, for `scrape`, a 404) becomes an `InvalidOperationException`
   naming the URL, and the budget running out a `TimeoutException` naming the URL and the seconds

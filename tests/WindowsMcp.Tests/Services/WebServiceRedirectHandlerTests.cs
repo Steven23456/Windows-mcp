@@ -497,7 +497,7 @@ public class WebServiceRedirectHandlerTests
         });
         var svc = new WebService(NeverBlocked, handler);
 
-        Func<Task> act = () => svc.RequestAsync(Start, "POST", null, "{}", cts.Token);
+        Func<Task> act = () => svc.RequestAsync(Start, "POST", null, "{}", ct: cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
         handler.Sent.Should().ContainSingle();
@@ -1190,7 +1190,7 @@ public class WebServiceRedirectHandlerTests
     private static Func<Task> Call(WebService svc, string tool, string url, CancellationToken ct = default)
         => tool == "scrape"
             ? () => svc.ScrapeAsync(url, 100000, ct)
-            : () => svc.RequestAsync(url, "GET", null, null, ct);
+            : () => svc.RequestAsync(url, "GET", null, null, ct: ct);
 
     /// <summary>
     /// R1: the first URL's host takes longer to resolve than the whole fetch is allowed. The budget
@@ -1417,6 +1417,8 @@ public class WebServiceRedirectHandlerTests
         result.Status.Should().Be(status, "the redirect is the answer");
         result.Headers.Should().ContainKey("Location").WhoseValue.Should().Be(location);
         result.Body.Should().BeEmpty("the body of an unfollowed redirect is not read");
+        result.BytesRead.Should().Be(0, "P3: no body byte of an unfollowed redirect is read");
+        result.BodyTruncated.Should().BeFalse("nothing was read, so nothing was cut");
         content.Touched.Should().BeFalse("not one byte of it is asked for");
         content.Disposed.Should().BeTrue("the response is still disposed, releasing its connection");
         handler.Sent.Should().ContainSingle("the unfollowed hop is never requested");
@@ -1442,6 +1444,8 @@ public class WebServiceRedirectHandlerTests
 
         result.Status.Should().Be(302);
         result.Body.Should().Be("moved, but not saying where");
+        result.BytesRead.Should().Be("moved, but not saying where".Length, "P3: a body that is read is counted");
+        result.BodyTruncated.Should().BeFalse();
     }
 
     /// <summary>

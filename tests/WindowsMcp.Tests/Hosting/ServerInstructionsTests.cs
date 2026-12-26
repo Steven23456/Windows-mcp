@@ -404,14 +404,14 @@ public class ServerInstructionsTests
                     NoConfirmIn("http_request");
                     var web = new Mock<IWebService>();
                     web.Setup(s => s.RequestAsync(It.IsAny<string>(), It.IsAny<string>(),
-                            It.IsAny<IDictionary<string, string>?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                            It.IsAny<IDictionary<string, string>?>(), It.IsAny<string?>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
                         .ReturnsAsync(new HttpResponseDto(204, new Dictionary<string, string>(), ""));
                     var tools = new WebTools(web.Object, new Mock<IUIAutomationService>().Object, new Mock<IWindowService>().Object);
                     await tools.HttpRequest("https://example.test/items/1", method: "DELETE");
                     await tools.HttpRequest("https://example.test/items", method: "POST", body: "{\"name\":\"x\"}");
-                    web.Verify(s => s.RequestAsync("https://example.test/items/1", "DELETE", null, null, It.IsAny<CancellationToken>()), Times.Once,
+                    web.Verify(s => s.RequestAsync("https://example.test/items/1", "DELETE", null, null, It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Once,
                         "a mutating request goes out with no confirm");
-                    web.Verify(s => s.RequestAsync("https://example.test/items", "POST", null, "{\"name\":\"x\"}", It.IsAny<CancellationToken>()), Times.Once);
+                    web.Verify(s => s.RequestAsync("https://example.test/items", "POST", null, "{\"name\":\"x\"}", It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Once);
                     break;
                 }
 

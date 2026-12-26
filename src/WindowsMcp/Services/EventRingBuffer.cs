@@ -15,7 +15,14 @@ public sealed class EventRingBuffer
 
     public EventRingBuffer(int capacity = 2000) => _capacity = Math.Max(1, capacity);
 
-    public int Dropped { get; private set; }
+    private int _dropped;
+    private int _unreported;   // drops not yet reported by DrainReportingDrops
+
+    /// <summary>Every event dropped to the capacity since the buffer was made (read under the lock).</summary>
+    public int Dropped
+    {
+        get { lock (_lock) { return _dropped; } }
+    }
 
     public int Count
     {
@@ -29,9 +36,27 @@ public sealed class EventRingBuffer
             if (_queue.Count >= _capacity)
             {
                 _queue.Dequeue();
-                Dropped++;
+                _dropped++;
+                _unreported++;
             }
             _queue.Enqueue(e);
+        }
+    }
+
+    /// <summary>
+    /// P3 (WMCP-06): <see cref="Drain"/>, led by one synthetic <c>dropped</c> entry when events were
+    /// dropped since the last call, so a client learns it missed some - once, not on every poll.
+    /// The entry is not counted against <paramref name="max"/>.
+    /// </summary>
+    public WatchEvent[] DrainReportingDrops(int max, string root)
+    {
+        lock (_lock)
+        {
+            var events = Drain(max);
+            if (_unreported == 0) return events;
+            var dropped = new WatchEvent("dropped", root, DateTime.UtcNow, Count: _unreported);
+            _unreported = 0;
+            return [dropped, .. events];
         }
     }
 

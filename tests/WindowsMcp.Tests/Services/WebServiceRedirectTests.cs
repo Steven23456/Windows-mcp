@@ -434,7 +434,7 @@ public class WebServiceRedirectTests : IClassFixture<LocalHttpServerFixture>
         using var cts = new CancellationTokenSource();
         cts.CancelAfter(TimeSpan.FromMilliseconds(300));
 
-        Func<Task> act = () => svc.RequestAsync(RedirectTo("/slow"), "GET", null, null, cts.Token);
+        Func<Task> act = () => svc.RequestAsync(RedirectTo("/slow"), "GET", null, null, ct: cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
     }

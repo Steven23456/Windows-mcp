@@ -466,4 +466,83 @@ public class WebServiceScrapeTests : IClassFixture<LocalHttpServerFixture>
         probe.Stop();
         return port;
     }
+
+    // ---- P3 (WMCP-07): the download budget ----------------------------------------------------
+
+    private const long ScrapeBudget = 8L * 1024 * 1024;   // decision 1
+    private const long ReadChunk = 64 * 1024;
+
+    /// <summary>
+    /// A chunked page with no Content-Length and 20 MiB of HTML: <c>scrape</c> reads 8 MiB of it and
+    /// says the download was cut, separately from the output cut. The reader is measured directly on
+    /// the same endpoint: its own buffer's capacity (what it allocated) is budget+1. HTML parsing and
+    /// conversion are not measured here.
+    /// </summary>
+    [Fact]
+    public async Task Large_chunked_page_is_read_to_the_budget()
+    {
+        var url = _fixture.UrlFor($"/big?bytes={20L * 1024 * 1024}&chunked=1");
+
+        using (var client = new HttpClient())
+        using (var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
+        {
+            response.Content.Headers.ContentLength.Should().BeNull("the fixture sends this body chunked");
+            var stats = new BodyReadStats();
+
+            var (text, bytesRead, truncated) = await WebService.ReadBodyAsync(response, ScrapeBudget, CancellationToken.None, stats);
+
+            bytesRead.Should().Be(ScrapeBudget);
+            truncated.Should().BeTrue();
+            text.Should().Be(LocalHttpServerFixture.BigBody((int)ScrapeBudget));
+            stats.PeakBufferedBytes.Should().BeLessThanOrEqualTo(ScrapeBudget + ReadChunk);
+            // Review F2: PeakBufferedBytes is the buffer's capacity (what was allocated), not the bytes
+            // held: a chunked body of unknown length grows the buffer to its cap of budget+1, no further.
+            stats.PeakBufferedBytes.Should().Be(ScrapeBudget + 1, "the capacity is capped at budget+1, and a 20 MiB body fills it");
+        }
+
+        var result = await Service().ScrapeAsync(url);
+
+        result.DownloadTruncated.Should().BeTrue("20 MiB is past the 8 MiB scrape budget");
+        result.BytesRead.Should().Be(ScrapeBudget);
+        result.Truncated.Should().BeTrue("Truncated keeps its meaning: the Markdown was cut at max_chars (100 000)");
+    }
+
+    /// <summary>A page under the budget is read whole: no download cut, and BytesRead is its size in bytes.</summary>
+    [Fact]
+    public async Task Small_page_reports_its_bytes_and_no_download_cut()
+    {
+        const string page = "<html><head><title>One</title></head><body><p>One</p></body></html>";
+
+        var result = await Service().ScrapeAsync(_fixture.UrlFor("/one"));
+
+        result.DownloadTruncated.Should().BeFalse();
+        result.BytesRead.Should().Be(System.Text.Encoding.UTF8.GetByteCount(page));
+    }
+
+    /// <summary>
+    /// P3 GREEN: a page served as windows-1252 is decoded as windows-1252 end to end — the title and
+    /// the text carry é, ï, € and the curly quotes, not U+FFFD — and its bytes are counted.
+    /// </summary>
+    [Fact]
+    public async Task Windows_1252_page_is_decoded_end_to_end()
+    {
+        var result = await Service().ScrapeAsync(_fixture.UrlFor("/cp1252"));
+
+        result.Title.Should().Be("Café € 5");
+        result.Content.Should().Contain("naïve “quoted”");
+        result.Content.Should().NotContain("�");
+        result.BytesRead.Should().Be(LocalHttpServerFixture.Cp1252PageBytes.Length);
+        result.DownloadTruncated.Should().BeFalse();
+    }
+
+    /// <summary>The two cuts are independent: max_chars cut the text of a page the download read whole.</summary>
+    [Fact]
+    public async Task Output_cut_is_not_a_download_cut()
+    {
+        var result = await Service().ScrapeAsync(_fixture.UrlFor("/big?bytes=4000"), maxChars: 10);
+
+        result.Truncated.Should().BeTrue();
+        result.DownloadTruncated.Should().BeFalse();
+        result.BytesRead.Should().Be(4000);
+    }
 }

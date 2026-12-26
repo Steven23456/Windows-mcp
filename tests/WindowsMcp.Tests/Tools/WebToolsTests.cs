@@ -1251,7 +1251,7 @@ public class WebToolsTests
             Headers: new Dictionary<string, string> { ["Content-Type"] = "text/html" },
             Body: "<h1>Test</h1>");
         mockWeb
-            .Setup(s => s.RequestAsync("https://example.com", "GET", null, null, It.IsAny<CancellationToken>()))
+            .Setup(s => s.RequestAsync("https://example.com", "GET", null, null, It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(dto);
 
         var json = await Tools(mockWeb).HttpRequest("https://example.com", "GET");
@@ -1274,8 +1274,8 @@ public class WebToolsTests
         IDictionary<string, string>? forwarded = null;
         mockWeb.Setup(s => s.RequestAsync(
                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IDictionary<string, string>>(),
-                   It.IsAny<string>(), It.IsAny<CancellationToken>()))
-               .Callback((string _, string _, IDictionary<string, string>? h, string? _, CancellationToken _) => forwarded = h)
+                   It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+               .Callback((string _, string _, IDictionary<string, string>? h, string? _, long _, CancellationToken _) => forwarded = h)
                .ReturnsAsync(new HttpResponseDto(200, new Dictionary<string, string>(), "ok"));
 
         await Tools(mockWeb).HttpRequest(
@@ -1288,7 +1288,7 @@ public class WebToolsTests
         forwarded["X-Custom"].Should().Be("one two");
         mockWeb.Verify(s => s.RequestAsync(
             "https://example.com", "POST", It.IsAny<IDictionary<string, string>>(), "{\"a\":1}",
-            It.IsAny<CancellationToken>()), Times.Once);
+            It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -1302,12 +1302,12 @@ public class WebToolsTests
         var mockWeb = new Mock<IWebService>();
         mockWeb.Setup(s => s.RequestAsync(
                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IDictionary<string, string>>(),
-                   It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                   It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
                .ReturnsAsync(new HttpResponseDto(200, new Dictionary<string, string>(), "ok"));
 
         await Tools(mockWeb).HttpRequest("https://example.com");
 
-        mockWeb.Verify(s => s.RequestAsync("https://example.com", "GET", null, null, It.IsAny<CancellationToken>()),
+        mockWeb.Verify(s => s.RequestAsync("https://example.com", "GET", null, null, It.IsAny<long>(), It.IsAny<CancellationToken>()),
             Times.Once, "GET is the documented default method and no headers means none");
     }
 
@@ -1335,7 +1335,7 @@ public class WebToolsTests
         thrown.And.ParamName.Should().Be("headers_json");
         mockWeb.Verify(s => s.RequestAsync(
                 It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IDictionary<string, string>>(),
-                It.IsAny<string>(), It.IsAny<CancellationToken>()),
+                It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()),
             Times.Never, "nothing goes on the wire once the headers the caller asked for cannot be read");
     }
 
@@ -1352,15 +1352,15 @@ public class WebToolsTests
         IDictionary<string, string>? forwarded = null;
         mockWeb.Setup(s => s.RequestAsync(
                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IDictionary<string, string>>(),
-                   It.IsAny<string>(), It.IsAny<CancellationToken>()))
-               .Callback((string _, string _, IDictionary<string, string>? h, string? _, CancellationToken _) => forwarded = h)
+                   It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+               .Callback((string _, string _, IDictionary<string, string>? h, string? _, long _, CancellationToken _) => forwarded = h)
                .ReturnsAsync(new HttpResponseDto(200, new Dictionary<string, string>(), "ok"));
 
         await Tools(mockWeb).HttpRequest("https://example.com", "GET", headers_json: "{}");
 
         mockWeb.Verify(s => s.RequestAsync(
                 "https://example.com", "GET", It.IsAny<IDictionary<string, string>>(), null,
-                It.IsAny<CancellationToken>()),
+                It.IsAny<long>(), It.IsAny<CancellationToken>()),
             Times.Once, "an empty object is readable: the request still goes out");
         forwarded.Should().NotBeNull(
             "an empty map says 'the caller sent no header'; null says 'the caller sent no headers_json'")
@@ -1406,6 +1406,151 @@ public class WebToolsTests
         description.Should().ContainEquivalentOf("private address", "every hop is checked, not just the URL given");
         description.Should().MatchRegex("(?i)https down to\\s+http", "a downgrade comes back unfollowed");
         description.Should().Contain("Proxy-Authorization").And.Contain("Authorization").And.Contain("Cookie");
+    }
+
+    // ---- P3 (WMCP-07): http_request's byte budget and cancellation -----------------------------
+
+    private static Mock<IWebService> RequestWeb(HttpResponseDto? dto = null)
+    {
+        var web = new Mock<IWebService>();
+        web.Setup(s => s.RequestAsync(
+               It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IDictionary<string, string>>(),
+               It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+           .ReturnsAsync(dto ?? new HttpResponseDto(200, new Dictionary<string, string>(), "ok"));
+        return web;
+    }
+
+    private static string DescriptionOf(string method)
+        => typeof(WebTools).GetMethod(method)!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), inherit: false)
+            .Cast<System.ComponentModel.DescriptionAttribute>().Single().Description;
+
+    /// <summary>
+    /// <c>max_bytes</c> outside 1 KiB to 64 MiB (decision 1) is the caller's to fix: an
+    /// ArgumentException naming the parameter and the range, before anything is sent.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(1023)]
+    [InlineData(64 * 1024 * 1024 + 1)]
+    [InlineData(int.MaxValue)]
+    public async Task Max_bytes_is_range_checked(int maxBytes)
+    {
+        var web = RequestWeb();
+
+        Func<Task> act = () => Tools(web).HttpRequest("https://example.com", max_bytes: maxBytes);
+
+        var thrown = await act.Should().ThrowAsync<ArgumentException>();
+        thrown.Which.ParamName.Should().Be("max_bytes");
+        thrown.Which.Message.Should().Contain("max_bytes");
+        thrown.Which.Message.Should().MatchRegex("(1024|1 ?KiB)", "the message names the bottom of the range");
+        thrown.Which.Message.Should().MatchRegex("(67108864|64 ?MiB)", "and the top");
+        web.VerifyNoOtherCalls();
+    }
+
+    /// <summary>The ends of the range are inside it, and the value reaches the service as given.</summary>
+    [Theory]
+    [InlineData(1024)]
+    [InlineData(64 * 1024 * 1024)]
+    [InlineData(123_456)]
+    public async Task Max_bytes_inside_the_range_reaches_the_service(int maxBytes)
+    {
+        var web = RequestWeb();
+
+        await Tools(web).HttpRequest("https://example.com", max_bytes: maxBytes);
+
+        web.Verify(s => s.RequestAsync("https://example.com", "GET", null, null, (long)maxBytes, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    /// <summary>With no max_bytes the tool asks for 4 MiB (decision 1).</summary>
+    [Fact]
+    public async Task Http_request_default_budget_is_4_MiB()
+    {
+        var web = RequestWeb();
+
+        await Tools(web).HttpRequest("https://example.com");
+
+        web.Verify(s => s.RequestAsync("https://example.com", "GET", null, null, 4L * 1024 * 1024, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    /// <summary>
+    /// A cancelled <c>http_request</c> stops reading: the tool hands the service a token that the
+    /// caller's cancellation reaches. Before P3 it passed none, so a cancelled call read on.
+    /// </summary>
+    [Fact]
+    public async Task Http_request_passes_its_cancellation_token()
+    {
+        CancellationToken seen = default;
+        var web = new Mock<IWebService>();
+        web.Setup(s => s.RequestAsync(
+               It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IDictionary<string, string>>(),
+               It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+           .Callback((string _, string _, IDictionary<string, string>? _, string? _, long _, CancellationToken t) => seen = t)
+           .ReturnsAsync(new HttpResponseDto(200, new Dictionary<string, string>(), "ok"));
+        using var cts = new CancellationTokenSource();
+
+        await Tools(web).HttpRequest("https://example.com", ct: cts.Token);
+
+        seen.CanBeCanceled.Should().BeTrue("the service must get a token the caller can cancel, not CancellationToken.None");
+        cts.Cancel();
+        seen.IsCancellationRequested.Should().BeTrue("the caller's cancellation reaches the token the service reads with");
+    }
+
+    /// <summary>The service's budget fields reach the caller in the JSON (pass-through; the shape is the DTO's).</summary>
+    [Fact]
+    public async Task Http_request_json_reports_the_body_cut_and_bytes_read()
+    {
+        var web = RequestWeb(new HttpResponseDto(200, new Dictionary<string, string>(), "x", BodyTruncated: true, BytesRead: 4194304));
+
+        var json = Json(await Tools(web).HttpRequest("https://example.com"));
+
+        json.GetProperty("BodyTruncated").GetBoolean().Should().BeTrue();
+        json.GetProperty("BytesRead").GetInt64().Should().Be(4194304);
+    }
+
+    /// <summary>
+    /// P3 GREEN: scrape's JSON carries the service's DownloadTruncated and BytesRead — and a summary,
+    /// which replaces the Content, keeps them (they describe the download, not the text).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Scrape_json_reports_the_download_cut_and_bytes_read(bool summarize)
+    {
+        var web = Web(new ScrapeResult("http", "https://example.test/", "Example", 9, false, "page text",
+            DownloadTruncated: true, BytesRead: 8L * 1024 * 1024));
+
+        var json = Json(await Scrape(Tools(web), WithSampling(), url: "https://example.test/", summarize: summarize));
+
+        json.GetProperty("DownloadTruncated").GetBoolean().Should().BeTrue();
+        json.GetProperty("BytesRead").GetInt64().Should().Be(8L * 1024 * 1024);
+        json.GetProperty("Summarized").GetBoolean().Should().Be(summarize);
+    }
+
+    /// <summary>The budget is visible to the caller before the call: the description names it and the field that reports a cut.</summary>
+    [Fact]
+    public void HttpRequest_description_states_the_byte_budget()
+    {
+        var description = DescriptionOf(nameof(WebTools.HttpRequest));
+
+        description.Should().Contain("max_bytes");
+        description.Should().MatchRegex("(4 ?MiB|4194304)");
+        description.Should().Contain("BodyTruncated");
+        description.Should().Contain("BytesRead");
+    }
+
+    /// <summary>scrape's 8 MiB download cut is distinct from its max_chars cut, and the description says which field reports which.</summary>
+    [Fact]
+    public void Scrape_description_states_the_download_budget()
+    {
+        var description = DescriptionOf(nameof(WebTools.Scrape));
+
+        description.Should().MatchRegex("(8 ?MiB|8388608)");
+        description.Should().Contain("DownloadTruncated");
+        description.Should().Contain("BytesRead");
     }
 }
 #pragma warning restore MCP9005

@@ -1,6 +1,9 @@
 namespace WindowsMcp.Abstractions.Models;
 
-public record HttpResponseDto(int Status, IDictionary<string, string> Headers, string Body);
+// BodyTruncated: the body was
+// cut at the byte budget (max_bytes); BytesRead: the body bytes read, at most the budget.
+public record HttpResponseDto(int Status, IDictionary<string, string> Headers, string Body,
+    bool BodyTruncated = false, long BytesRead = 0);
 
 /// <summary>
 /// C-5: the one fact about the transport a tool needs — whether the server keeps a session with
@@ -40,4 +43,9 @@ public record ScrapeResult(
     string Content,
     bool Summarized = false,
     string? Model = null,
-    string? Note = null);
+    string? Note = null,
+    // DownloadTruncated: the
+    // HTML was cut at the 8 MiB download budget (distinct from Truncated, the max_chars cut);
+    // BytesRead: the body bytes read.
+    bool DownloadTruncated = false,
+    long BytesRead = 0);

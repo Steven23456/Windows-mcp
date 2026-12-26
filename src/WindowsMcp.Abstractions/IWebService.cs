@@ -11,5 +11,8 @@ public interface IWebService
     /// the cut and <c>Truncated</c> says it was cut. Replaces the string-returning overload.
     /// </summary>
     Task<ScrapeResult> ScrapeAsync(string url, int maxChars = 100000, CancellationToken ct = default);
-    Task<HttpResponseDto> RequestAsync(string url, string method, IDictionary<string, string>? headers, string? body, CancellationToken ct = default);
+    // maxBytes: the body byte
+    // budget (decision 1: 4 MiB by default).
+    Task<HttpResponseDto> RequestAsync(string url, string method, IDictionary<string, string>? headers, string? body,
+        long maxBytes = 4 * 1024 * 1024, CancellationToken ct = default);
 }

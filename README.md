@@ -604,9 +604,11 @@ never the command). At most 8 jobs run at once, counting jobs still starting; a 
 during shutdown is refused with `The server is shutting down; …`.
 
 `scrape(url?, query?, source?, summarize?, max_chars?, window?)` returns
-`{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source: "http"`
-(the default) fetches `url` and converts the HTML to markdown, reporting the URL it ended up at
-after any redirect; `source: "dom"` reads the page already open in a Chromium browser (Edge,
+`{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note, DownloadTruncated,
+BytesRead}`. `source: "http"` (the default) fetches `url` and converts the HTML to markdown,
+reporting the URL it ended up at after any redirect; it reads at most 8 MiB of HTML, and
+`DownloadTruncated` says a larger page was cut there (`BytesRead` is how much was read);
+`source: "dom"` reads the page already open in a Chromium browser (Edge,
 Chrome, Brave, Opera, Vivaldi — not Firefox, which exposes no page to UI Automation): the window
 named by `window`, else the frontmost one, ending with a scroll hint saying whether there is more
 of the page above or below. `Chars` is the size before `max_chars` (default 100 000, max
@@ -614,6 +616,22 @@ of the page above or below. `Chars` is the size before `max_chars` (default 100 
 stopped early — `Note` then names `--max-tree-elements`. `summarize: true` hands the text to
 *your* client's model through MCP sampling, with `query` as the question to answer from it, and
 falls back to the plain text with a `Note` whenever the client cannot or will not answer.
+
+`http_request(url, method?, headers_json?, body?, max_bytes?)` reads the response body up to
+`max_bytes` (default 4 MiB, 1 KiB–64 MiB) and returns `{Status, Headers, Body, BodyTruncated,
+BytesRead}`; `BodyTruncated` says the body was longer and was cut there. Both web tools decode the
+body by its `charset`, then a byte-order mark, then UTF-8, and a body that ends before its
+`Content-Length` is an error, not a short answer.
+
+`watch(mode, path?, filter?, subdirs?, id?, max?)` buffers a directory's events between `poll`s.
+At most 32 sessions are open at once (a failed one counts until it is stopped), and `poll` of an
+unknown or stopped id is an error listing the open ids. Besides `created`/`changed`/`deleted`/
+`renamed` (with `OldPath`), `poll` can return `overflow` (the watcher missed events; it keeps
+running), one leading `dropped` with a `Count` (the ring dropped events since the last poll) and
+`error` (the watcher failed, for example because the directory was deleted, renamed or moved;
+every later poll repeats it). After `overflow` or `dropped`, rescan the directory; after `error`,
+stop the session. `list` shows each session's `Status` (`ok`, `degraded`, `failed`), `Buffered`,
+`Dropped`, `Overflows` and `LastError`.
 
 Every tool also carries MCP annotations — a title plus `readOnlyHint`, `destructiveHint`,
 `idempotentHint` and `openWorldHint` — so a client can auto-approve reads and confirm the
@@ -668,7 +686,8 @@ is requested, so a public page cannot redirect the fetch onto a private address;
 redirects are followed. A redirect from https down to http, or to another scheme, is refused by
 `scrape` and returned unfollowed (the 3xx and its `Location`) by `http_request`, which also never
 re-sends `Authorization`/`Proxy-Authorization` on a redirect or a `Cookie` to another origin.
-One 100 s budget covers a whole fetch, every hop and the body included.
+One 100 s budget covers a whole fetch, every hop and the body included, and the body itself is
+read to a byte budget (8 MiB for `scrape`, `max_bytes` for `http_request`), never held whole.
 
 ## Performance notes
 
