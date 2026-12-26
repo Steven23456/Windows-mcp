@@ -41,6 +41,11 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <!-- P1: the pipe-holding fixture (P1-X1, P8-C), run by the process-lifecycle tests. -->
+  <ItemGroup>
+    <None Include="Assets\pipe-holding-fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!-- WebApplication / IServer / IServerAddressesFeature for HttpTransportTests. -->
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

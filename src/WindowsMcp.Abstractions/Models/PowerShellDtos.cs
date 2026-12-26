@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace WindowsMcp.Abstractions.Models;
 
 /// <param name="TimedOut">
@@ -20,4 +22,9 @@ public record PSResult(
     string[] Errors,
     bool TimedOut = false,
     long StdoutTrimmedChars = 0,
-    long StderrTrimmedChars = 0);
+    long StderrTrimmedChars = 0,
+    // P1: omitted from the JSON at their defaults (additive; see docs/plans/P1-process-lifecycle.md).
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutputIncomplete = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ChildrenLeftRunning = 0,
+    string? CallId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ProcessOwnership = null);

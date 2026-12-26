@@ -15,14 +15,18 @@ public sealed class JobTools
     [McpServerTool(Title = "Background job", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false), Description(
         "Manage background PowerShell jobs started via powershell background:true. " +
         "mode: status (one job's state/pid/exit code), output (buffered stdout/stderr; tail limits " +
-        "to the last N chars per stream), cancel (kill a running job's process tree), " +
+        "to the last N chars per stream), cancel (kill every process a running job owns), " +
         "list (all retained jobs). " +
         "id: job id like 'j1' (status/output/cancel). " +
-        "Jobs run concurrently outside the foreground PowerShell gate: max 8 running (new starts " +
+        "Jobs run concurrently outside the foreground PowerShell gate: max 8 running or starting (new starts " +
         "are rejected when full), 60-min per-job backstop (state becomes timedOut), output bounded " +
         "at ~1 MB per stream (oldest chars trimmed; Trimmed counters report how much), and the ~32 " +
         "most recent finished jobs are retained before eviction. Unknown ids return found:false / " +
-        "cancelled:false rather than erroring.")]
+        "cancelled:false rather than erroring. A finished job may carry OutputIncomplete:true (a " +
+        "process it started still held the output open; output waits at most 2 s after the job's " +
+        "script exits) and ChildrenLeftRunning:N (processes it left running on purpose; ChildrenLeftRunning " +
+        "is not counted when ProcessOwnership is treeKill; cancel " +
+        "and the backstop kill every process the job owns, a normal exit never does).")]
     public string Job(
         [Description("Mode: status, output, cancel, list")] string mode,
         [Description("Job id (status/output/cancel modes)")] string? id = null,

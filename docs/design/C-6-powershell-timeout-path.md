@@ -8,6 +8,13 @@ PowerShell set green including the timeout rows; two review rounds — see CHANG
 **Effort:** ~3 h plus the real-process `Integration` runs (a `powershell.exe` cold start is
 15–75 s under Defender).
 
+> **Later change (P1, 0.7.5).** [Plan P1](../plans/P1-process-lifecycle.md) replaced this note's
+> `Pump`, `HarvestAsync` and `HarvestGrace` with the shared `Services/OutputPump.cs`, which drains
+> **every** exit path (not only the timeout) for at most 2 s and then discards, and replaced the
+> tree kill with a per-call Win32 job object (`ProcessJob`, `OwnedProcess`).
+> `PowerShellServiceHarvestTests` was removed; R3's rows live in `OutputPumpTests` and the
+> `DrainRaces` tests. The text below is the C-6 design as it shipped.
+
 ## Problem
 
 `powershell(command)` has one clock: the service's 15-minute execution backstop, which
@@ -147,7 +154,9 @@ spelling it could think of, `Environment.SetEnvironmentVariable` on a 100 000-ch
   true of the bytes; the diagnosis has to be on stdout.
 - **The harvest grace cannot be provoked from a real process.** A grandchild that inherits the
   pipe is inside the tree-kill snapshot, and one created outside the tree does not inherit it;
-  the branch is pinned at the unit level (R3) on hand-made tasks instead.
+  the branch is pinned at the unit level (R3) on hand-made tasks instead. (P1's experiment P1-X1
+  later provoked it: a `start /b` grandchild whose parent has exited holds the pipe and escapes the
+  tree kill. That fixture is now `tests/WindowsMcp.Tests/Assets/pipe-holding-fixture.ps1`.)
 - **Two overloads on `IPowerShellService`, two backstop behaviours.** Every other caller (disk,
   storage, security, firewall, network, audio, file streams …) keeps the one-argument overload
   and the backstop only; on a backstop expiry it now throws a caller-facing `TimeoutException`

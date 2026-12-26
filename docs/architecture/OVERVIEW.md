@@ -184,12 +184,12 @@ the result, never an error.
 ### Shell Tool (`ShellTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the child tree and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting |
+| `Powershell` | Execute a PowerShell command; returns stdout, stderr, exit code and the trimmed-character counts. Emits MCP progress heartbeats on long foreground calls; `timeout_seconds` (1–900) bounds one call — expiry kills the call's processes and returns `TimedOut: true` with the partial stdout — and `background: true` starts a job (see `JobTools`) instead of waiting. Each call runs in its own Win32 job object (killed with the server); output waits at most 2 s after the script exits (`OutputIncomplete`), and processes the script left running are reported (`ChildrenLeftRunning`), not killed |
 
 ### Job Tool (`JobTools` — 1 tool)
 | Tool | Purpose |
 |------|---------|
-| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate, with bounded output capture and a per-job backstop |
+| `Job` | Manage background PowerShell jobs (`status`/`output`/`cancel`/`list`): jobs run concurrently outside the foreground PowerShell gate (at most 8 running or starting), each in its own job object, with bounded output capture, a 2 s output drain after the exit and a per-job backstop |
 
 ### Registry Tools (`RegistryTools` — 3 tools)
 | Tool | Purpose |

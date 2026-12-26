@@ -40,7 +40,13 @@ public sealed class ShellTools
         "poll with the 'job' tool (status|output|cancel|list). To bound one call instead, pass " +
         "timeout_seconds (1-900): on expiry the child tree is killed and the result comes back " +
         "with TimedOut:true, ExitCode:-1 and whatever stdout the script wrote before it hung, " +
-        "rather than an error. timeout_seconds cannot be combined with background:true.")]
+        "rather than an error. timeout_seconds cannot be combined with background:true. " +
+        "OutputIncomplete:true means a process the command started still held the output open " +
+        "when the call ended (output waits at most 2 s after the script exits); it is not a " +
+        "failure. ChildrenLeftRunning:N means the script exited and left N processes running; " +
+        "they are left running on purpose (see the process tool), not killed by the server. " +
+        "ProcessOwnership:\"treeKill\" means the job object was unavailable for this call; ChildrenLeftRunning " +
+        "is then not counted, so a missing count does not mean none were left.")]
     public async Task<string> Powershell(
         [Description("PowerShell command or script to execute")] string command,
         IProgress<ProgressNotificationValue> progress,

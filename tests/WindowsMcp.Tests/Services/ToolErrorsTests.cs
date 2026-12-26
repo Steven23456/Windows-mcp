@@ -282,6 +282,13 @@ public class ToolErrorsTests
             "a command-line parse failure, reported by Program before any tool exists - never on a tool path"),
         new("WindowsMcp.Hosting.HotkeyParser", typeof(WindowsMcp.Hosting.OptionsException),
             "a --hotkey option parse failure, reported by Program before any tool exists - never on a tool path"),
+        new("WindowsMcp.Services.ProcessJob.Create", typeof(System.ComponentModel.Win32Exception),
+            "P1: CreateJobObject / KILL_ON_JOB_CLOSE failing is a fault, never a refusal, and never reaches a caller - " +
+            "OwnedProcess.Start catches it, logs the Win32 error once and runs the call in tree-kill mode " +
+            "(PowerShellServiceTests.Job_object_failure_falls_back_to_tree_kill)"),
+        new("WindowsMcp.Services.ProcessJob.SetLimitFlags", typeof(System.ComponentModel.Win32Exception),
+            "P1: SetInformationJobObject failing is a fault; its two callers contain it - Create (above) and Detach, " +
+            "which catches it and keeps the job handle open rather than close it with KILL_ON_JOB_CLOSE still set"),
     ];
 
     /// <summary>
@@ -358,6 +365,10 @@ public class ToolErrorsTests
     [InlineData("WindowsMcp.Services.Win32PowerNative.ExitWindows", false)]                 // same type, another method
     [InlineData("WindowsMcp.Services.PowerService.ExecuteAsync", false)]                     // the R15 refusals
     [InlineData("WindowsMcp.Services.PowerService+<>c.<ExecuteAsync>b__0_0", false)]
+    [InlineData("WindowsMcp.Services.ProcessJob.Create", true)]                              // P1: contained by OwnedProcess.Start
+    [InlineData("WindowsMcp.Services.ProcessJob.SetLimitFlags", true)]                       // P1: contained by Create / Detach
+    [InlineData("WindowsMcp.Services.ProcessJob.Assign", false)]                             // same type, another method
+    [InlineData("WindowsMcp.Services.OwnedProcess.Start", false)]
     public void A_Win32Exception_exemption_covers_its_one_site_and_nothing_else(string site, bool covered)
     {
         MaskedOnPurpose.Any(e => e.Exception == typeof(System.ComponentModel.Win32Exception) && e.Covers(site))

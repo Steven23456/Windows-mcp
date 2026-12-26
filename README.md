@@ -560,6 +560,19 @@ parameter cannot be combined with `background: true` — a job runs until it fin
 recent tail kept, as a job's output already was; `StdoutTrimmedChars`/`StderrTrimmedChars` say how
 much was dropped.
 
+Every `powershell` call and background job runs in its own Win32 job object, so a timeout,
+`job(cancel)`, server shutdown or the server's own death — even a hard kill — ends every process
+the script started that is still attached, including one whose parent has already exited. A
+script's explicit `CREATE_BREAKAWAY_FROM_JOB` still leaves the job. A normal exit never kills
+anything: processes the script left running (an MSBuild node, a dev server) are detached and
+counted in `ChildrenLeftRunning`, and output waits at most 2 s after the script exits —
+`OutputIncomplete: true` means one of them still held stdout or stderr open. When the job object
+is unavailable the call falls back to the old tree kill and says `ProcessOwnership: "treeKill"`
+(the count is then not taken). Each result carries a `CallId` (`ps-<n>`) that matches one
+`WindowsMcp.Timing` record on stderr (`queueMs`, `execMs`, `drainMs`, `cleanupMs`, `outcome`;
+never the command). At most 8 jobs run at once, counting jobs still starting; a call or job start
+during shutdown is refused with `The server is shutting down; …`.
+
 `scrape(url?, query?, source?, summarize?, max_chars?, window?)` returns
 `{Source, Url, Title, Chars, Truncated, Content, Summarized, Model, Note}`. `source: "http"`
 (the default) fetches `url` and converts the HTML to markdown, reporting the URL it ended up at
