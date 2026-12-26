@@ -213,6 +213,6 @@ P1 (steps 0 to 4), P2 (steps 0, 1 and 3), P4 (step 3 and acceptance 4), P7 (step
 P8 (steps 5 and 6). The Windows behaviour the P2 and P7 designs rely on (deny-write opens detecting
 writers and mapped views; COM's per-user lookup for elevated tasks and 32-bit registrations) is
 gated on experiments P2-X3 and P7-X1, not asserted. The
-[index](../plans/README.md) lists the two proposed decisions, 12 and 13, which Steve will confirm.
+[index](../plans/README.md) lists the two new decisions, 12 and 13, which Steve confirmed as proposed on 2026-12-16.
 
 — Claude

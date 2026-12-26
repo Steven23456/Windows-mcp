@@ -217,6 +217,24 @@ internal static class WindowsMcpHost
     }
 
     /// <summary>
+    /// H-3 (P6 step 5): builds (does not run) the stdio host - what <c>Program.RunStdioAsync</c> does
+    /// minus the console encoding and <c>RunAsync</c>. Mirrors <see cref="BuildHttpApp"/>.
+    /// </summary>
+    public static IHost BuildStdioHost(ServerOptions options, Action<IServiceCollection>? configureServices = null)
+    {
+        // No args: ServerOptions.Parse is the only command-line reader, as for HTTP, so a stray
+        // "--Logging:..." argument cannot reconfigure the host behind the options parser's back.
+        var builder = Host.CreateApplicationBuilder();
+        ConfigureStderrLogging(builder.Logging, http: false);
+
+        builder.AddWindowsMcp(options)
+            .WithStdioServerTransport();
+
+        configureServices?.Invoke(builder.Services);
+        return builder.Build();
+    }
+
+    /// <summary>
     /// Builds (does not run) the HTTP host: Kestrel on <c>bind:port</c>, HTTP/1.1 only, TLS when
     /// <paramref name="cert"/> is given, the bearer gate when an API key is configured, and the
     /// stateless Streamable HTTP transport at <see cref="McpPath"/>. Separated from

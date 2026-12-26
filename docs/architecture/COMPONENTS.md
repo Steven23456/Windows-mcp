@@ -9,7 +9,7 @@ This document provides detailed documentation for each component in the Windows-
 ## Program.cs — Host and DI Entry Point
 
 ### Purpose
-Parses the command line (`Hosting/ServerOptions`, with `WINDOWSMCP_*` env fallbacks) and starts the MCP server over stdio (default) or Streamable HTTP (`--transport http`, built by `Hosting/WindowsMcpHost.BuildHttpApp`). The service registrations and MCP wiring both transports share live in `Hosting/WindowsMcpHost.AddWindowsMcp`.
+Parses the command line (`Hosting/ServerOptions`, with `WINDOWSMCP_*` env fallbacks) and starts the MCP server over stdio (default) or Streamable HTTP (`--transport http`, built by `Hosting/WindowsMcpHost.BuildHttpApp`; the stdio host is built by `BuildStdioHost`). The service registrations and MCP wiring both transports share live in `Hosting/WindowsMcpHost.AddWindowsMcp`.
 
 ### Location
 `src/WindowsMcp/Program.cs`
@@ -39,25 +39,31 @@ public static async Task<int> Main(string[] args)
     //    line overrides as a unit), one "Windows-mcp: tool filter: serving N of 71 tools
     //    (chosen by …)" line on stderr — never stdout
     if (options.ToolFilterSummary() is { } toolFilter) Console.Error.WriteLine($"Windows-mcp: {toolFilter}");
-    return options.IsHttp ? await RunHttpAsync(options) : await RunStdioAsync(args, options);
+    return options.IsHttp ? await RunHttpAsync(options) : await RunStdioAsync(options);
 }
 
-static async Task<int> RunStdioAsync(string[] args, ServerOptions options)
+static async Task<int> RunStdioAsync(ServerOptions options)
 {
     // Force UTF-8 to prevent JSON-RPC response buffering on Windows (cp1252 default)
     Console.OutputEncoding = System.Text.Encoding.UTF8;
     Console.InputEncoding  = System.Text.Encoding.UTF8;
 
-    var builder = Host.CreateApplicationBuilder(args);
-    WindowsMcpHost.ConfigureStderrLogging(builder.Logging, http: false);
-    builder.AddWindowsMcp(options)      // Hosting/WindowsMcpHost: all singletons + AddMcpServer(ServerInfo, ServerInstructions)
-        .WithStdioServerTransport();    //   + call-tool filter (ToolErrors; S-11's indicator bracket
-                                        //   and takeover note) + WithToolsFromAssembly()
-                                        //   + (S-1, filtered only) a PostConfigure that drops every
-                                        //   unserved tool from McpServerOptions.ToolCollection
-    await builder.Build().RunAsync();
+    // H-3: the same seam StdioHostTests builds without running
+    await WindowsMcpHost.BuildStdioHost(options).RunAsync();
     return 0;
 }
+
+// Hosting/WindowsMcpHost.BuildStdioHost(options, configureServices = null)
+var builder = Host.CreateApplicationBuilder();    // no args: ServerOptions.Parse is the only
+                                                  //   command-line reader, as for HTTP
+WindowsMcpHost.ConfigureStderrLogging(builder.Logging, http: false);
+builder.AddWindowsMcp(options)      // Hosting/WindowsMcpHost: all singletons + AddMcpServer(ServerInfo, ServerInstructions)
+    .WithStdioServerTransport();    //   + call-tool filter (ToolErrors; S-11's indicator bracket
+                                    //   and takeover note) + WithToolsFromAssembly()
+                                    //   + (S-1, filtered only) a PostConfigure that drops every
+                                    //   unserved tool from McpServerOptions.ToolCollection
+configureServices?.Invoke(builder.Services);      // tests' overrides, after AddWindowsMcp
+return builder.Build();
 
 static async Task<int> RunHttpAsync(ServerOptions options)
 {
@@ -858,14 +864,16 @@ C-4 — toasts in-process, no PowerShell cold start and no serialization gate:
 | `ModelContextProtocol` | 2.4.1 | MCP SDK — stdio transport, `[McpServerTool]` discovery, request filters |
 | `ModelContextProtocol.AspNetCore` | 2.4.1 (lockstep) | Streamable HTTP transport (`WithHttpTransport`, `MapMcp`) on Kestrel via the `Microsoft.AspNetCore.App` framework reference |
 | `FlaUI.UIA3` | 5.0.0 | Windows UI Automation API (UIA3 COM wrapper) |
-| `H.InputSimulator` | 1.* | `SendInput`-based keyboard and mouse simulation |
+| `H.InputSimulator` | 1.5.0 | `SendInput`-based keyboard and mouse simulation |
 | `SkiaSharp` | 4.159.0 | Screenshot capture, image encode/decode |
-| `Microsoft.Windows.CsWin32` | 0.3.* (`PrivateAssets=all`) | Source-generated P/Invoke for Win32 APIs (DPI, AUMID, `SetCursorPos`, `VkKeyScan`, etc.) |
+| `Microsoft.Windows.CsWin32` | 0.3.371 (`PrivateAssets=all`) | Source-generated P/Invoke for Win32 APIs (DPI, AUMID, `SetCursorPos`, `VkKeyScan`, etc.) |
 | `Microsoft.Extensions.Hosting` | shared framework | Generic Host, DI container, configuration (no `PackageReference`; comes with the runtime / `Microsoft.AspNetCore.App`) |
 | `ReverseMarkdown` | 6.4.1 | HTML → Markdown conversion for `Scrape` tool; its transitive `AngleSharp` parser also supplies the document title and the nesting-depth measurement `WebService` bounds the conversion with |
 | `TaskScheduler` | 2.12.2 | Windows Task Scheduler COM automation |
-| `TextCopy` | 6.* | Cross-platform clipboard read/write |
-| `System.ServiceProcess.ServiceController` | 10.* | Windows service control (`service` tool) |
+| `TextCopy` | 6.2.1 | Cross-platform clipboard read/write |
+| `System.ServiceProcess.ServiceController` | 10.0.16 | Windows service control (`service` tool) |
 | `System.Diagnostics.EventLog` | shared framework | Windows Event Log querying (no `PackageReference`; provided by the `net10.0-windows` framework) |
-| `System.Drawing.Common` | 10.* | GDI+ image support (legacy compat) |
-| `System.Management` | 10.* | WMI query execution (`ManagementObjectSearcher`) |
+| `System.Drawing.Common` | 10.0.16 | GDI+ image support (legacy compat) |
+| `System.Management` | 10.0.16 | WMI query execution (`ManagementObjectSearcher`) |
+
+Every version is an exact pin (WMCP-11), and each project commits a `packages.lock.json` (`RestorePackagesWithLockFile` in `Directory.Build.props`); `scripts/build-release.ps1` restores with `RestoreLockedMode=true`, and `dotnet restore Windows-mcp.slnx --locked-mode` checks the tree. A package update moves the pin and the lock file in one change.

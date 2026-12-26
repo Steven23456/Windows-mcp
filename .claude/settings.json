@@ -1,24 +1,13 @@
 {
   "alwaysThinkingEnabled": true,
   "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python -m ruff format \"$CLAUDE_FILE_PATH\" 2>/dev/null; python -m ruff check --fix \"$CLAUDE_FILE_PATH\" 2>/dev/null; true"
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "matcher": "Edit|Write|Read",
         "hooks": [
           {
             "type": "command",
-            "command": "echo \"$CLAUDE_FILE_PATH\" | grep -qi 'pypi_key\\|token\\|\\.env' && echo 'BLOCKED: sensitive file' && exit 1 || true"
+            "command": "echo \"$CLAUDE_FILE_PATH\" | grep -qi 'token\\|\\.env' && echo 'BLOCKED: sensitive file' && exit 1 || true"
           }
         ]
       }

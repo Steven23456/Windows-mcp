@@ -958,7 +958,7 @@ calls them any more.
 ## DI Resolution Flow at Startup
 
 ```
-Host.CreateApplicationBuilder(args)
+Host.CreateApplicationBuilder()     ← no args (WindowsMcpHost.BuildStdioHost); HTTP: WebApplication.CreateBuilder()
         │
         ▼
 builder.Services.AddSingleton<IInputService, InputService>()

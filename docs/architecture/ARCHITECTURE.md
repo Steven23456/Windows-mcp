@@ -77,7 +77,7 @@ Windows-MCP follows a four-layer architecture built on .NET 10 with dependency i
 The MCP SDK (`ModelContextProtocol.Server`) handles all protocol concerns:
 
 - **Transport** — selected by `Hosting/ServerOptions` from the command line (`WINDOWSMCP_*` env fallbacks):
-  - **stdio** (default, no arguments): `WithStdioServerTransport()` — JSON-RPC on stdin/stdout, for hosts that spawn the exe.
+  - **stdio** (default, no arguments): `WithStdioServerTransport()` — JSON-RPC on stdin/stdout, for hosts that spawn the exe. Built by `Hosting/WindowsMcpHost.BuildStdioHost` (H-3), which creates the generic host with **no args**, as the HTTP host is created, so `ServerOptions.Parse` is the only command-line reader on both transports; `StdioHostTests` drives it without starting it.
   - **Streamable HTTP** (`--transport http`): `WithHttpTransport(o => o.Stateless = true)` + `MapMcp("/mcp")` on Kestrel, built by `Hosting/WindowsMcpHost.BuildHttpApp`. `--port`/`--bind` choose the endpoint, `--cert-thumbprint` (resolved by `Hosting/CertificateLocator`) makes it HTTPS-only, and `--api-key` installs a constant-time bearer gate ahead of every route. Stateless so a restart stays invisible to clients — the one tool that would use a session, `scrape(summarize:true)`'s sampling request, is told so by the `TransportOptions` record and returns the page text with a note instead (C-5).
 - **Tool Discovery**: `WithToolsFromAssembly()` — discovers all `[McpServerTool]` methods, registering them with their parameter schemas automatically
 - **Server Info**: `ServerInfo = new() { Name = "Windows-mcp", Version = Program.ServerVersion }` — the version comes from `<Version>` in `Directory.Build.props`
@@ -262,8 +262,8 @@ public static IMcpServerBuilder AddWindowsMcp(this IHostApplicationBuilder build
     return builder.Services.AddMcpServer(...).WithRequestFilters(...).WithToolsFromAssembly(...);
 }
 
-// Program.cs — stdio
-var builder = Host.CreateApplicationBuilder(args);
+// Program.cs — stdio (WindowsMcpHost.BuildStdioHost)
+var builder = Host.CreateApplicationBuilder();   // no args: ServerOptions.Parse reads the command line
 builder.AddWindowsMcp(options).WithStdioServerTransport();
 await builder.Build().RunAsync();
 

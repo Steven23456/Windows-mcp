@@ -1090,6 +1090,25 @@
   digest) is pending credential provisioning. Design survived two adversarial review rounds
   (Claude-opus + cross-model Gemini/OpenAI), which caught and fixed a workflow script-injection and
   a rename bypass before merge.
+- **Reproducible restores: every package pinned, a committed lock file per project** (WMCP-11,
+  plan P6; version 0.7.4). The floating ranges are gone: `H.InputSimulator` 1.5.0,
+  `Microsoft.Windows.CsWin32` 0.3.371, `System.Drawing.Common` / `System.Management` /
+  `System.ServiceProcess.ServiceController` 10.0.16, `TextCopy` 6.2.1 and, in the test project,
+  `Moq` 4.21.0. `Directory.Build.props` sets `RestorePackagesWithLockFile`, so each project has a
+  committed `packages.lock.json`, and gives the two `src` projects `RuntimeIdentifiers=win-x64`
+  plus `EnableSingleFileAnalyzer`, so a plain build and the release publish restore the same graph
+  (the test project, never published, keeps the plain shape). `scripts/build-release.ps1` adds
+  `-p:RestoreLockedMode=true`; `dotnet restore Windows-mcp.slnx --locked-mode` is the check. A
+  package update is now a deliberate change that moves the pin and the lock file together.
+- **`WindowsMcpHost.BuildStdioHost` — a testable seam for the stdio host** (H-3, plan P6). It
+  builds (never runs) what `Program.RunStdioAsync` used to build inline, mirroring
+  `BuildHttpApp`; `RunStdioAsync` now only sets the console encoding and runs it.
+  `Hosting/StdioHostTests` covers the parsed options reaching the services, the tool filter
+  matching the HTTP host, the stdio transport registered but not started, stderr-only logging,
+  and the test-bin (and, when current, `bundle/`) exe honouring `--toolset` over real stdio.
+- **README "From a clone"** (H-2, plan P6, decision 10: document only). A clone has no binaries,
+  so the plugin's `Windows-mcp` entry stays disconnected until `.\scripts\build-release.ps1` (or
+  `.\build.ps1`) has created `bundle/WindowsMcp.exe`; the section says so. No release assets.
 
 ### Changed
 
@@ -1523,9 +1542,26 @@
   rather than kept alongside: two solution files in the root make a bare `dotnet build` fail with
   `MSB1011`. CI (`ci.yml`) and `ServerInfoTests.RepoRoot()` (which located the repo by the `.sln`)
   now look for the `.slnx`.
+- **The stdio host no longer reads the command line** (H-3, plan P6). `Program.RunStdioAsync`
+  passed `args` to `Host.CreateApplicationBuilder(args)`, so a stray `--Logging:...` or other
+  configuration-style argument could reconfigure the host behind `ServerOptions`. The builder is
+  now created with no arguments (in `WindowsMcpHost.BuildStdioHost`), as the HTTP host already
+  was: `ServerOptions.Parse` is the only command-line reader on both transports.
+- **Version 0.7.4** (`Directory.Build.props` and `.claude-plugin/plugin.json`).
+- `todo.md` now points at `docs/plans/README.md` (P1 to P8) for the open review findings and the
+  remaining items; the plugin-delivery, `ruff`-hook and stdio-seam entries closed with P6, and the
+  two `startup_report` items moved to P7.
 
 ### Removed
 
+- **The Python-era `ruff` PostToolUse hook** (H-1, plan P6, decision 11). `.claude/settings.json`
+  ran `ruff format` / `ruff check` on every Edit and Write — a process spawned per edit that did
+  nothing to a `.cs` file. The PreToolUse sensitive-file guard drops its `pypi_key` pattern and
+  keeps `token` and `.env`.
+- **The binaries tracked under `scripts/dist/`** (H-4, plan P6, decision 9: `WindowsMcp.exe`,
+  `aspnetcorev2_inprocess.dll`, `libSkiaSharp.dll`) are untracked and the folder is in
+  `.gitignore`. History is not rewritten. The release exe is `bundle/WindowsMcp.exe`, also
+  gitignored.
 - **The Node dev utilities under `tools/`** (`create-dependency-graph`, `chunking-for-files`,
   `compress-for-context`). They predate the C# rewrite, nothing in the build, tests, scripts or
   docs used them, and their output was already removed on 2026-09-04; their three npm lockfiles

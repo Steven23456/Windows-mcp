@@ -16,7 +16,8 @@ dotnet publish (Join-Path $repo 'src/WindowsMcp') -c Release -o $bundle -r win-x
     -p:PublishSingleFile=true `
     -p:EnableCompressionInSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=none
+    -p:DebugType=none `
+    -p:RestoreLockedMode=true
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # libSkiaSharp.pdb is a native asset of the SkiaSharp package and survives every publish flag
