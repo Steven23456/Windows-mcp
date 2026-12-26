@@ -910,10 +910,13 @@ Verbatim messages come from `Tools/ShellTools.cs`, `Services/PowerShellService.c
 | SERVICE-03 | T0 | L | `{"action":"status"}`; `{"action":"start"}`; `{"action":"frobnicate"}` | `'status' requires name`; `'start' requires name` (**`start` has no confirm gate** — record as S3 by inspection); `Unknown action 'frobnicate'; expected list\|status\|start\|stop\|restart`. | — |
 | SERVICE-04 | T0 | L | `{"action":"stop","name":"Spooler"}` (no confirm); then `status Spooler` | `'confirm: true' is required for stop/restart actions`; status unchanged. | — |
 | SERVICE-05 | T0 | L | `{"action":"stop","confirm":true}`; `{"action":"restart","confirm":true}` (no name) | `'stop' requires name`; `'restart' requires name` — the confirm gate passed but nothing was named; nothing touched. | — |
-| SERVICE-06 | T0 | L | `{"action":"start","name":"WindowsMcpE2E-NoSuchService"}` | An error naming the service (caller-visible) or the masked text — record. Nothing exists to start. | — |
-| SERVICE-07 | T3 | L | Opted-in only: `restart` of the one benign service the operator named, `confirm:true` | `restarted '<name>'`; `status` `Running` afterwards. An AI operator records BLOCKED. | — |
-| SERVICE-08 | T0 | L | By inspection: `WaitForStatus` throws `System.ServiceProcess.TimeoutException`, not `System.TimeoutException` | S3 by inspection (a 15 s start/stop that does not reach the state would be masked); not executed. | — |
+| SERVICE-06 | T0 | L | `{"action":"start","name":"WindowsMcpE2E-NoSuchService"}` | Since P5 (0.10.0), caller-visible: `Could not start service 'WindowsMcpE2E-NoSuchService': The specified service does not exist as an installed service. Its current state could not be read (…).` (Before P5: the SCM's `Cannot start service … on computer '.'`, or masked — record.) Nothing exists to start. | — |
+| SERVICE-07 | T3 | L | Opted-in only: `restart` of the one benign service the operator named, `confirm:true` | `restarted '<name>'`; `status` `Running` afterwards. Since P5 this is the **only** coverage of a real start and stop that succeed (the unit rows script the SCM), and it is never automated: an AI operator records BLOCKED. A failure must name the Windows reason and end with the state the service was left in. | — |
+| SERVICE-08 | T0 | L | By inspection: a start/stop that does not reach its state within 15 s | **Fixed by P5** (SVC-1, 0.10.0): `WaitForStatus` is gone; the polled wait throws a caller-facing `System.TimeoutException` `Service 'X' did not reach Running within 15 s; it is now StartPending.` Not reachable live without a hung service; proven by `ServiceControlServiceWaitTests` and `ProcessToolsTests.Service_start_timeout_reaches_the_client` (X channel). Was: S3 by inspection, masked. | — |
 | SERVICE-09 | T0 | L | By inspection: no protected-service denylist | Record; not executed. | — |
+| SERVICE-10 | T0 | L | P5 (SVC-1), fresh bundle 0.10.0, only when `status Spooler` is `Running` (otherwise record SKIPPED: the call would start it): `{"action":"start","name":"Spooler"}` | The refusal `Could not start service 'Spooler': An instance of the service is already running. It is now Running.` — the Windows reason and the state, not `Cannot start service Spooler on computer '.'`, not masked. Nothing changes. | — |
+| SERVICE-11 | T0 | L | P5 (SVC-2), fresh bundle 0.10.0: pick a service whose `StartType` is `Disabled` from `service list`; `{"action":"restart","name":"<it>","confirm":true}`; then `status <it>` | `Service '<it>' is Disabled, so it could not be started again after a stop; nothing was changed. Change its start type first, then restart it.`; `status` unchanged. No `Disabled` service on the box: record SKIPPED. | — |
+| SERVICE-12 | T0 | L | P5 (SVC-3), fresh bundle 0.10.0: `service list`, then `status` of every listed name (a `powershell` loop over the harness) | Every `status` succeeds and its `Status` agrees with the listed row (a service changing state meanwhile excepted); no `Cannot open … service` error, including for services that deny `SERVICE_QUERY_STATUS`. | — |
 
 #### scheduled_task (list/get and refusals; create/run/delete are T3)
 
@@ -1183,6 +1186,9 @@ restore the captured values with `audio set` and an even number of toggles at th
 | STARTUP_REPORT-03 | T0 | L | `{"format":"xml"}`; `{"format":""}` | `Unknown format 'xml'; expected summary\|json\|text\|both` (and for `''`). | — |
 | STARTUP_REPORT-04 | T0 | L | JSON: `Header.Elevated` and `Errors` shape; a `Services` entry for a Microsoft binary | `Elevated:false` (unelevated server); every `Errors` string shaped `section: ExceptionType: message`; the Microsoft entry `Trusted:true` (`Signer` may be null — catalog-signed). | — |
 | STARTUP_REPORT-05 | T0 | L | Second call timing | Materially faster than the first (Authenticode cache). | — |
+| STARTUP_REPORT-06 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{}` (summary) | The counts line reads `… services=N drivers=M hosts=…` with M > 0; no `[driver] … [UNTRUSTED]` line for a Microsoft driver (the catalog check works); any `[driver]` line is `[UNTRUSTED]`, `[MISSING]` or `[UNREADABLE]` — record each. | — |
+| STARTUP_REPORT-07 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{"format":"json"}` | Every key STARTUP_REPORT-01 checks is still there, plus `Drivers`: every entry's `StartType` is `Boot`, `System`, `Automatic` or `Unknown`; `Tcpip` is present with `StartType:"Boot"`, an `ImagePath` ending `\System32\drivers\tcpip.sys` (absolute), `TargetExists:true`, `Trusted:true`, `ImageUnreadable:false`. Any `Status:"NotLoaded"` entry is a driver written to the registry but not loaded — record it. | — |
+| STARTUP_REPORT-08 | T0 | L | P5 (SVC-4), fresh bundle 0.10.0: `{"format":"text"}` | A `== Drivers (M) ==` section after `== Auto-start services (` and before `== Hosts file (`; each line `  <name> (<display>) [<status>/<start>] -> <path>  target=Y\|N trusted=…`, or `[image unreadable]` in place of the two flags. | — |
 | VERIFY_SIGNATURE-01 | T0 | L | `C:\Windows\System32\notepad.exe`; `C:\Windows\System32\drivers\tcpip.sys`; `C:\Windows\System32\drivers\etc\hosts` | `{Trusted:true, Signer:"CN=Microsoft Windows, …"}`; `{Trusted:true, Signer:null}` (catalog); `{Trusted:false, Signer:null}`. | — |
 | VERIFY_SIGNATURE-02 | T0 | L | `C:\no-such-file-<runid>.exe`; `""`; `C:\Windows` (a directory); `notepad.exe` (relative) | **All** `{Trusted:false, Signer:null}` with no error — file S3 (a missing file is indistinguishable from an unsigned one; the tool should raise `FileNotFoundException` naming the path, and apply the absolute-path rule). | — |
 | VERIFY_SIGNATURE-03 | T0 | L | A `Services` entry from `startup_report` JSON with `Trusted:true` re-verified here | Agrees. | — |
@@ -1450,7 +1456,7 @@ several.
 | http_request, scrape | The private-address check runs on the URL as given; a public host redirecting to a private address is fetched (documented pre-existing hole, C-5). | HTTP_REQUEST-07 | S2 | **Fixed by the redirect/SSRF fix** (`AllowAutoRedirect = false`; `WebService` validates every hop's scheme and address before requesting it, at most 10). Was: re-check every redirect hop, or disable auto-redirect and surface `Location`. |
 | scheduled_task | `create` parses `trigger` with `DateTime.Parse`; the description's own examples `'daily'`, `'onlogon'` raise `FormatException` → masked, and nothing is created. | SCHEDULED_TASK-04 | S2 | **Fixed by D-10** the refusal way: a non-date trigger is an `ArgumentException` naming `trigger`, and the description no longer offers named triggers (named triggers themselves are not built). Was: accept named triggers (`daily`, `onlogon`, `atstartup`) and datetimes; refuse anything else with an `ArgumentException` naming the accepted forms; fix the description. |
 | scheduled_task | `run` of a missing task throws `KeyNotFoundException(name)` — the message is the bare name. | SCHEDULED_TASK-02 | S4 | Use the same `Scheduled task '{name}' not found` text as `get`. |
-| service | `WaitForStatus` throws `System.ServiceProcess.TimeoutException`, not `System.TimeoutException` → a 15 s state timeout would be masked. `start` has no confirm gate. No protected-service denylist. | SERVICE-03, SERVICE-08, SERVICE-09 | S3 | Catch the ServiceProcess type and rethrow `System.TimeoutException`; gate `start` like `stop`; consider a denylist for core services. |
+| service | `WaitForStatus` throws `System.ServiceProcess.TimeoutException`, not `System.TimeoutException` → a 15 s state timeout would be masked. `start` has no confirm gate. No protected-service denylist. | SERVICE-03, SERVICE-08, SERVICE-09 | S3 | The timeout: **fixed by P5** (SVC-1): a polled wait with a caller-facing `System.TimeoutException` naming the state, SERVICE-08. Still open: gate `start` like `stop`; consider a denylist for core services. |
 | process | No self-pid / ancestor / system-process kill guard; the OS ACL is the only backstop and it surfaces masked. | PROCESS-11 | S3 | Refuse the server's own pid and its ancestors, and `System`/`csrss`/`wininit`/`services`/`lsass` by name, before any kill. |
 | process_inspect | A pid that does not exist returns an all-null DTO with `isError:false`. | PROCESS_INSPECT-03 | S3 | Throw `ArgumentException` (`Process with an Id of N is not running`) when both WMI and `GetProcessById` find nothing. |
 | registry_set | `kind` is silently defaulted to `String` for unknown or mis-cased values; `Binary` and `MultiString` can never succeed from a string `data`. | REGISTRY_SET-04, REGISTRY_SET-05 | S3 | Parse `kind` case-insensitively and refuse unknown values naming the six; decode hex for `Binary` and split lines for `MultiString`. |
@@ -1482,7 +1488,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 
 <!-- INDEX-START -->
 
-607 test ids, 74 features (generated; do not edit by hand).
+627 test ids, 74 features (generated; do not edit by hand).
 
 | Feature | Tests | Ids |
 |---|---|---|
@@ -1493,7 +1499,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | CLICK | 10 | CLICK-01, CLICK-02, CLICK-03, CLICK-04, CLICK-05, CLICK-06, CLICK-07, CLICK-08, CLICK-09, CLICK-10 |
 | CLIPBOARD | 8 | CLIPBOARD-01, CLIPBOARD-02, CLIPBOARD-03, CLIPBOARD-04, CLIPBOARD-05, CLIPBOARD-06, CLIPBOARD-07, CLIPBOARD-08 |
 | DEFENDER_STATUS | 1 | DEFENDER_STATUS-01 |
-| DISK_INSPECT | 6 | DISK_INSPECT-01, DISK_INSPECT-02, DISK_INSPECT-03, DISK_INSPECT-04, DISK_INSPECT-05, DISK_INSPECT-06 |
+| DISK_INSPECT | 8 | DISK_INSPECT-01, DISK_INSPECT-02, DISK_INSPECT-03, DISK_INSPECT-04, DISK_INSPECT-05, DISK_INSPECT-06, DISK_INSPECT-07, DISK_INSPECT-08 |
 | DRAG | 8 | DRAG-01, DRAG-02, DRAG-03, DRAG-04, DRAG-05, DRAG-06, DRAG-07, DRAG-08 |
 | DRIVER_LIST | 2 | DRIVER_LIST-01, DRIVER_LIST-02 |
 | ENV | 10 | ENV-01, ENV-02, ENV-03, ENV-04, ENV-05, ENV-06, ENV-07, ENV-08, ENV-09, ENV-10 |
@@ -1504,7 +1510,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | FILE_INFO | 3 | FILE_INFO-01, FILE_INFO-02, FILE_INFO-03 |
 | FILE_MANAGE | 18 | FILE_MANAGE-01, FILE_MANAGE-02, FILE_MANAGE-03, FILE_MANAGE-04, FILE_MANAGE-05, FILE_MANAGE-06, FILE_MANAGE-07, FILE_MANAGE-08, FILE_MANAGE-09, FILE_MANAGE-10, FILE_MANAGE-11, FILE_MANAGE-12, FILE_MANAGE-13, FILE_MANAGE-14, FILE_MANAGE-15, FILE_MANAGE-16, FILE_MANAGE-17, FILE_MANAGE-18 |
 | FILE_READ | 11 | FILE_READ-01, FILE_READ-02, FILE_READ-03, FILE_READ-04, FILE_READ-05, FILE_READ-06, FILE_READ-07, FILE_READ-08, FILE_READ-09, FILE_READ-10, FILE_READ-11 |
-| FILE_SEARCH | 13 | FILE_SEARCH-01, FILE_SEARCH-02, FILE_SEARCH-03, FILE_SEARCH-04, FILE_SEARCH-05, FILE_SEARCH-06, FILE_SEARCH-07, FILE_SEARCH-08, FILE_SEARCH-09, FILE_SEARCH-10, FILE_SEARCH-11, FILE_SEARCH-12, FILE_SEARCH-13 |
+| FILE_SEARCH | 15 | FILE_SEARCH-01, FILE_SEARCH-02, FILE_SEARCH-03, FILE_SEARCH-04, FILE_SEARCH-05, FILE_SEARCH-06, FILE_SEARCH-07, FILE_SEARCH-08, FILE_SEARCH-09, FILE_SEARCH-10, FILE_SEARCH-11, FILE_SEARCH-12, FILE_SEARCH-13, FILE_SEARCH-14, FILE_SEARCH-15 |
 | FILE_STREAMS | 2 | FILE_STREAMS-01, FILE_STREAMS-02 |
 | FILE_WRITE | 8 | FILE_WRITE-01, FILE_WRITE-02, FILE_WRITE-03, FILE_WRITE-04, FILE_WRITE-05, FILE_WRITE-06, FILE_WRITE-07, FILE_WRITE-08 |
 | FIND_ELEMENT | 12 | FIND_ELEMENT-01, FIND_ELEMENT-02, FIND_ELEMENT-03, FIND_ELEMENT-04, FIND_ELEMENT-05, FIND_ELEMENT-06, FIND_ELEMENT-07, FIND_ELEMENT-08, FIND_ELEMENT-09, FIND_ELEMENT-10, FIND_ELEMENT-11, FIND_ELEMENT-12 |
@@ -1517,10 +1523,10 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | GET_TEXT | 5 | GET_TEXT-01, GET_TEXT-02, GET_TEXT-03, GET_TEXT-04, GET_TEXT-05 |
 | HOST | 48 | HOST-01, HOST-02, HOST-03, HOST-04, HOST-05, HOST-06, HOST-07, HOST-08, HOST-09, HOST-10, HOST-11, HOST-12, HOST-13, HOST-14, HOST-15, HOST-16, HOST-17, HOST-18, HOST-19, HOST-20, HOST-21, HOST-22, HOST-23, HOST-24, HOST-25, HOST-26, HOST-27, HOST-28, HOST-29, HOST-30, HOST-31, HOST-32, HOST-33, HOST-34, HOST-35, HOST-36, HOST-37, HOST-40, HOST-41, HOST-42, HOST-43, HOST-44, HOST-45, HOST-46, HOST-47, HOST-48, HOST-49, HOST-50 |
 | HOVER | 7 | HOVER-01, HOVER-02, HOVER-03, HOVER-04, HOVER-05, HOVER-06, HOVER-07 |
-| HTTP_REQUEST | 8 | HTTP_REQUEST-01, HTTP_REQUEST-02, HTTP_REQUEST-03, HTTP_REQUEST-04, HTTP_REQUEST-05, HTTP_REQUEST-06, HTTP_REQUEST-07, HTTP_REQUEST-08 |
+| HTTP_REQUEST | 10 | HTTP_REQUEST-01, HTTP_REQUEST-02, HTTP_REQUEST-03, HTTP_REQUEST-04, HTTP_REQUEST-05, HTTP_REQUEST-06, HTTP_REQUEST-07, HTTP_REQUEST-08, HTTP_REQUEST-09, HTTP_REQUEST-10 |
 | INTEGRITY | 9 | INTEGRITY-01, INTEGRITY-02, INTEGRITY-03, INTEGRITY-04, INTEGRITY-05, INTEGRITY-06, INTEGRITY-07, INTEGRITY-08, INTEGRITY-09 |
 | INTERACT_ELEMENT | 12 | INTERACT_ELEMENT-01, INTERACT_ELEMENT-02, INTERACT_ELEMENT-03, INTERACT_ELEMENT-04, INTERACT_ELEMENT-05, INTERACT_ELEMENT-06, INTERACT_ELEMENT-07, INTERACT_ELEMENT-08, INTERACT_ELEMENT-09, INTERACT_ELEMENT-10, INTERACT_ELEMENT-11, INTERACT_ELEMENT-12 |
-| JOB | 10 | JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, JOB-10 |
+| JOB | 12 | JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, JOB-10, JOB-11, JOB-12 |
 | KEY | 10 | KEY-01, KEY-02, KEY-03, KEY-04, KEY-05, KEY-06, KEY-07, KEY-08, KEY-09, KEY-10 |
 | LAUNCH | 9 | LAUNCH-01, LAUNCH-02, LAUNCH-03, LAUNCH-04, LAUNCH-05, LAUNCH-06, LAUNCH-07, LAUNCH-08, LAUNCH-09 |
 | MULTI_EDIT | 7 | MULTI_EDIT-01, MULTI_EDIT-02, MULTI_EDIT-03, MULTI_EDIT-04, MULTI_EDIT-05, MULTI_EDIT-06, MULTI_EDIT-07 |
@@ -1531,7 +1537,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | OBSERVE | 10 | OBSERVE-01, OBSERVE-02, OBSERVE-03, OBSERVE-04, OBSERVE-05, OBSERVE-06, OBSERVE-07, OBSERVE-08, OBSERVE-09, OBSERVE-10 |
 | OCR | 10 | OCR-01, OCR-02, OCR-03, OCR-04, OCR-05, OCR-06, OCR-07, OCR-08, OCR-09, OCR-10 |
 | POWER_ACTION | 6 | POWER_ACTION-01, POWER_ACTION-02, POWER_ACTION-03, POWER_ACTION-04, POWER_ACTION-05, POWER_ACTION-06 |
-| POWERSHELL | 10 | POWERSHELL-01, POWERSHELL-02, POWERSHELL-03, POWERSHELL-04, POWERSHELL-05, POWERSHELL-06, POWERSHELL-07, POWERSHELL-08, POWERSHELL-09, POWERSHELL-10 |
+| POWERSHELL | 12 | POWERSHELL-01, POWERSHELL-02, POWERSHELL-03, POWERSHELL-04, POWERSHELL-05, POWERSHELL-06, POWERSHELL-07, POWERSHELL-08, POWERSHELL-09, POWERSHELL-10, POWERSHELL-11, POWERSHELL-12 |
 | PROCESS | 12 | PROCESS-01, PROCESS-02, PROCESS-03, PROCESS-04, PROCESS-05, PROCESS-06, PROCESS-07, PROCESS-08, PROCESS-09, PROCESS-10, PROCESS-11, PROCESS-12 |
 | PROCESS_INSPECT | 5 | PROCESS_INSPECT-01, PROCESS_INSPECT-02, PROCESS_INSPECT-03, PROCESS_INSPECT-04, PROCESS_INSPECT-05 |
 | REGISTRY_DELETE | 11 | REGISTRY_DELETE-01, REGISTRY_DELETE-02, REGISTRY_DELETE-03, REGISTRY_DELETE-04, REGISTRY_DELETE-05, REGISTRY_DELETE-06, REGISTRY_DELETE-07, REGISTRY_DELETE-08, REGISTRY_DELETE-09, REGISTRY_DELETE-10, REGISTRY_DELETE-11 |
@@ -1539,16 +1545,16 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | REGISTRY_SET | 9 | REGISTRY_SET-01, REGISTRY_SET-02, REGISTRY_SET-03, REGISTRY_SET-04, REGISTRY_SET-05, REGISTRY_SET-06, REGISTRY_SET-07, REGISTRY_SET-08, REGISTRY_SET-09 |
 | RELIABILITY | 3 | RELIABILITY-01, RELIABILITY-02, RELIABILITY-03 |
 | SCHEDULED_TASK | 11 | SCHEDULED_TASK-01, SCHEDULED_TASK-02, SCHEDULED_TASK-03, SCHEDULED_TASK-04, SCHEDULED_TASK-05, SCHEDULED_TASK-06, SCHEDULED_TASK-07, SCHEDULED_TASK-08, SCHEDULED_TASK-09, SCHEDULED_TASK-10, SCHEDULED_TASK-11 |
-| SCRAPE | 12 | SCRAPE-01, SCRAPE-02, SCRAPE-03, SCRAPE-04, SCRAPE-05, SCRAPE-06, SCRAPE-07, SCRAPE-08, SCRAPE-09, SCRAPE-10, SCRAPE-11, SCRAPE-12 |
+| SCRAPE | 13 | SCRAPE-01, SCRAPE-02, SCRAPE-03, SCRAPE-04, SCRAPE-05, SCRAPE-06, SCRAPE-07, SCRAPE-08, SCRAPE-09, SCRAPE-10, SCRAPE-11, SCRAPE-12, SCRAPE-13 |
 | SCREENSHOT | 24 | SCREENSHOT-01, SCREENSHOT-02, SCREENSHOT-03, SCREENSHOT-04, SCREENSHOT-05, SCREENSHOT-06, SCREENSHOT-07, SCREENSHOT-08, SCREENSHOT-09, SCREENSHOT-10, SCREENSHOT-11, SCREENSHOT-12, SCREENSHOT-13, SCREENSHOT-14, SCREENSHOT-15, SCREENSHOT-16, SCREENSHOT-17, SCREENSHOT-18, SCREENSHOT-19, SCREENSHOT-20, SCREENSHOT-21, SCREENSHOT-22, SCREENSHOT-23, SCREENSHOT-24 |
 | SCROLL | 7 | SCROLL-01, SCROLL-02, SCROLL-03, SCROLL-04, SCROLL-05, SCROLL-06, SCROLL-07 |
 | SECURITY_AUDIT | 2 | SECURITY_AUDIT-01, SECURITY_AUDIT-02 |
 | SEQUENCE | 4 | SEQUENCE-01, SEQUENCE-02, SEQUENCE-03, SEQUENCE-04 |
-| SERVICE | 9 | SERVICE-01, SERVICE-02, SERVICE-03, SERVICE-04, SERVICE-05, SERVICE-06, SERVICE-07, SERVICE-08, SERVICE-09 |
+| SERVICE | 12 | SERVICE-01, SERVICE-02, SERVICE-03, SERVICE-04, SERVICE-05, SERVICE-06, SERVICE-07, SERVICE-08, SERVICE-09, SERVICE-10, SERVICE-11, SERVICE-12 |
 | SHORTCUT | 8 | SHORTCUT-01, SHORTCUT-02, SHORTCUT-03, SHORTCUT-04, SHORTCUT-05, SHORTCUT-06, SHORTCUT-07, SHORTCUT-08 |
 | SNAPSHOT | 10 | SNAPSHOT-01, SNAPSHOT-02, SNAPSHOT-03, SNAPSHOT-04, SNAPSHOT-05, SNAPSHOT-06, SNAPSHOT-07, SNAPSHOT-08, SNAPSHOT-09, SNAPSHOT-10 |
 | START_PROCESS | 9 | START_PROCESS-01, START_PROCESS-02, START_PROCESS-03, START_PROCESS-04, START_PROCESS-05, START_PROCESS-06, START_PROCESS-07, START_PROCESS-08, START_PROCESS-09 |
-| STARTUP_REPORT | 5 | STARTUP_REPORT-01, STARTUP_REPORT-02, STARTUP_REPORT-03, STARTUP_REPORT-04, STARTUP_REPORT-05 |
+| STARTUP_REPORT | 8 | STARTUP_REPORT-01, STARTUP_REPORT-02, STARTUP_REPORT-03, STARTUP_REPORT-04, STARTUP_REPORT-05, STARTUP_REPORT-06, STARTUP_REPORT-07, STARTUP_REPORT-08 |
 | STORAGE_HEALTH | 4 | STORAGE_HEALTH-01, STORAGE_HEALTH-02, STORAGE_HEALTH-03, STORAGE_HEALTH-04 |
 | SWITCH_TO_WINDOW | 5 | SWITCH_TO_WINDOW-01, SWITCH_TO_WINDOW-02, SWITCH_TO_WINDOW-03, SWITCH_TO_WINDOW-04, SWITCH_TO_WINDOW-05 |
 | SYSTEM_INFO | 3 | SYSTEM_INFO-01, SYSTEM_INFO-02, SYSTEM_INFO-03 |
@@ -1556,7 +1562,7 @@ Rewritten between the markers by `node scripts/e2e/sync-results.mjs`; not mainta
 | VERIFY_SIGNATURE | 4 | VERIFY_SIGNATURE-01, VERIFY_SIGNATURE-02, VERIFY_SIGNATURE-03, VERIFY_SIGNATURE-04 |
 | WAIT | 6 | WAIT-01, WAIT-02, WAIT-03, WAIT-04, WAIT-05, WAIT-06 |
 | WAIT_FOR | 10 | WAIT_FOR-01, WAIT_FOR-02, WAIT_FOR-03, WAIT_FOR-04, WAIT_FOR-05, WAIT_FOR-06, WAIT_FOR-07, WAIT_FOR-08, WAIT_FOR-09, WAIT_FOR-10 |
-| WATCH | 9 | WATCH-01, WATCH-02, WATCH-03, WATCH-04, WATCH-05, WATCH-06, WATCH-07, WATCH-08, WATCH-09 |
+| WATCH | 12 | WATCH-01, WATCH-02, WATCH-03, WATCH-04, WATCH-05, WATCH-06, WATCH-07, WATCH-08, WATCH-09, WATCH-10, WATCH-11, WATCH-12 |
 | WINDOW | 10 | WINDOW-01, WINDOW-02, WINDOW-03, WINDOW-04, WINDOW-05, WINDOW-06, WINDOW-07, WINDOW-08, WINDOW-09, WINDOW-10 |
 | WMI_QUERY | 9 | WMI_QUERY-01, WMI_QUERY-02, WMI_QUERY-03, WMI_QUERY-04, WMI_QUERY-05, WMI_QUERY-06, WMI_QUERY-07, WMI_QUERY-08, WMI_QUERY-09 |
 | XC | 12 | XC-01, XC-02, XC-03, XC-04, XC-05, XC-06, XC-07, XC-08, XC-09, XC-10, XC-11, XC-12 |

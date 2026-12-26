@@ -2,9 +2,14 @@ using System.ComponentModel;
 using System.Reflection;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
 using Moq;
 using WindowsMcp.Abstractions;
 using WindowsMcp.Abstractions.Models;
+using WindowsMcp.Services;
+using WindowsMcp.Tests.Hosting;
 using WindowsMcp.Tools;
 using Xunit;
 
@@ -731,4 +736,116 @@ public class ProcessToolsTests
             + "a caller who cancels a 'kill' would assume");
     }
 
+    // ---- P5 SVC-1 / SVC-2: the service tool -------------------------------------------------
+
+    /// <summary>
+    /// P5 SVC-1 through the real call-tool filter: the REAL <see cref="ServiceControlService"/> (seamed
+    /// to a scripted SCM whose service hangs in StartPending, with a 1 s deadline) behind the
+    /// in-process HTTP host and the SDK's own client. The timeout must reach the client as its own
+    /// text; a <c>System.ServiceProcess.TimeoutException</c> would arrive as the masked
+    /// "An error occurred invoking 'service'". No real service is touched: the name does not exist.
+    /// </summary>
+    [Fact]
+    public async Task Service_start_timeout_reaches_the_client()
+    {
+        const string name = "wmcp-fake-svc-p5-tool";
+        var status = "Stopped";
+        var started = 0;
+        var service = new ServiceControlService(
+            () => new[] { (name, name, status) },
+            n => (name, name, status),
+            _ => "Manual",
+            _ => null,
+            control: (n, action) =>
+            {
+                n.Should().Be(name);
+                if (action == ServiceAction.Start) { Interlocked.Increment(ref started); status = "StartPending"; }
+                return Task.CompletedTask;
+            },
+            readStatus: _ => status,
+            waitDeadline: TimeSpan.FromSeconds(1),
+            pollInterval: TimeSpan.FromMilliseconds(20));
+
+        await using var server = await HttpTransportTests.Harness.StartAsync(
+            configureServices: services => services.AddSingleton<IServiceControlService>(service));
+        await using var client = await HttpTransportTests.ConnectAsync(server.McpEndpoint);
+
+        var result = await client.CallToolAsync("service", new Dictionary<string, object?>
+        {
+            ["action"] = "start",
+            ["name"] = name,
+        });
+
+        result.IsError.Should().BeTrue();
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+        text.Should().NotContain("An error occurred invoking", "the timeout is the answer, not a crash");
+        text.Should().Contain(name).And.Contain("Running").And.Contain("StartPending");
+        started.Should().Be(1);
+    }
+
+    /// <summary>
+    /// P5 review F2: the control call itself is bounded. An SCM that never answers the request, or a
+    /// System.ServiceProcess.TimeoutException out of it (a SystemException, masked by the filter),
+    /// reaches the client through the REAL call-tool filter as its own text. Seamed: no real service.
+    /// </summary>
+    [Theory(Timeout = 15_000)]
+    [InlineData("never-returns")]
+    [InlineData("service-process-timeout")]
+    public async Task Service_start_request_that_does_not_answer_reaches_the_client(string kind)
+    {
+        const string name = "wmcp-fake-svc-p5-tool-f2";
+        var testAborted = TestContext.Current.CancellationToken;
+        var service = new ServiceControlService(
+            () => new[] { (name, name, "Stopped") },
+            n => (name, name, "Stopped"),
+            _ => "Manual",
+            _ => null,
+            control: (n, action) => kind == "never-returns"
+                ? Task.Delay(Timeout.Infinite, testAborted)   // never answers until the test is aborted
+                : throw new System.ServiceProcess.TimeoutException("Time out has expired and the operation has not been completed."),
+            readStatus: _ => "Stopped",
+            waitDeadline: TimeSpan.FromSeconds(1),
+            pollInterval: TimeSpan.FromMilliseconds(20),
+            enumerateDrivers: () => Array.Empty<(string, string, string)>());
+
+        await using var server = await HttpTransportTests.Harness.StartAsync(
+            configureServices: services => services.AddSingleton<IServiceControlService>(service));
+        await using var client = await HttpTransportTests.ConnectAsync(server.McpEndpoint);
+
+        var result = await client.CallToolAsync("service", new Dictionary<string, object?>
+        {
+            ["action"] = "start",
+            ["name"] = name,
+        }, cancellationToken: testAborted);
+
+        result.IsError.Should().BeTrue();
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+        text.Should().NotContain("An error occurred invoking", "the timeout is the answer, not a crash");
+        text.Should().Contain(name).And.Contain("start request").And.Contain("It is now Stopped");
+    }
+
+    /// <summary>
+    /// P5 review F9: the description is where a model learns what start/stop/restart do at their
+    /// edges. Each clause is pinned by its key words in one sentence (a regex over text between
+    /// full stops), so rewording is free but dropping a promise is not.
+    /// </summary>
+    [Fact]
+    public void Service_describes_what_cancelling_a_restart_does()
+    {
+        var description = typeof(ProcessTools).GetMethod(nameof(ProcessTools.Service))!
+            .GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        description.Should().MatchRegex(@"(?i)15 s[^.]*request[^.]*15 s|request[^.]*15 s[^.]*15 s|15 s[^.]*15 s[^.]*request",
+            "start/stop wait up to 15 s for the request and 15 s for the state");
+        description.Should().MatchRegex(@"(?i)running dependen[^.]*refus|refus[^.]*running dependen",
+            "a stop with running dependants is refused");
+        description.Should().MatchRegex(@"(?i)nothing (else )?is stopped|never stops (any )?other",
+            "and nothing is stopped");
+        description.Should().MatchRegex(@"(?i)restart[^.]*refuses?[^.]*disabled",
+            "restart refuses a Disabled service before stopping it");
+        description.Should().MatchRegex(@"(?i)cancel[^.]*(start|stop)[^.]*request[^.]*(in flight|may still|still complete)",
+            "a cancelled start/stop leaves the request in flight");
+        description.Should().MatchRegex(@"(?i)cancel[^.]*restart[^.]*stop is accepted[^.]*still",
+            "a cancelled restart still finishes once the stop is accepted");
+    }
 }

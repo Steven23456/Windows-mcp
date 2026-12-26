@@ -195,4 +195,212 @@ public class ServiceControlServiceTests
 
         raw.Should().BeNull();
     }
+
+    // ---- P5 SVC-3 / SVC-4 against the real SCM (read-only) ----------------------------------
+
+    /// <summary>
+    /// P5 acceptance 2: <c>service status</c> succeeds for every service <c>service list</c> returns.
+    /// A service deleted between the two calls is the only allowed miss.
+    /// </summary>
+    [Fact]
+    public async Task GetStatus_succeeds_for_every_listed_service()
+    {
+        var svc = new ServiceControlService();
+        var failures = new List<string>();
+
+        foreach (var listed in await svc.ListAsync())
+        {
+            try
+            {
+                var dto = await svc.GetStatusAsync(listed.Name);
+                dto.Name.Should().BeEquivalentTo(listed.Name);
+            }
+            catch (InvalidOperationException ex)
+            {
+                var stillThere = (await svc.ListAsync()).Any(s => s.Name.Equals(listed.Name, StringComparison.OrdinalIgnoreCase));
+                if (stillThere)
+                    failures.Add($"{listed.Name}: {ex.Message}");
+            }
+        }
+
+        failures.Should().BeEmpty("status must agree with list (SVC-3)");
+    }
+
+    [Fact]
+    public async Task List_drivers_contains_tcpip()
+    {
+        var drivers = await new ServiceControlService().ListDriversAsync();
+
+        drivers.Should().HaveCountGreaterThan(50);
+        drivers.Should().OnlyContain(d => !string.IsNullOrWhiteSpace(d.Name));
+        drivers.Select(d => d.StartType).Should().OnlyContain(t => KnownStartTypes.Contains(t));
+        drivers.Should().Contain(d => d.Name.Equals("Tcpip", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task List_drivers_and_list_services_do_not_overlap()
+    {
+        var svc = new ServiceControlService();
+
+        var drivers = (await svc.ListDriversAsync()).Select(d => d.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var services = (await svc.ListAsync()).Select(s => s.Name);
+
+        services.Where(drivers.Contains).Should().BeEmpty("GetDevices() and GetServices() partition the SCM database");
+        drivers.Should().NotContain("Spooler");
+    }
+
+    [Fact]
+    public async Task List_drivers_start_type_of_tcpip_matches_the_registry()
+    {
+        var tcpip = (await new ServiceControlService().ListDriversAsync())
+            .Single(d => d.Name.Equals("Tcpip", StringComparison.OrdinalIgnoreCase));
+
+        tcpip.StartType.Should().Be(RegistryStartType("Tcpip"));
+    }
+
+    // ---- P5 review F1 against the real SCM and registry (read-only) ------------------------
+    // On the dev box 52 drivers have registry Start=0 while the SCM reports them Manual (stornvme
+    // among them), and RoutePolicy / ZTDNS exist only in the registry.
+
+    /// <summary>
+    /// Every kernel / file-system driver whose registry Start is 0, 1 or 2 is listed with that start
+    /// type, and no other driver is listed as Boot, System or Automatic: the two counts agree.
+    /// </summary>
+    [Fact]
+    public async Task List_drivers_start_type_follows_the_registry_for_every_boot_system_and_automatic_driver()
+    {
+        var oracle = P5Seams.RegistryKernelAndFsDrivers()
+            .Where(r => r.Start is >= 0 and <= 2)
+            .ToDictionary(r => r.Name, r => P5Seams.StartName(r.Start!.Value), StringComparer.OrdinalIgnoreCase);
+        oracle.Should().NotBeEmpty("a Windows machine has boot-start drivers");
+
+        var drivers = await new ServiceControlService().ListDriversAsync();
+        var loading = drivers.Where(d => d.StartType is "Boot" or "System" or "Automatic").ToArray();
+
+        var wrong = oracle
+            .Select(o => (o.Key, Expected: o.Value, Got: drivers.FirstOrDefault(d => d.Name.Equals(o.Key, StringComparison.OrdinalIgnoreCase))?.StartType))
+            .Where(x => x.Got != x.Expected)
+            .Select(x => $"{x.Key}: registry {x.Expected}, listed {x.Got ?? "(absent)"}")
+            .ToArray();
+        wrong.Should().BeEmpty("a driver's registry Start value decides its start type");
+        loading.Select(d => d.Name).Should().BeEquivalentTo(oracle.Keys,
+            "the drivers listed as loading at boot / system / automatically are exactly those whose registry Start is 0-2");
+        loading.Should().HaveCount(oracle.Count);
+    }
+
+    [Fact]
+    public async Task List_drivers_keeps_a_registry_boot_driver_the_scm_reports_as_manual()
+    {
+        // stornvme on the dev box; on another host, any driver the SCM demotes the same way.
+        var demoted = P5Seams.RegistryKernelAndFsDrivers()
+            .Where(r => r.Start == 0)
+            .Select(r => r.Name)
+            .Where(ScmSaysManual)
+            .ToArray();
+        if (demoted.Length == 0)
+            return;   // nothing demoted on this host: the row above still pins every start type
+
+        var drivers = await new ServiceControlService().ListDriversAsync();
+
+        foreach (var name in demoted)
+            drivers.Should().Contain(d => d.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && d.StartType == "Boot",
+                $"{name} has registry Start=0 although the SCM says Manual");
+        if (demoted.Contains("stornvme", StringComparer.OrdinalIgnoreCase))
+            drivers.Should().Contain(d => d.Name.Equals("stornvme", StringComparison.OrdinalIgnoreCase) && d.StartType == "Boot");
+    }
+
+    private static bool ScmSaysManual(string name)
+    {
+        try
+        {
+            using var sc = new ServiceController(name);
+            return sc.StartType == ServiceStartMode.Manual;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The default registry enumeration: the NotLoaded rows are exactly the Type 1 / 2 Services keys
+    /// GetDevices did not list, each with its registry start type.
+    /// </summary>
+    [Fact]
+    public async Task List_drivers_adds_exactly_the_registry_only_drivers_as_not_loaded()
+    {
+        using var devices = new DisposableControllers(ServiceController.GetDevices());
+        var listedBySCM = devices.Items.Select(d => d.ServiceName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var registryOnly = P5Seams.RegistryKernelAndFsDrivers()
+            .Where(r => !listedBySCM.Contains(r.Name))
+            .ToArray();
+
+        var drivers = await new ServiceControlService().ListDriversAsync();
+
+        drivers.Where(d => d.Status == "NotLoaded").Select(d => d.Name)
+            .Should().BeEquivalentTo(registryOnly.Select(r => r.Name));
+        foreach (var r in registryOnly.Where(r => r.Start is not null))
+            drivers.Single(d => d.Name.Equals(r.Name, StringComparison.OrdinalIgnoreCase))
+                .StartType.Should().Be(P5Seams.StartName(r.Start!.Value));
+        drivers.Select(d => d.Name).Should().OnlyHaveUniqueItems("a device is never added again from the registry");
+    }
+
+    private sealed class DisposableControllers(ServiceController[] items) : IDisposable
+    {
+        public ServiceController[] Items { get; } = items;
+
+        public void Dispose()
+        {
+            foreach (var s in Items)
+                s.Dispose();
+        }
+    }
+
+    // ---- P5 SVC-1 / SVC-2 through the REAL ServiceController, on a name that cannot exist ------
+    // The unit tests (ServiceControlServiceWaitTests) script the SCM; these prove the real
+    // Start()/Stop()/Refresh() failure shapes become the caller-facing messages. The name carries a
+    // fresh GUID, so no service on any machine can be started or stopped.
+
+    private static string NoSuchService() => "wmcp-no-such-svc-" + Guid.NewGuid().ToString("N");
+
+    private static IEnumerable<Exception> Chain(Exception ex)
+    {
+        for (var e = ex.InnerException; e is not null; e = e.InnerException)
+            yield return e;
+    }
+
+    [Theory]
+    [InlineData("start")]
+    [InlineData("stop")]
+    public async Task Control_of_a_missing_service_names_the_windows_reason(string verb)
+    {
+        var name = NoSuchService();
+        var svc = new ServiceControlService();
+
+        var ex = (await svc.Invoking(s => verb == "start" ? s.StartAsync(name) : s.StopAsync(name))
+            .Should().ThrowAsync<InvalidOperationException>()).Which;
+
+        ex.Message.Should().StartWith($"Could not {verb} service '{name}': ");
+        ex.Message.Should().NotContain("on computer '.'", "the SCM's wrapper text is replaced by the Windows reason");
+        Chain(ex).OfType<System.ComponentModel.Win32Exception>().Should().Contain(w => w.NativeErrorCode == 1060,
+            "ERROR_SERVICE_DOES_NOT_EXIST is the reason the real SCM gives");
+        ToolErrors.IsCallerFacing(ex).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Restart of a missing service: the stop is refused, and the state sentence comes from the real
+    /// refreshed-status read, which fails too and says so instead of masking the refusal.
+    /// </summary>
+    [Fact]
+    public async Task Restart_of_a_missing_service_reports_the_refusal_and_an_unreadable_state()
+    {
+        var name = NoSuchService();
+
+        var ex = (await new ServiceControlService().Invoking(s => s.RestartAsync(name))
+            .Should().ThrowAsync<InvalidOperationException>()).Which;
+
+        ex.Message.Should().StartWith($"Could not stop service '{name}': ");
+        ex.Message.Should().Contain("Its current state could not be read (");
+        ex.Message.Should().NotContain("It is now");
+    }
 }

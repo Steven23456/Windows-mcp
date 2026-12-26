@@ -17,7 +17,8 @@ public sealed class StartupTools
         "Generate a HiJackThis-style boot/persistence report (read-only): Run/RunOnce keys " +
         "(all hives incl. per-user SIDs, with effective enabled state), Startup folders, " +
         "startup-relevant scheduled tasks, auto-start services (and any whose start type is " +
-        "unreadable), hosts file, DNS servers, " +
+        "unreadable), kernel and file-system drivers whose registry Start value loads them at boot or automatically (or whose start type is unknown), including ones written to the registry but not loaded yet (Drivers; " +
+        "in the summary only untrusted, missing or unreadable ones are flagged as [driver]), hosts file, DNS servers, " +
         "Winsock LSP providers, shell extensions, Control Panel applets, accessibility-AT " +
         "hooks, Image File Execution Options, Winlogon hooks, AppInit_DLLs, Active Setup, " +
         "browser proxy and trusted-zone sites. Every file-backed entry carries a catalog-aware " +
