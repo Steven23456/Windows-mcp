@@ -97,4 +97,54 @@ public class StartupReportServiceIntegrationTests
         report.Drivers.Count(d => d.StartType is "Boot" or "System" or "Automatic").Should().Be(oracle.Length,
             "and no driver whose registry Start is 3 or 4 is reported as loading");
     }
+
+    // ---- P7 SR-1 / SR-2 through the production graph (read-only) ---------------------------
+    // The mocked rows (StartupReportServiceTests, ComHandlerResolverTests) run over a fake registry
+    // reader; these prove the real reader, the real scheduler's ComHandlerAction and the real
+    // catalog-aware signature check agree on the built-in COM-handler tasks.
+
+    [Fact]
+    public async Task Real_com_handler_tasks_resolve()
+    {
+        using var services = RealServices();
+        var report = await services.GetRequiredService<IStartupReportService>().BuildAsync();
+
+        report.Errors.Should().NotContain(e => e.StartsWith("scheduled_tasks:"));
+        var com = report.ScheduledTasks.Where(t => t.ComClassId is not null).ToArray();
+        com.Should().NotBeEmpty("Windows ships logon/boot-triggered COM-handler tasks (e.g. TextServicesFramework\\MsCtfMonitor)");
+        com.Should().OnlyContain(t => t.ComResolution != null && t.ActionArguments == $"(COM handler {t.ComClassId})");
+        // Catalog-signed in-box DLLs come back Trusted with a null Signer (AuthenticodeInspector reads
+        // only an embedded signer), so a signer is required to be Microsoft only when there is one.
+        com.Should().Contain(t => t.ComResolution!.Certain && t.ActionPath != null && t.Trusted == true
+            && (t.Signer == null || t.Signer.Contains("Microsoft")),
+            "at least one built-in handler resolves, certainly, to a trusted Microsoft binary");
+        com.Where(t => !t.ComResolution!.Certain).Should().OnlyContain(t => t.Trusted == null && t.Signer == null,
+            "every certain:false entry has Trusted null");
+        JsonSerializer.Serialize(report).Should().Contain("\"ComResolution\":{");
+    }
+
+    [Fact]
+    public async Task Real_report_ranks_no_microsoft_signed_com_handler_High()
+    {
+        using var services = RealServices();
+        var report = await services.GetRequiredService<IStartupReportService>().BuildAsync();
+        var auth = services.GetRequiredService<IAuthenticodeInspector>();
+        var comPaths = report.ScheduledTasks.Where(t => t.ComClassId is not null).Select(t => t.Path).ToArray();
+        comPaths.Should().NotBeEmpty("setup: the report has COM-handler tasks to rank");
+        report.ScheduledTasks.Should().Contain(t => t.ComClassId != null && t.ComResolution!.Certain && t.Trusted == true,
+            "setup: at least one COM handler resolved to a trusted binary, so 'none ranked High' is not vacuous");
+
+        var highCom = report.Flagged
+            .Where(e => e.Kind == "task" && e.Severity == "High" && comPaths.Any(p => e.Line.Contains(p)))
+            .ToArray();
+
+        foreach (var e in highCom)
+        {
+            // Trusted at all (embedded or catalog; a catalog hit has no Signer) is enough to be wrong at High.
+            auth.Inspect(e.Path).Trusted.Should().BeFalse($"'{e.Line}' is ranked High but {e.Path} is trusted");
+        }
+        var summary = StartupReportRenderer.RenderSummary(report);
+        summary.Should().MatchRegex(@"== Flagged \(\d+ high, \d+ medium, \d+ low\) ==");
+        summary.Should().Contain("-- High (").And.Contain("-- Medium (").And.Contain("-- Low (");
+    }
 }

@@ -27,11 +27,17 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
         ct.ThrowIfCancellationRequested();
         using var ts = new TaskService();
         var list = new List<ScheduledTaskDetailDto>();
+        // One account lookup per distinct principal: Translate can go to a domain controller.
+        var sids = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        string? CachedSid(string account) =>
+            sids.TryGetValue(account, out var s) ? s : sids[account] = ToSid(account);
         foreach (var t in ts.AllTasks)
         {
             ct.ThrowIfCancellationRequested();
             string? actionPath = null;
             string? actionArgs = null;
+            string? actionKind = null, classId = null, comData = null, principalSid = null;
+            bool isGroup = false, elevated = false;
             string[] triggers = Array.Empty<string>();
             try
             {
@@ -39,18 +45,75 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
                 var exec = def.Actions.OfType<ExecAction>().FirstOrDefault();
                 if (exec is not null)
                 {
+                    actionKind = "exec";
                     actionPath = exec.Path;
                     actionArgs = string.IsNullOrEmpty(exec.Arguments) ? null : exec.Arguments;
                 }
+                else if (def.Actions.OfType<ComHandlerAction>().FirstOrDefault() is { } com)
+                {
+                    // P7 SR-1: the handler is a CLSID, resolved by the startup report in the task's context.
+                    actionKind = "comHandler";
+                    classId = com.ClassId.ToString("B").ToUpperInvariant();
+                    comData = string.IsNullOrEmpty(com.Data) ? null : com.Data;
+                }
+                else if (def.Actions.Count > 0)
+                {
+                    actionKind = "other";
+                }
                 triggers = def.Triggers.Select(tr => tr.TriggerType.ToString()).Distinct().ToArray();
+                (principalSid, isGroup, elevated) = ReadPrincipal(
+                    def.Principal.UserId, def.Principal.GroupId,
+                    def.Principal.LogonType == TaskLogonType.Group, def.Principal.RunLevel == TaskRunLevel.Highest, CachedSid);
             }
             catch
             {
                 // Protected/corrupt task definition: emit name/path/state only.
             }
-            list.Add(new ScheduledTaskDetailDto(t.Name, t.Path, t.State.ToString(), actionPath, actionArgs, triggers));
+            list.Add(new ScheduledTaskDetailDto(t.Name, t.Path, t.State.ToString(), actionPath, actionArgs, triggers,
+                actionKind, classId, comData, principalSid, isGroup, elevated));
         }
         return System.Threading.Tasks.Task.FromResult(list.ToArray());
+    }
+
+    /// <summary>
+    /// P7 SR-1: the task's principal as a SID. A group principal (GroupId set, or a Group logon type)
+    /// runs as whoever is logged on; RunLevel Highest runs elevated. <paramref name="translate"/> maps
+    /// an account name to its SID, or null when it does not translate.
+    /// </summary>
+    internal static (string? Sid, bool IsGroup, bool RunsElevated) ReadPrincipal(
+        string? userId, string? groupId, bool groupLogon, bool highest, Func<string, string?> translate)
+    {
+        bool isGroup = !string.IsNullOrWhiteSpace(groupId) || groupLogon;
+        string? account = isGroup && !string.IsNullOrWhiteSpace(groupId) ? groupId : userId;
+        string? sid = string.IsNullOrWhiteSpace(account) ? null : translate(account.Trim());
+        return (sid, isGroup, highest);
+    }
+
+    // Service-account names the Task Scheduler accepts that NTAccount.Translate does not map.
+    private static readonly Dictionary<string, string> ServiceAccounts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["LocalSystem"] = "S-1-5-18", ["LocalService"] = "S-1-5-19", ["NetworkService"] = "S-1-5-20",
+        [@"NT AUTHORITY\LocalSystem"] = "S-1-5-18", [@"NT AUTHORITY\LocalService"] = "S-1-5-19",
+        [@"NT AUTHORITY\NetworkService"] = "S-1-5-20",
+    };
+
+    private static string? ToSid(string account)
+    {
+        if (ServiceAccounts.TryGetValue(account, out var known)) return known;
+        if (account.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
+        {
+            try { return new System.Security.Principal.SecurityIdentifier(account).Value; }
+            catch (ArgumentException) { return null; }
+        }
+        try
+        {
+            return new System.Security.Principal.NTAccount(account)
+                .Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value;
+        }
+        catch (Exception ex) when (ex is System.Security.Principal.IdentityNotMappedException or SystemException)
+        {
+            return null;
+        }
     }
 
     public System.Threading.Tasks.Task<ScheduledTaskDto> GetAsync(string name, CancellationToken ct = default)

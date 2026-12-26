@@ -24,7 +24,20 @@ public sealed class StartupTools
         "browser proxy and trusted-zone sites. Every file-backed entry carries a catalog-aware " +
         "code-signing trust flag. Processes are excluded unless includeProcesses=true (they " +
         "dominate size). format: summary (default — section counts + only flagged/untrusted/" +
-        "missing-target entries, fits inline) | json (full structured) | text (full rendering) | both.")]
+        "missing-target entries, fits inline) | json (full structured) | text (full rendering) | both. " +
+        "The summary groups flagged lines by severity: High (untrusted code outside Windows and " +
+        "Program Files, or in a user-writable folder under Windows; any untrusted driver, Winlogon, " +
+        "AppInit or IFEO Debugger entry), Medium (untrusted under Windows or Program Files; missing " +
+        "outside Windows), Low (missing under Windows, [UNREADABLE], [UNVERIFIED: reason]); the JSON " +
+        "carries them as Flagged with a Severity each. A COM-handler scheduled task is resolved in " +
+        "its principal's own registry context (never this server's HKCU) and reported with " +
+        "ComClassId and ComResolution. When the effective handler cannot be established (profile " +
+        "not loaded or unreadable, elevated task with a per-user registration, TreatAs redirection, a " +
+        "host binary such as rundll32, a per-user variable or relative path, a 32-bit-only local " +
+        "server, ...) the task's Trusted and Signer are null and the summary tags it " +
+        "[UNVERIFIED: reason] unless a candidate is itself untrusted or missing. For a group " +
+        "principal, ComResolution.CheckedProfiles counts only the user profiles that are loaded and " +
+        "readable; profiles not loaded are not checked.")]
     public async Task<string> StartupReport(
         [Description("Include the full running-process inventory (large). Default false.")] bool includeProcesses = false,
         [Description("Output format: summary | json | text | both. Default summary.")] string format = "summary",

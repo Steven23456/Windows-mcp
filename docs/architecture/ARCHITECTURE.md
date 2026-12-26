@@ -390,7 +390,8 @@ Windows-mcp.slnx
 │   │   │   │                               bounded drain, kill/exit state machine and
 │   │   │   │                               per-call Win32 job object, shared with JobService)
 │   │   │   └── ...
-│   │   └── Startup/                       (startup-report renderer + approval decoding)
+│   │   └── Startup/                       (startup-report renderer + approval decoding;
+│   │                                       P7's ComHandlerResolver and StartupFlags tiers)
 │   └── WindowsMcp.Abstractions/           ← Contracts assembly
 │       ├── WindowsMcp.Abstractions.csproj
 │       ├── IInputService.cs

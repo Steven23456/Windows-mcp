@@ -1206,6 +1206,58 @@
   `Models/StartupReportDtos.cs`). Tests: `ServiceControlServiceStartTypeTests`,
   `ServiceControlServiceTests`, `StartupReportServiceTests`,
   `StartupReportServiceIntegrationTests` (new), `StartupHelpersTests`, `StartupToolsTests`.
+- **`startup_report` resolves COM-handler scheduled tasks in the task principal's own context**
+  (SR-1, plan P7 with review item P7-A and decision 13; no new tool or service). A task such as
+  NGEN exposes a CLSID, not a program, so it was listed with no action path and the summary
+  skipped it, and a per-user `CLSID` override (COM hijacking, which COM honours over the machine
+  registration) could never be seen. `TaskSchedulerService.ListDetailedAsync` now fills six new
+  trailing, defaulted `ScheduledTaskDetailDto` fields: `ActionKind` (`exec`, `comHandler`,
+  `other` or null), `ComClassId` (braced, upper case), `ComData`, `PrincipalSid` (the user or
+  group account through `NTAccount.Translate`, cached per account; `LocalSystem`,
+  `LocalService` and `NetworkService` mapped directly; null when it does not translate),
+  `PrincipalIsGroup` (a `GroupId` or a Group logon) and `RunsElevated` (RunLevel Highest). The new
+  `Startup/ComHandlerResolver.cs` reads HKLM and `HKEY_USERS` only, **never the server's own
+  HKCU**: for a user principal, the principal's 64-bit classes (`HKU\<sid>_Classes`, or
+  `HKU\<sid>\Software\Classes` for the three service accounts), then the machine's 64-bit
+  classes, then the 32-bit view; `InprocServer32` before `LocalServer32`. Only machine-wide
+  environment variables are expanded, and a bare file name is looked up in the system folder. A
+  group principal checks every loaded `HKU\<sid>_Classes` hive it can read; `CheckedProfiles`
+  counts them, and profiles that are not loaded are not checked. Each COM task entry gains
+  `ComClassId` and `ComResolution` (`Source` `user`/`machine`/`unresolved`, `RegistryView`,
+  `Certain`, `Reason`, `Candidates`, `MachineCandidate`, `CheckedProfiles`; new `ComCandidate`
+  records with `Source`, `Sid`, `Path`, `Exists`, `Trusted`, `Signer`), `ActionPath` is the
+  effective handler, and `ActionArguments` is `(COM handler {id})`. **No trust verdict when the
+  effective handler is uncertain:** an unloaded or unreadable profile, no SID, an elevated task
+  with a per-user registration, a group with a per-user override or an unreadable loaded hive,
+  TreatAs/AutoTreatAs redirection (reported, not followed), a host binary (`mscoree.dll`,
+  `scrobj.dll`, `rundll32.exe`), a per-user environment variable or a relative path in the
+  registration, or a 32-bit-only `LocalServer32` give `Certain:false`, `Trusted` and `Signer`
+  null, and the candidates' own verdicts only under `ComResolution`. A class hosted by an AppID or
+  a packaged COM class is unresolved and uncertain; a 32-bit-only `InprocServer32` (it cannot load
+  in the 64-bit task host) and an unregistered CLSID are unresolved. A COM task is listed when it
+  has a Logon or Boot trigger, when its handler is unresolved, or when a located candidate is
+  missing. The text section prints `[unverified: <reason>]` in place of the target and trust flags
+  (`Services/TaskSchedulerService.cs`, `Services/StartupReportService.cs`,
+  `Models/FileSystemDtos.cs`, `Models/StartupReportDtos.cs`). Tests: `ComHandlerResolverTests`,
+  `ComHandlerResolverReviewTests` and `ComHandlerResolverRegistryReaderTests` (all new, over
+  `ComFakes.cs`), `TaskSchedulerServiceTests`, `StartupReportServiceTests`,
+  `StartupReportServiceIntegrationTests`.
+- **`startup_report`'s flagged entries carry a severity: `Flagged`** (SR-2, plan P7 decision 8;
+  additive). The JSON gains `Flagged`, an init-only member of `StartupReportDto` that defaults to
+  empty: one `FlaggedEntry` per summary line with `Kind`, `Line`, `Tag` (`UNTRUSTED`, `MISSING`,
+  `UNREADABLE` or `UNVERIFIED`), `Path` and `Severity` (`High`, `Medium` or `Low`). The rules are
+  `StartupFlags.Classify` in the new `Startup/StartupFlags.cs`: **High** is an untrusted target
+  outside Windows and Program Files, and any untrusted driver, Winlogon, AppInit or IFEO
+  `Debugger` entry; **Medium** is untrusted under Windows or Program Files, or missing outside
+  Windows; **Low** is missing under Windows, `[UNREADABLE]` or `[UNVERIFIED]`. The user-writable
+  folders under Windows (`Temp`, `Tasks`, `tracing`, `System32\Tasks`,
+  `System32\spool\drivers\color`, `SysWOW64\Tasks`) count as outside it, `..` segments are
+  normalised before the folder test, the match is case-insensitive and never a prefix of a
+  longer name, and a command line is ranked by its executable. An uncertain COM handler whose
+  inspected candidate is itself untrusted or missing is flagged at that candidate's tier with a
+  note (that a per-user override was not checked, or which SID's registration it is), not as
+  `[UNVERIFIED]`. Tests: `StartupFlagsTests`, `StartupFlagsReviewTests`,
+  `StartupReportRendererTests` (all new), `StartupHelpersTests`, `StartupReportServiceTests`.
 
 ### Changed
 
@@ -1766,6 +1818,22 @@
   `service` `[Description]` says all of this.
 - **Version 0.10.0** (plan P5; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
   `service` behaviour changes and the `startup_report` `Drivers` section.
+- **`startup_report`'s summary groups the flagged entries by severity** (SR-2, plan P7 decision
+  8; **behaviour change** in the summary text). `== Flagged: untrusted or missing target (n) ==`
+  is now `== Flagged (H high, M medium, L low) ==`, followed by `-- High (n) --`,
+  `-- Medium (n) --` and `-- Low (n) --` (every heading always appears), each line keeping its
+  text, its tag and its order within the tier. COM-handler tasks now appear in it (see *Added*),
+  tagged `[UNTRUSTED]`/`[MISSING]` when resolved, `[UNREADABLE]` when unresolved (with the
+  reason) and `[UNVERIFIED: <reason>]` when uncertain. The summary ranks from the entries
+  themselves, so a DTO without `Flagged` renders the same (`Startup/StartupReportRenderer.cs`).
+- **`StartupTaskEntry.Trusted` is `bool?`** (SR-1, plan P7; **type change**). It is `null`, with
+  `Signer` null, exactly for a COM-handler task whose effective handler is uncertain (and for an
+  AppID-hosted or packaged class), and serializes as `"Trusted": null`; an exec task and every
+  other entry type still write `true` or `false`. The `startup_report` `[Description]` states the
+  tiers, `[UNVERIFIED: reason]`, the null verdict and that `CheckedProfiles` covers only loaded,
+  readable profiles.
+- **Version 0.11.0** (plan P7; `Directory.Build.props` and `.claude-plugin/plugin.json`), for the
+  summary layout change and the `Trusted` type change.
 
 ### Removed
 
@@ -1898,6 +1966,13 @@
   of `[UNTRUSTED]`. The `service` and `startup_report` descriptions say so
   (`Services/ServiceControlService.cs`, `Services/StartupReportService.cs`,
   `Startup/StartupReportRenderer.cs`).
+- **`startup_report` no longer calls a process with no readable path untrusted** (SR-2, plan P7).
+  With `includeProcesses:true`, a process whose image path could not be read (a protected process
+  under an unelevated server) was summarised `[UNTRUSTED]`; it is now `[process] <name> (path
+  unreadable)  [UNREADABLE]`, ranked Low. **Every flagged line is one line:** CR and LF were
+  flattened only in driver lines, and are now flattened in every flagged line and in the text
+  format's scheduled-task lines, so a registry value, file name or task definition cannot forge a
+  report line (`Startup/StartupFlags.cs`, `Startup/StartupReportRenderer.cs`).
 - **A redirect can no longer carry `scrape` or `http_request` to a private address** (the SSRF
   guard was one hop deep; recorded by C-5's review as pre-existing). The private-address check ran
   on the URL as given and `HttpClient` then followed redirects on its own, so a public page

@@ -28,6 +28,12 @@ public record StartupReportDto(
     /// served are unchanged.
     /// </summary>
     public StartupDriverEntry[] Drivers { get; init; } = [];
+
+    /// <summary>
+    /// P7 SR-2: the summary's flagged entries, each with its kind, tag, target path and severity
+    /// (High, Medium or Low). Additive: init-only with an empty default.
+    /// </summary>
+    public FlaggedEntry[] Flagged { get; init; } = [];
 }
 
 public record StartupHeader(
@@ -45,9 +51,42 @@ public record StartupFolderEntry(
     string Scope, string FileName, string Target,
     bool Enabled, bool TargetExists, bool Trusted, string? Signer);
 
+/// <summary>
+/// A startup-relevant scheduled task. P7 SR-1: <see cref="Trusted"/> is null (no trust verdict, and
+/// <see cref="Signer"/> null too) exactly when a COM handler's effective registration is uncertain;
+/// <see cref="ComClassId"/> and <see cref="ComResolution"/> are set for COM-handler tasks only.
+/// </summary>
 public record StartupTaskEntry(
     string Path, string State, string? ActionPath, string? ActionArguments,
-    string[] Triggers, bool TargetExists, bool Trusted, string? Signer);
+    string[] Triggers, bool TargetExists, bool? Trusted, string? Signer)
+{
+    public string? ComClassId { get; init; }
+    public ComResolution? ComResolution { get; init; }
+}
+
+/// <summary>
+/// One COM registration considered for a COM-handler task. Source is "user" or "machine"; the
+/// verdict fields are null when the resolution is certain.
+/// </summary>
+public record ComCandidate(string Source, string? Sid, string Path, bool? Exists, bool? Trusted, string? Signer);
+
+/// <summary>
+/// How a COM-handler task's CLSID was resolved. Source is "user", "machine" or "unresolved";
+/// RegistryView is "64-bit", "32-bit" or null; MachineCandidate only when not certain;
+/// CheckedProfiles (group principals) is how many loaded user hives were checked.
+/// </summary>
+public record ComResolution(
+    string Source, string? RegistryView, bool Certain, string? Reason,
+    ComCandidate[] Candidates, ComCandidate? MachineCandidate, int? CheckedProfiles);
+
+/// <summary>
+/// One flagged line of the summary, with its kind, tag (UNTRUSTED, MISSING, UNREADABLE or
+/// UNVERIFIED), target path and severity tier.
+/// </summary>
+public record FlaggedEntry(string Kind, string Line, string Tag, string? Path)
+{
+    public string Severity { get; init; } = "";
+}
 
 public record StartupServiceEntry(
     string Name, string DisplayName, string Status, string StartType,

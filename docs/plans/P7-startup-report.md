@@ -188,3 +188,104 @@ keeps its existing text and its `[UNTRUSTED]`/`[MISSING]`/`[UNREADABLE]` tag. Th
 2. **headless**, once.
 3. **live:** acceptance 2 to 3, as rows STARTUP_REPORT-xx.
 4. `review-agent` → `docs-agent` (tool description, COMPONENTS row) → PR.
+
+## As built (0.11.0)
+
+Where the code differs from the steps above, the code is what shipped. The version is **0.11.0**
+(`Directory.Build.props` and `.claude-plugin/plugin.json`), for the summary layout change and the
+`StartupTaskEntry.Trusted` type change. No tool, service or interface was added:
+`ComHandlerResolver` and `StartupFlags` are internal classes in `src/WindowsMcp/Startup/`, and the
+`startup_report` `[Description]` was updated (`src/WindowsMcp/Tools/StartupTools.cs`).
+
+**Step 0 (P7-X1).** **Not run**: this is a shared machine, and the experiment registers a CLSID
+and a task. So both of its cases stay `certain:false`, with no trust verdict: a per-user
+registration for an **elevated** task (`elevated task; whether a per-user registration applies is
+not established`), and a **32-bit-only `LocalServer32`** (`32-bit-only local server; activation by
+the 64-bit task host is not established`). Running P7-X1 in a scratch VM is what would settle them.
+
+**Step 1 (SR-1).**
+
+- **`TaskSchedulerService.ListDetailedAsync`** fills `ActionKind`, `ComClassId` (braced, upper
+  case), `ComData`, `PrincipalSid`, `PrincipalIsGroup` and `RunsElevated`, all trailing and
+  defaulted. A `GroupId` wins over the `UserId`; a SID string is used as is; `LocalSystem`,
+  `LocalService` and `NetworkService` (with or without `NT AUTHORITY\`) map directly, since
+  `NTAccount.Translate` does not know them; one lookup per distinct account (a lookup can reach a
+  domain controller). `ListDetailedAsync` is called only by the startup report, so
+  `scheduled_task list` output did **not** change (the plan expected it to grow).
+- **Lookup order** for a user principal: the principal's 64-bit classes, the machine's 64-bit
+  classes, then the 32-bit view of each. A service account's classes are
+  `HKU\<sid>\Software\Classes` (it has no separate `_Classes` hive), not `HKU\<sid>_Classes`.
+  `RegistryComReader` opens HKLM and `HKEY_USERS` only and throws on any other hive, so HKCU is
+  never read; values are read raw and only machine-wide variables (`SystemRoot`, `windir`,
+  `SystemDrive`, `ProgramFiles`, `ProgramFiles(x86)`, `ProgramW6432`, `CommonProgramFiles`,
+  `CommonProgramFiles(x86)`, `ProgramData`) are expanded. A bare file name is looked up in the
+  system folder of its view.
+- **Group principals** check every loaded `HKU\<sid>_Classes` hive this process can read;
+  `CheckedProfiles` counts those. A loaded hive it cannot read makes the result uncertain (`a
+  loaded profile could not be read`) and is not counted. A profile that is not loaded is not
+  checked at all.
+- **More uncertain cases than the plan** (each `certain:false`, `Trusted` and `Signer` null, the
+  candidates' verdicts only in `ComResolution.Candidates` / `MachineCandidate`): TreatAs and
+  AutoTreatAs, which are **reported, not followed** (`TreatAs redirection to {id}`); a host binary
+  (`mscoree.dll`, `scrobj.dll`, `rundll32.exe`), whose signature says nothing about the code it
+  loads; a per-user environment variable in the path, and a relative path, neither of which is
+  inspected (they would resolve in this server's context). A class with no server registration
+  but an `AppID` (`hosted by AppID {id}`) or a `PackagedCom\ClassIndex` entry (`packaged COM
+  class`) is `unresolved` and uncertain, so its `Trusted` is null too.
+- **Certain but unresolved:** a 32-bit-only `InprocServer32` (`32-bit-only in-process server`; it
+  cannot load in the 64-bit task host) and an unregistered CLSID (`CLSID not registered`). These
+  have `ActionPath:null`, `TargetExists:false` and `Trusted:false`, and the summary tags them
+  `[UNREADABLE]` with the reason in the line.
+- **Which COM tasks are listed:** one with a Logon or Boot trigger, one whose handler is
+  unresolved, and one with any located candidate that is missing (the exec-task rule for a missing
+  target, applied to every candidate).
+- **The exception widened:** the plan flagged an uncertain handler at its normal tier only when
+  the **machine** path was untrusted or missing. As built, the worst inspected candidate, machine
+  or per-user, sets the tier; the line notes that a per-user override was not checked, or names
+  the SID whose registration it is.
+- **The text format** prints `[unverified: <reason>]` in place of `target=… trusted=…` for a task
+  with `Trusted:null`.
+
+**Step 2 (SR-2).**
+
+- `StartupFlags.Classify(FlaggedEntry, KnownFolders)` as planned, `Severity` an internal enum;
+  `FlaggedEntry.Severity` is an init-only string. `KnownFolders.Current` is the Windows folder and
+  both Program Files roots.
+- **Beyond the table:** the user-writable folders under Windows (`Temp`, `Tasks`, `tracing`,
+  `System32\Tasks`, `System32\spool\drivers\color`, `SysWOW64\Tasks`) count as outside it; `..`
+  segments are normalised before the folder test; a command line is ranked by its executable; and
+  only an IFEO entry of kind `Debugger` is High by kind, other IFEO kinds by path.
+- **A process with no readable path** is `[process] <name> (path unreadable)  [UNREADABLE]`, Low,
+  where it used to be `[UNTRUSTED]`.
+- **Every flagged line is one line:** CR and LF are flattened in all of them (P5 did it for
+  drivers only), and in the text format's scheduled-task lines.
+- `BuildAsync` stores the list in `StartupReportDto.Flagged`; `RenderSummary` recomputes it from
+  the entries, so a DTO built elsewhere renders the same. Every tier heading appears, even at 0.
+
+**Known limits.**
+
+- **Every COM-handler task is resolved, and its candidates signature-checked, before the trigger
+  filter**, so tasks that are then dropped still cost a check: about 0.5 s for 121 COM-handler
+  tasks on the development machine.
+- **`AuthenticodeInspector` reports a null `Signer` for a catalog-signed file** (it reads only an
+  embedded signature), so a trusted inbox COM handler usually shows `Trusted:true, Signer:null`.
+- **TreatAs is reported, not followed**: the class COM would actually activate is not resolved.
+- **P7-X1's two cases are uncertain** (see Step 0), and profiles that are not loaded are never
+  checked for a group principal.
+
+**Tests.** The plan's rows are spread over these classes:
+
+- `ComHandlerResolverTests`, `ComHandlerResolverReviewTests` (Unit) and
+  `ComHandlerResolverRegistryReaderTests` (Integration, read-only), all new, over the fakes in
+  `ComFakes.cs`;
+- `StartupFlagsTests` (`Severity_rules`, `Folder_match_is_exact`, …) and
+  `StartupFlagsReviewTests`, new: the tier rules live there, not in `StartupHelpersTests`;
+- `StartupReportRendererTests` (new) and `StartupHelpersTests`;
+- `TaskSchedulerServiceTests` (`Com_handler_tasks_carry_their_class_id`, `Principal_is_carried`
+  and the `ReadPrincipal` units);
+- `StartupReportServiceTests` (Unit) and `StartupReportServiceIntegrationTests`, which holds
+  `Real_com_handler_tasks_resolve` and `Real_report_ranks_no_microsoft_signed_com_handler_High`.
+
+**Live acceptance.** Not yet recorded. Criteria 2 and 3 are STARTUP_REPORT-09 and
+STARTUP_REPORT-10, with STARTUP_REPORT-11 for the text format, in
+`docs/testing/e2e-test-plan.md`.
